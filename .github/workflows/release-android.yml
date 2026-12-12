@@ -1,0 +1,109 @@
+name: Publish Android APK Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+        type: string
+      existing_run_id:
+        description: "Optional existing Android CI run ID to reuse its built APK artifact"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download APK from existing CI run
+        if: ${{ inputs.existing_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist-release
+          gh run download "${{ inputs.existing_run_id }}" -n LittleChrome-Android-APK -D dist-release
+          ls -lh dist-release/
+
+      - name: Set up JDK 17 (fresh tag build)
+        if: ${{ inputs.existing_run_id == '' }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Accept Android SDK licenses (fresh tag build)
+        if: ${{ inputs.existing_run_id == '' }}
+        run: |
+          SDK_MGR="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDK_MGR" ]; then
+            SDK_MGR="$(find "${ANDROID_HOME}/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          fi
+          yes | "$SDK_MGR" --licenses >/dev/null 2>&1 || true
+          "$SDK_MGR" "platforms;android-37.2" "build-tools;36.0.0" || true
+
+      - name: Set up Gradle 9.9.4 (fresh tag build)
+        if: ${{ inputs.existing_run_id == '' }}
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.9.4"
+
+      - name: Build Android APK (fresh tag build)
+        if: ${{ inputs.existing_run_id == '' }}
+        working-directory: android
+        run: |
+          gradle testArm64DebugUnitTest assembleArm64Release --stacktrace
+          mkdir -p ../dist-release
+          APK_PATH="$(find app/build/outputs/apk/arm64/release -name '*.apk' | head -n 1)"
+          cp "$APK_PATH" ../dist-release/LittleChrome-android-arm64.apk
+
+      - name: Create or update GitHub Release with APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          APK="dist-release/LittleChrome-android-arm64.apk"
+          ls -lh "$APK"
+          SHA256="$(sha256sum "$APK" | awk '{print $1}')"
+
+          cat <<EOF > release_notes.md
+          ## LittleChrome для Android (${TAG})
+
+          Полноценный браузер на официальном движке **Mozilla GeckoView 162** (Gecko + WebRender + Widevine DRM) с интерфейсом в стиле **Google Chrome** и оптимизацией ОЗУ.
+
+          ### Что внутри
+          - **Gecko Memory Saver**: живой индикатор ОЗУ \`🍃\`, настраиваемая автоочистка памяти (1–180 мин), автоусыпление фоновых вкладок с сохранением состояния, низкопотребляющий конфиг Gecko.
+          - **Чистый Chrome-интерфейс**: минималистичная домашняя страница (логотип LittleChrome + строка поиска, без виджетов), кастомизация цвета адресной строки, тёмная/светлая тема, режим «Версия для ПК».
+          - **Приватность**: Strict Enhanced Tracking Protection + встроенный блокировщик рекламы, трекеров и Spotify Canvas (без поломки Widevine DRM), без ИИ и телеметрии.
+          - **E2E-менеджер паролей**: совместим с Windows-версией LittleChrome (\`PBKDF2-SHA256\` + \`HKDF-SHA256\` + \`AES-256-GCM\`), локальное хранение + опциональная синхронизация по Wi-Fi с ПК \`vault-server\`, нативное автозаполнение GeckoView.
+
+          ### Установка
+          1. Скачайте \`LittleChrome-android-arm64.apk\` ниже (для современных 64-битных Android-смартфонов, Android 8.0+).
+          2. Откройте файл на телефоне и разрешите установку из неизвестных источников.
+
+          **SHA-256:** \`${SHA256}\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+            gh release edit "$TAG" --notes-file release_notes.md
+          else
+            gh release create "$TAG" "$APK" \
+              --title "LittleChrome Android ${TAG}" \
+              --notes-file release_notes.md \
+              --target main
+          fi
