@@ -7,7 +7,11 @@ val geckoviewVersion = "162.0.20261204170453"
 
 android {
     namespace = "com.littlechrome.browser"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "com.littlechrome.browser"

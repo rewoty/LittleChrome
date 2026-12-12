@@ -36,7 +36,7 @@ jobs:
           fi
           echo "Using sdkmanager: $SDK_MGR"
           yes | "$SDK_MGR" --licenses >/dev/null 2>&1 || true
-          "$SDK_MGR" "platforms;android-37" "build-tools;36.0.0" || true
+          "$SDK_MGR" "platforms;android-37.2" "build-tools;36.0.0" || true
 
       - name: Set up Gradle 9.9.4
         uses: gradle/actions/setup-gradle@v4
