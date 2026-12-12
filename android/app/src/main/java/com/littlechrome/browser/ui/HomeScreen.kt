@@ -33,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -53,6 +54,7 @@ fun HomeScreen(
     modifier: Modifier = Modifier,
 ) {
     var query by remember { mutableStateOf("") }
+    val focusManager = LocalFocusManager.current
     val colors = MaterialTheme.colorScheme
     val placeholder = when (searchEngine) {
         BrowserSettingsState.SEARCH_DUCKDUCKGO -> "Найдите в DuckDuckGo или введите адрес"
@@ -131,9 +133,11 @@ fun HomeScreen(
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                         keyboardActions = KeyboardActions(
                             onGo = {
-                                if (query.isNotBlank()) {
-                                    onSearchSubmit(query)
+                                val submitted = query.trim()
+                                if (submitted.isNotEmpty()) {
+                                    focusManager.clearFocus()
                                     query = ""
+                                    onSearchSubmit(submitted)
                                 }
                             }
                         ),

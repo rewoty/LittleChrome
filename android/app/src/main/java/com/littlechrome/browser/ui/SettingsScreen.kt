@@ -41,6 +41,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.littlechrome.browser.BuildConfig
 import com.littlechrome.browser.engine.BrowserSettingsState
 import com.littlechrome.browser.engine.MemorySnapshot
 
@@ -282,7 +283,7 @@ fun SettingsScreen(
             // 4. About
             SettingsCard(title = "О браузере") {
                 Text(
-                    text = "LittleChrome Android 1.0",
+                    text = "LittleChrome Android ${BuildConfig.VERSION_NAME}",
                     color = colors.onSurface,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,

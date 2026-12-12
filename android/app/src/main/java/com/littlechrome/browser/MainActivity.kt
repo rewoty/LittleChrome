@@ -1,8 +1,13 @@
 package com.littlechrome.browser
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.view.View
 import android.view.ViewGroup
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
@@ -44,6 +49,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -93,9 +99,11 @@ import com.littlechrome.browser.ui.TabSwitcherScreen
 import com.littlechrome.browser.ui.VaultScreen
 import com.littlechrome.browser.ui.isColorLight
 import com.littlechrome.browser.ui.parseHexColor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
 
@@ -140,9 +148,10 @@ class MainActivity : ComponentActivity() {
             val snackbarHostState = remember { SnackbarHostState() }
             val scope = rememberCoroutineScope()
 
-            var memorySnapshot by remember { mutableStateOf(app.memoryMonitor.sampleMemory()) }
+            var memorySnapshot by remember { mutableStateOf(MemorySnapshot(totalPssMb = 1, privateDirtyMb = 1, processCount = 1)) }
             var isCleaningMemory by remember { mutableStateOf(false) }
             var lastCleanSummary by remember { mutableStateOf<String?>(null) }
+            var lastCrashReport by remember { mutableStateOf(app.consumeLastCrashLog()) }
 
             fun triggerMemoryClean(isAuto: Boolean) {
                 if (isCleaningMemory) return
@@ -170,10 +179,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Live RAM badge poller (every 4 seconds)
+            // Live RAM badge poller (every 4 seconds on IO dispatcher)
             LaunchedEffect(Unit) {
                 while (isActive) {
-                    memorySnapshot = app.memoryMonitor.sampleMemory()
+                    memorySnapshot = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
                     delay(4_000L)
                 }
             }
@@ -189,6 +198,33 @@ class MainActivity : ComponentActivity() {
             }
 
             LittleChromeTheme(themeMode = settings.themeMode) {
+                if (!lastCrashReport.isNullOrBlank()) {
+                    val report = lastCrashReport!!
+                    AlertDialog(
+                        onDismissRequest = { lastCrashReport = null },
+                        title = { Text("Отчёт о предыдущем сбое") },
+                        text = {
+                            Text(
+                                text = report.take(1200),
+                                fontSize = 11.sp,
+                            )
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("LittleChrome Crash", report))
+                                    Toast.makeText(this@MainActivity, "Отчёт скопирован", Toast.LENGTH_SHORT).show()
+                                    lastCrashReport = null
+                                }
+                            ) { Text("Копировать") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { lastCrashReport = null }) { Text("Закрыть") }
+                        },
+                    )
+                }
+
                 when (activeScreenState.value) {
                     ActiveScreen.TABS -> {
                         TabSwitcherScreen(
@@ -389,9 +425,12 @@ private fun BrowserMainScreen(
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                                 keyboardActions = KeyboardActions(
                                     onGo = {
+                                        val submitted = urlInput.trim()
                                         focusManager.clearFocus()
                                         isEditingUrl = false
-                                        onNavigate(urlInput)
+                                        if (submitted.isNotEmpty()) {
+                                            onNavigate(submitted)
+                                        }
                                     }
                                 ),
                                 modifier = Modifier
@@ -607,37 +646,57 @@ private fun BrowserMainScreen(
             }
 
             // Main Web Content / Clean Home Screen
+            // Keep a single GeckoView attached in the hierarchy and only call setSession()
+            // AFTER attachment & WindowInsets are ready (avoids GeckoView 162's null
+            // getRootWindowInsets() crash inside onAttachedToWindow on Android 11+).
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                if (isHome || activeSession == null) {
+                val showWeb = !isHome && activeSession != null
+                val coverArgb = colors.background.toArgb()
+
+                AndroidView(
+                    factory = { ctx ->
+                        GeckoView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                            )
+                            coverUntilFirstPaint(coverArgb)
+                            visibility = View.INVISIBLE
+                        }
+                    },
+                    update = { view ->
+                        view.visibility = if (showWeb) View.VISIBLE else View.INVISIBLE
+                        if (!showWeb) {
+                            if (view.session != null) {
+                                runCatching { view.releaseSession() }
+                            }
+                        } else if (activeSession != null && view.session !== activeSession) {
+                            val targetSession = activeSession
+                            view.post {
+                                if (!view.isAttachedToWindow || !targetSession.isOpen) return@post
+                                if (view.session !== targetSession) {
+                                    runCatching {
+                                        if (view.session != null) {
+                                            view.releaseSession()
+                                        }
+                                        view.coverUntilFirstPaint(coverArgb)
+                                        view.setSession(targetSession)
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    onRelease = { view ->
+                        runCatching { view.releaseSession() }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                if (!showWeb) {
                     HomeScreen(
                         searchEngine = settings.searchEngine,
                         isPrivate = activeTab?.isPrivate == true,
                         onSearchSubmit = onNavigate,
-                    )
-                } else {
-                    val coverArgb = colors.background.toArgb()
-                    AndroidView(
-                        factory = { ctx ->
-                            GeckoView(ctx).apply {
-                                layoutParams = ViewGroup.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                )
-                                coverUntilFirstPaint(coverArgb)
-                                setSession(activeSession)
-                            }
-                        },
-                        update = { view ->
-                            if (view.session !== activeSession) {
-                                view.releaseSession()
-                                view.coverUntilFirstPaint(coverArgb)
-                                view.setSession(activeSession)
-                            }
-                        },
-                        onRelease = { view ->
-                            view.releaseSession()
-                        },
-                        modifier = Modifier.fillMaxSize(),
                     )
                 }
 

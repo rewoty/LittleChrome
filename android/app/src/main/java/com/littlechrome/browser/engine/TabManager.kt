@@ -168,16 +168,24 @@ class TabManager(
             return
         }
         val session = ensureSession(active)
-        updateTab(active.id) {
-            it.copy(
-                url = targetUrl,
-                title = UrlHelper.displayTitleFor(targetUrl, it.title),
-                isHibernated = false,
-                isLoading = true,
-                progress = 10,
-            )
+        val nextTabs = _state.value.tabs.map { tab ->
+            if (tab.id == active.id) {
+                tab.copy(
+                    url = targetUrl,
+                    title = UrlHelper.displayTitleFor(targetUrl, tab.title),
+                    isHibernated = false,
+                    isLoading = true,
+                    progress = 10,
+                )
+            } else {
+                tab
+            }
         }
-        _state.value = _state.value.copy(activeSession = session, pendingPrompt = null)
+        _state.value = _state.value.copy(
+            tabs = nextTabs,
+            activeSession = session,
+            pendingPrompt = null,
+        )
         session.setActive(true)
         session.loadUri(targetUrl)
     }
@@ -350,7 +358,7 @@ class TabManager(
             override fun onLocationChange(
                 session: GeckoSession,
                 url: String?,
-                perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>,
+                perms: List<GeckoSession.PermissionDelegate.ContentPermission>,
                 hasUserGesture: Boolean,
             ) {
                 if (url.isNullOrBlank()) return
