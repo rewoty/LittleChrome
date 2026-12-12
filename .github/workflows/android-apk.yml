@@ -1,0 +1,75 @@
+name: Build Android APK (LittleChrome GeckoView)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      build_universal:
+        description: "Also build universal multi-ABI APK (arm64 + armeabi-v7a + x86_64)"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Accept Android SDK licenses and ensure SDK 37
+        run: |
+          SDK_MGR="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDK_MGR" ]; then
+            SDK_MGR="$(find "${ANDROID_HOME}/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          fi
+          echo "Using sdkmanager: $SDK_MGR"
+          yes | "$SDK_MGR" --licenses >/dev/null 2>&1 || true
+          "$SDK_MGR" "platforms;android-37" "build-tools;36.0.0" || true
+
+      - name: Set up Gradle 9.9.4
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.9.4"
+
+      - name: Run Android unit tests
+        working-directory: android
+        run: gradle testArm64DebugUnitTest --stacktrace
+
+      - name: Build LittleChrome arm64-v8a APK
+        working-directory: android
+        run: gradle assembleArm64Release --stacktrace
+
+      - name: Package arm64 APK artifact
+        run: |
+          mkdir -p dist-android
+          APK_PATH="$(find android/app/build/outputs/apk/arm64/release -name '*.apk' | head -n 1)"
+          echo "Built APK: $APK_PATH"
+          ls -lh "$APK_PATH"
+          cp "$APK_PATH" dist-android/LittleChrome-android-arm64.apk
+
+      - name: Build universal multi-ABI APK (optional)
+        if: ${{ inputs.build_universal == true }}
+        working-directory: android
+        run: |
+          gradle assembleUniversalRelease --stacktrace
+          APK_UNI="$(find app/build/outputs/apk/universal/release -name '*.apk' | head -n 1)"
+          cp "$APK_UNI" ../dist-android/LittleChrome-android-universal.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LittleChrome-Android-APK
+          path: dist-android/*.apk
+          retention-days: 30

@@ -1,0 +1,784 @@
+use crate::auth::{
+    generate_session_token, hash_auth_secret, hash_session_token, normalize_email,
+    verify_auth_secret,
+};
+use crate::db::{Database, DbError, UserRecord, VaultRecord};
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+const SESSION_TTL_DAYS: i64 = 30;
+const MAX_CIPHERTEXT_LEN: usize = 16 * 1024 * 1024; // 16 MB
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct UrlbarTheme {
+    #[serde(default)]
+    pub version: u64,
+    #[serde(default)]
+    pub urlbar_bg: String,
+    #[serde(default)]
+    pub urlbar_border: String,
+    #[serde(default)]
+    pub urlbar_text: String,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Database,
+    pub theme_path: PathBuf,
+    pub theme_tx: watch::Sender<UrlbarTheme>,
+    pub governor: engine::MemoryGovernor,
+}
+
+pub fn load_theme_from_disk(path: &std::path::Path) -> UrlbarTheme {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<UrlbarTheme>(&s).ok())
+        .unwrap_or_default()
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: String,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct ConflictBody {
+    error: String,
+    message: String,
+    latest: VaultRecord,
+}
+
+fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(ErrorBody {
+            error: code.to_string(),
+            message: message.into(),
+        }),
+    )
+        .into_response()
+}
+
+fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let token = value.strip_prefix("Bearer ")?.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<(UserRecord, String), Response> {
+    let token = extract_bearer(headers).ok_or_else(|| {
+        json_error(
+            StatusCode::UNAUTHORIZED,
+            "missing_token",
+            "Требуется авторизация",
+        )
+    })?;
+    let token_hash = hash_session_token(token);
+    let user = state
+        .db
+        .find_user_by_session(&token_hash)
+        .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД"))?
+        .ok_or_else(|| {
+            json_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_session",
+                "Сессия истекла или недействительна",
+            )
+        })?;
+    Ok((user, token_hash))
+}
+
+pub async fn health() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "status": "ok",
+        "service": "littlechrome-vault",
+        "version": env!("CARGO_PKG_VERSION")
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct TrimMemoryRequest {
+    pub pids: Vec<u32>,
+}
+
+/// Мягко возвращает ОС неиспользуемые страницы Working Set для процессов LittleChrome (только firefox.exe)
+/// и возвращает точный объём освобождённого Working Set по данным Windows.
+pub async fn trim_memory(Json(req): Json<TrimMemoryRequest>) -> impl IntoResponse {
+    let stats = inspect_or_trim_firefox_processes(&req.pids, true);
+    Json(serde_json::json!({
+        "ok": true,
+        "trimmed": stats.trimmed,
+        "before_ws_bytes": stats.before_ws_bytes,
+        "after_ws_bytes": stats.after_ws_bytes,
+        "freed_ws_bytes": stats.before_ws_bytes.saturating_sub(stats.after_ws_bytes)
+    }))
+}
+
+/// Читает реальный Windows Working Set (как в Диспетчере задач) для процессов LittleChrome без сброса.
+pub async fn memory_stats(Json(req): Json<TrimMemoryRequest>) -> impl IntoResponse {
+    let stats = inspect_or_trim_firefox_processes(&req.pids, false);
+    Json(serde_json::json!({
+        "ok": true,
+        "working_set_bytes": stats.before_ws_bytes
+    }))
+}
+
+#[derive(Deserialize, Default)]
+pub struct EnginePurgeRequest {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub exclude_pids: Vec<u32>,
+}
+
+/// Нативное Rust-сканирование дерева процессов Gecko (PrivateWorkingSetSize = Task Manager RAM).
+pub async fn engine_memory(State(state): State<AppState>) -> impl IntoResponse {
+    let gov = state.governor.clone();
+    let snap = tokio::task::spawn_blocking(move || gov.scan_memory())
+        .await
+        .unwrap_or_else(|_| state.governor.scan_memory());
+    ([(header::CACHE_CONTROL, "no-store")], Json(snap))
+}
+
+/// Нативное Rust-сжатие памяти Gecko (ProcessMemoryPriority + EcoQoS + K32EmptyWorkingSet).
+pub async fn engine_purge(
+    State(state): State<AppState>,
+    payload: Option<Json<EnginePurgeRequest>>,
+) -> impl IntoResponse {
+    let req = payload.map(|j| j.0).unwrap_or_default();
+    let include_all = req.mode.is_empty() || req.mode == "all";
+    let exclude_pids = req.exclude_pids;
+    let gov = state.governor.clone();
+    let res = tokio::task::spawn_blocking(move || gov.purge(include_all, &exclude_pids))
+        .await
+        .unwrap_or_else(|_| state.governor.purge(include_all, &[]));
+    ([(header::CACHE_CONTROL, "no-store")], Json(res))
+}
+
+/// Приём контекста браузера (parent_pid, active_tab_pid, audible_pids, dragging, focused)
+/// от `littlechrome-bootstrap.js` для адаптивного губернатора памяти.
+pub async fn engine_context(
+    State(state): State<AppState>,
+    Json(ctx): Json<engine::BrowserContext>,
+) -> impl IntoResponse {
+    state.governor.update_context(ctx);
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "ok": true })),
+    )
+}
+
+#[derive(Deserialize)]
+pub struct ThemeWaitQuery {
+    pub v: Option<u64>,
+}
+
+pub async fn get_theme(State(state): State<AppState>) -> impl IntoResponse {
+    let cur = state.theme_tx.borrow().clone();
+    Json(cur)
+}
+
+pub async fn wait_theme(
+    State(state): State<AppState>,
+    Query(q): Query<ThemeWaitQuery>,
+) -> impl IntoResponse {
+    let known = q.v.unwrap_or(0);
+    let mut rx = state.theme_tx.subscribe();
+    {
+        let cur = rx.borrow().clone();
+        if cur.version > known {
+            return Json(cur);
+        }
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(300), rx.changed()).await;
+    let cur = rx.borrow().clone();
+    Json(cur)
+}
+
+#[derive(Deserialize)]
+pub struct SetThemeRequest {
+    #[serde(default)]
+    pub urlbar_bg: String,
+    #[serde(default)]
+    pub urlbar_border: String,
+    #[serde(default)]
+    pub urlbar_text: String,
+}
+
+fn sanitize_css_color(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if s.len() <= 32
+        && s.starts_with('#')
+        && s[1..].chars().all(|c| c.is_ascii_hexdigit())
+        && matches!(s.len(), 4 | 7 | 9)
+    {
+        return s.to_string();
+    }
+    String::new()
+}
+
+pub async fn set_theme(
+    State(state): State<AppState>,
+    Json(req): Json<SetThemeRequest>,
+) -> impl IntoResponse {
+    let prev = state.theme_tx.borrow().clone();
+    let next = UrlbarTheme {
+        version: prev.version.saturating_add(1),
+        urlbar_bg: sanitize_css_color(&req.urlbar_bg),
+        urlbar_border: sanitize_css_color(&req.urlbar_border),
+        urlbar_text: sanitize_css_color(&req.urlbar_text),
+    };
+    if let Some(parent) = state.theme_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json_str) = serde_json::to_string_pretty(&next) {
+        let _ = std::fs::write(&state.theme_path, json_str);
+    }
+    let _ = state.theme_tx.send(next.clone());
+    Json(next)
+}
+
+struct TrimStats {
+    trimmed: usize,
+    before_ws_bytes: u64,
+    after_ws_bytes: u64,
+}
+
+#[cfg(target_os = "windows")]
+fn inspect_or_trim_firefox_processes(pids: &[u32], do_trim: bool) -> TrimStats {
+    use std::ffi::c_void;
+
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCountersEx {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn QueryFullProcessImageNameW(
+            h_proc: *mut c_void,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn SetProcessWorkingSetSize(h_proc: *mut c_void, min_size: usize, max_size: usize) -> i32;
+        fn K32GetProcessMemoryInfo(
+            h_proc: *mut c_void,
+            pmc: *mut ProcessMemoryCountersEx,
+            cb: u32,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    let mut stats = TrimStats {
+        trimmed: 0,
+        before_ws_bytes: 0,
+        after_ws_bytes: 0,
+    };
+
+    let access = if do_trim {
+        PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION
+    } else {
+        PROCESS_QUERY_LIMITED_INFORMATION
+    };
+
+    for &pid in pids.iter().take(64) {
+        unsafe {
+            let h = OpenProcess(access, 0, pid);
+            if h.is_null() {
+                continue;
+            }
+            let mut buf = [0u16; 520];
+            let mut len = buf.len() as u32;
+            let ok_name = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+            if ok_name {
+                let path = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
+                if path.ends_with("\\firefox.exe")
+                    || path.ends_with("\\librewolf.exe")
+                    || path.ends_with("\\waterfox.exe")
+                {
+                    let mut before_pmc = ProcessMemoryCountersEx {
+                        cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
+                        ..Default::default()
+                    };
+                    if K32GetProcessMemoryInfo(h, &mut before_pmc, before_pmc.cb) != 0 {
+                        stats.before_ws_bytes += before_pmc.working_set_size as u64;
+                    }
+
+                    if do_trim {
+                        if SetProcessWorkingSetSize(h, usize::MAX, usize::MAX) != 0 {
+                            stats.trimmed += 1;
+                        }
+
+                        let mut after_pmc = ProcessMemoryCountersEx {
+                            cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
+                            ..Default::default()
+                        };
+                        if K32GetProcessMemoryInfo(h, &mut after_pmc, after_pmc.cb) != 0 {
+                            stats.after_ws_bytes += after_pmc.working_set_size as u64;
+                        }
+                    } else {
+                        stats.after_ws_bytes = stats.before_ws_bytes;
+                    }
+                }
+            }
+            CloseHandle(h);
+        }
+    }
+    stats
+}
+
+#[cfg(not(target_os = "windows"))]
+fn inspect_or_trim_firefox_processes(_pids: &[u32], _do_trim: bool) -> TrimStats {
+    TrimStats {
+        trimmed: 0,
+        before_ws_bytes: 0,
+        after_ws_bytes: 0,
+    }
+}
+
+/// Аппаратная позиция курсора (физические пиксели экрана) и состояние ЛКМ.
+/// Нужна для перетаскивания вкладок, когда курсор ушёл за пределы окна браузера
+/// и Gecko перестал присылать pointermove.
+#[derive(Serialize)]
+pub struct CursorResponse {
+    pub ok: bool,
+    pub x: i32,
+    pub y: i32,
+    pub lmb: bool,
+}
+
+pub async fn cursor_pos() -> impl IntoResponse {
+    let (ok, x, y, lmb) = read_hw_cursor();
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(CursorResponse { ok, x, y, lmb }),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn read_hw_cursor() -> (bool, i32, i32, bool) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetCursorPos(pt: *mut Point) -> i32;
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn SetThreadDpiAwarenessContext(ctx: isize) -> isize;
+    }
+
+    // PER_MONITOR_AWARE_V2: координаты в физических пикселях, как у самого Gecko
+    const DPI_PER_MONITOR_V2: isize = -4;
+
+    const VK_LBUTTON: i32 = 0x01;
+    const VK_RBUTTON: i32 = 0x02;
+    const SM_SWAPBUTTON: i32 = 23;
+
+    unsafe {
+        let prev_ctx = SetThreadDpiAwarenessContext(DPI_PER_MONITOR_V2);
+        let mut pt = Point::default();
+        let ok = GetCursorPos(&mut pt) != 0;
+        if prev_ctx != 0 {
+            SetThreadDpiAwarenessContext(prev_ctx);
+        }
+        // GetAsyncKeyState работает с физическими кнопками: учитываем «левшу»
+        let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        let lmb = GetAsyncKeyState(vk) < 0;
+        (ok, pt.x, pt.y, lmb)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_hw_cursor() -> (bool, i32, i32, bool) {
+    (false, 0, 0, false)
+}
+
+#[derive(Deserialize)]
+pub struct RegisterRequest {
+    pub email: String,
+    pub auth_hash: String,
+    pub initial_iv: String,
+    pub initial_ciphertext: String,
+}
+
+#[derive(Serialize)]
+pub struct AuthResponse {
+    pub token: String,
+    pub user_id: String,
+    pub email: String,
+}
+
+pub async fn register(
+    State(state): State<AppState>,
+    Json(req): Json<RegisterRequest>,
+) -> Response {
+    let Some(email) = normalize_email(&req.email) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_email",
+            "Введите корректный email",
+        );
+    };
+    if req.auth_hash.len() < 16 || req.auth_hash.len() > 256 {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_auth_hash",
+            "Некорректный формат ключа аутентификации",
+        );
+    }
+    if req.initial_iv.is_empty()
+        || req.initial_ciphertext.is_empty()
+        || req.initial_ciphertext.len() > MAX_CIPHERTEXT_LEN
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_vault",
+            "Некорректный начальный контейнер хранилища",
+        );
+    }
+
+    let verifier = match hash_auth_secret(&req.auth_hash) {
+        Ok(v) => v,
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "hash_error",
+                "Ошибка обработки ключа",
+            )
+        }
+    };
+
+    let user_id = Uuid::new_v4().to_string();
+    match state.db.create_user_with_vault(
+        &user_id,
+        &email,
+        &verifier,
+        &req.initial_iv,
+        &req.initial_ciphertext,
+    ) {
+        Ok(()) => {}
+        Err(DbError::EmailExists) => {
+            return json_error(
+                StatusCode::CONFLICT,
+                "email_exists",
+                "Аккаунт с этим email уже зарегистрирован",
+            );
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "Не удалось создать аккаунт",
+            );
+        }
+    }
+
+    let token = generate_session_token();
+    let token_hash = hash_session_token(&token);
+    if state
+        .db
+        .create_session(&token_hash, &user_id, SESSION_TTL_DAYS)
+        .is_err()
+    {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "session_error",
+            "Не удалось создать сессию",
+        );
+    }
+
+    (
+        StatusCode::CREATED,
+        Json(AuthResponse {
+            token,
+            user_id,
+            email,
+        }),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct LoginRequest {
+    pub email: String,
+    pub auth_hash: String,
+}
+
+pub async fn login(State(state): State<AppState>, Json(req): Json<LoginRequest>) -> Response {
+    let Some(email) = normalize_email(&req.email) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_email",
+            "Введите корректный email",
+        );
+    };
+
+    let user = match state.db.find_user_by_email(&email) {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_credentials",
+                "Неверный email или мастер-пароль",
+            );
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "Ошибка проверки учётных данных",
+            );
+        }
+    };
+
+    if !verify_auth_secret(&req.auth_hash, &user.auth_verifier) {
+        return json_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "Неверный email или мастер-пароль",
+        );
+    }
+
+    let token = generate_session_token();
+    let token_hash = hash_session_token(&token);
+    if state
+        .db
+        .create_session(&token_hash, &user.id, SESSION_TTL_DAYS)
+        .is_err()
+    {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "session_error",
+            "Не удалось создать сессию",
+        );
+    }
+
+    (
+        StatusCode::OK,
+        Json(AuthResponse {
+            token,
+            user_id: user.id,
+            email: user.email,
+        }),
+    )
+        .into_response()
+}
+
+pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(token) = extract_bearer(&headers) {
+        let token_hash = hash_session_token(token);
+        let _ = state.db.delete_session(&token_hash);
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (user, _) = match require_auth(&state, &headers) {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+    Json(serde_json::json!({
+        "user_id": user.id,
+        "email": user.email,
+        "created_at": user.created_at
+    }))
+    .into_response()
+}
+
+pub async fn get_vault(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (user, _) = match require_auth(&state, &headers) {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+
+    match state.db.get_vault(&user.id) {
+        Ok(vault) => Json(vault).into_response(),
+        Err(DbError::NotFound) => json_error(
+            StatusCode::NOT_FOUND,
+            "vault_not_found",
+            "Хранилище не найдено",
+        ),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            "Ошибка чтения хранилища",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct UpdateVaultRequest {
+    pub expected_version: i64,
+    pub iv: String,
+    pub ciphertext: String,
+}
+
+pub async fn put_vault(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateVaultRequest>,
+) -> Response {
+    let (user, _) = match require_auth(&state, &headers) {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+
+    if req.iv.is_empty()
+        || req.ciphertext.is_empty()
+        || req.ciphertext.len() > MAX_CIPHERTEXT_LEN
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_vault",
+            "Некорректный формат зашифрованного хранилища",
+        );
+    }
+
+    match state
+        .db
+        .update_vault(&user.id, req.expected_version, &req.iv, &req.ciphertext)
+    {
+        Ok(updated) => Json(updated).into_response(),
+        Err(DbError::VersionConflict(latest)) => (
+            StatusCode::CONFLICT,
+            Json(ConflictBody {
+                error: "version_conflict".into(),
+                message: "Хранилище было изменено на другом устройстве или вкладке".into(),
+                latest,
+            }),
+        )
+            .into_response(),
+        Err(DbError::NotFound) => json_error(
+            StatusCode::NOT_FOUND,
+            "vault_not_found",
+            "Хранилище не найдено",
+        ),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            "Ошибка сохранения хранилища",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_auth_hash: String,
+    pub new_auth_hash: String,
+    pub expected_version: i64,
+    pub iv: String,
+    pub ciphertext: String,
+}
+
+pub async fn change_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ChangePasswordRequest>,
+) -> Response {
+    let (user, token_hash) = match require_auth(&state, &headers) {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+
+    let fresh_user = match state.db.find_user_by_id(&user.id) {
+        Ok(Some(u)) => u,
+        _ => {
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_session",
+                "Пользователь не найден",
+            )
+        }
+    };
+
+    if !verify_auth_secret(&req.current_auth_hash, &fresh_user.auth_verifier) {
+        return json_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "Текущий мастер-пароль указан неверно",
+        );
+    }
+
+    if req.new_auth_hash.len() < 16 || req.new_auth_hash.len() > 256 {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_auth_hash",
+            "Некорректный формат нового ключа",
+        );
+    }
+
+    let new_verifier = match hash_auth_secret(&req.new_auth_hash) {
+        Ok(v) => v,
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "hash_error",
+                "Ошибка хеширования нового ключа",
+            )
+        }
+    };
+
+    match state.db.change_password_and_vault(
+        &user.id,
+        &new_verifier,
+        req.expected_version,
+        &req.iv,
+        &req.ciphertext,
+        &token_hash,
+    ) {
+        Ok(updated) => Json(updated).into_response(),
+        Err(DbError::VersionConflict(latest)) => (
+            StatusCode::CONFLICT,
+            Json(ConflictBody {
+                error: "version_conflict".into(),
+                message: "Хранилище изменилось, повторите попытку".into(),
+                latest,
+            }),
+        )
+            .into_response(),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            "Ошибка смены мастер-пароля",
+        ),
+    }
+}

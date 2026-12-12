@@ -1,0 +1,460 @@
+package com.littlechrome.browser.vault
+
+import android.content.Context
+import com.littlechrome.browser.engine.UrlHelper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import org.mozilla.geckoview.Autocomplete
+import org.mozilla.geckoview.GeckoResult
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.UUID
+import javax.crypto.SecretKey
+
+data class VaultUiState(
+    val isUnlocked: Boolean = false,
+    val hasLocalVault: Boolean = false,
+    val email: String = "",
+    val serverUrl: String = "",
+    val items: List<VaultItem> = emptyList(),
+    val statusMessage: String? = null,
+    val isBusy: Boolean = false,
+)
+
+/**
+ * Local Zero-Knowledge Password Manager with optional LAN sync to Desktop `vault-server`
+ * AND native GeckoView `Autocomplete.StorageDelegate` integration.
+ */
+class VaultManager(context: Context) : Autocomplete.StorageDelegate {
+
+    private val appContext = context.applicationContext
+    private val vaultFile = File(appContext.filesDir, "littlechrome_vault.json")
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var encryptionKey: SecretKey? = null
+    @Volatile
+    private var authToken: String? = null
+    @Volatile
+    private var version: Long = 1L
+    @Volatile
+    private var currentVault: VaultData = VaultData()
+
+    private val _state = MutableStateFlow(
+        VaultUiState(
+            hasLocalVault = vaultFile.exists(),
+            email = readStoredEmail(),
+        )
+    )
+    val state: StateFlow<VaultUiState> = _state.asStateFlow()
+
+    private fun readStoredEmail(): String {
+        if (!vaultFile.exists()) return ""
+        return runCatching {
+            JSONObject(vaultFile.readText()).optString("email", "")
+        }.getOrDefault("")
+    }
+
+    suspend fun unlockOrCreate(
+        email: String,
+        masterPassword: String,
+        serverUrl: String,
+        isRegister: Boolean,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val normEmail = VaultCrypto.normalizeEmail(email)
+        val cleanServer = serverUrl.trim().trimEnd('/')
+        if (normEmail.isEmpty() || masterPassword.length < 6) {
+            return@withContext Result.failure(IllegalArgumentException("Укажите email и мастер-пароль (от 6 символов)"))
+        }
+
+        _state.value = _state.value.copy(isBusy = true, statusMessage = null)
+        try {
+            val derived = VaultCrypto.deriveKeys(normEmail, masterPassword)
+
+            if (cleanServer.isNotEmpty()) {
+                // Sync with Desktop LittleChrome vault-server
+                val syncResult = syncWithDesktopServer(
+                    serverUrl = cleanServer,
+                    email = normEmail,
+                    derived = derived,
+                    isRegister = isRegister,
+                )
+                if (syncResult.isSuccess) {
+                    val msg = syncResult.getOrDefault("Синхронизировано")
+                    _state.value = VaultUiState(
+                        isUnlocked = true,
+                        hasLocalVault = vaultFile.exists(),
+                        email = normEmail,
+                        serverUrl = cleanServer,
+                        items = activeItems(),
+                        statusMessage = msg,
+                        isBusy = false,
+                    )
+                    return@withContext Result.success(msg)
+                } else {
+                    val err = syncResult.exceptionOrNull()?.message ?: "Сервер недоступен"
+                    // Fall back to local encrypted cache if present
+                    if (vaultFile.exists() && tryUnlockLocal(normEmail, derived.encryptionKey)) {
+                        val fallbackMsg = "Офлайн-режим ($err)"
+                        _state.value = VaultUiState(
+                            isUnlocked = true,
+                            hasLocalVault = true,
+                            email = normEmail,
+                            serverUrl = cleanServer,
+                            items = activeItems(),
+                            statusMessage = fallbackMsg,
+                            isBusy = false,
+                        )
+                        return@withContext Result.success(fallbackMsg)
+                    }
+                    _state.value = _state.value.copy(isBusy = false, statusMessage = err)
+                    return@withContext Result.failure(IllegalStateException(err))
+                }
+            }
+
+            // Pure offline local E2E vault
+            if (isRegister || !vaultFile.exists()) {
+                encryptionKey = derived.encryptionKey
+                currentVault = VaultData()
+                version = 1L
+                persistLocal(normEmail)
+                val msg = "Локальное E2E-хранилище создано"
+                _state.value = VaultUiState(
+                    isUnlocked = true,
+                    hasLocalVault = true,
+                    email = normEmail,
+                    serverUrl = "",
+                    items = emptyList(),
+                    statusMessage = msg,
+                    isBusy = false,
+                )
+                return@withContext Result.success(msg)
+            }
+
+            if (!tryUnlockLocal(normEmail, derived.encryptionKey)) {
+                val msg = "Неверный email или мастер-пароль"
+                _state.value = _state.value.copy(isBusy = false, statusMessage = msg)
+                return@withContext Result.failure(IllegalArgumentException(msg))
+            }
+
+            val msg = "Хранилище разблокировано"
+            _state.value = VaultUiState(
+                isUnlocked = true,
+                hasLocalVault = true,
+                email = normEmail,
+                serverUrl = "",
+                items = activeItems(),
+                statusMessage = msg,
+                isBusy = false,
+            )
+            Result.success(msg)
+        } catch (e: Exception) {
+            val msg = e.message ?: "Ошибка разблокировки"
+            _state.value = _state.value.copy(isBusy = false, statusMessage = msg)
+            Result.failure(e)
+        }
+    }
+
+    fun lock() {
+        encryptionKey = null
+        authToken = null
+        currentVault = VaultData()
+        _state.value = VaultUiState(
+            isUnlocked = false,
+            hasLocalVault = vaultFile.exists(),
+            email = readStoredEmail(),
+            serverUrl = _state.value.serverUrl,
+            items = emptyList(),
+            statusMessage = "Хранилище заблокировано",
+        )
+    }
+
+    suspend fun saveItem(
+        name: String,
+        url: String,
+        username: String,
+        password: String,
+        notes: String = "",
+        existingId: String? = null,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val key = encryptionKey ?: return@withContext Result.failure(IllegalStateException("Хранилище заблокировано"))
+        val now = System.currentTimeMillis()
+        val list = currentVault.items.toMutableList()
+        val existingIdx = if (existingId != null) list.indexOfFirst { it.id == existingId } else -1
+
+        if (existingIdx >= 0) {
+            val prev = list[existingIdx]
+            list[existingIdx] = prev.copy(
+                name = name.ifBlank { UrlHelper.extractHost(url).ifEmpty { url } },
+                url = url.trim(),
+                username = username.trim(),
+                password = password,
+                notes = notes,
+                updatedAt = now,
+                deleted = false,
+            )
+        } else {
+            list.add(
+                VaultItem(
+                    id = UUID.randomUUID().toString(),
+                    name = name.ifBlank { UrlHelper.extractHost(url).ifEmpty { url } },
+                    url = url.trim(),
+                    username = username.trim(),
+                    password = password,
+                    notes = notes,
+                    createdAt = now,
+                    updatedAt = now,
+                    deleted = false,
+                )
+            )
+        }
+
+        currentVault = currentVault.copy(items = list)
+        persistLocal(_state.value.email, key)
+        pushToServerIfConfigured(key)
+        _state.value = _state.value.copy(
+            items = activeItems(),
+            statusMessage = "Пароль сохранён",
+        )
+        Result.success(Unit)
+    }
+
+    suspend fun deleteItem(id: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val key = encryptionKey ?: return@withContext Result.failure(IllegalStateException("Хранилище заблокировано"))
+        val now = System.currentTimeMillis()
+        val updated = currentVault.items.map { item ->
+            if (item.id == id) item.copy(deleted = true, updatedAt = now) else item
+        }
+        currentVault = currentVault.copy(items = updated)
+        persistLocal(_state.value.email, key)
+        pushToServerIfConfigured(key)
+        _state.value = _state.value.copy(
+            items = activeItems(),
+            statusMessage = "Запись удалена",
+        )
+        Result.success(Unit)
+    }
+
+    // ==================== GeckoView Autocomplete.StorageDelegate ====================
+
+    override fun onLoginFetch(domain: String): GeckoResult<Array<Autocomplete.LoginEntry>> {
+        if (encryptionKey == null) {
+            return GeckoResult.fromValue(emptyArray())
+        }
+        val cleanDomain = domain.lowercase().removePrefix("www.")
+        val matches = activeItems().filter { item ->
+            val host = UrlHelper.extractHost(item.url)
+            host.isNotEmpty() && (host == cleanDomain || host.endsWith(".$cleanDomain") || cleanDomain.endsWith(".$host"))
+        }.map { item ->
+            toGeckoLoginEntry(item, domain)
+        }.toTypedArray()
+        return GeckoResult.fromValue(matches)
+    }
+
+    override fun onLoginFetch(): GeckoResult<Array<Autocomplete.LoginEntry>> {
+        if (encryptionKey == null) {
+            return GeckoResult.fromValue(emptyArray())
+        }
+        val entries = activeItems().map { toGeckoLoginEntry(it, UrlHelper.extractHost(it.url)) }.toTypedArray()
+        return GeckoResult.fromValue(entries)
+    }
+
+    override fun onLoginSave(login: Autocomplete.LoginEntry) {
+        if (encryptionKey == null) return
+        scope.launch {
+            val origin = login.origin
+            val host = UrlHelper.extractHost(origin)
+            val existing = activeItems().firstOrNull {
+                UrlHelper.extractHost(it.url) == host && it.username.equals(login.username, ignoreCase = true)
+            }
+            saveItem(
+                name = host.ifEmpty { origin },
+                url = origin,
+                username = login.username,
+                password = login.password,
+                existingId = existing?.id,
+            )
+        }
+    }
+
+    private fun toGeckoLoginEntry(item: VaultItem, fallbackDomain: String): Autocomplete.LoginEntry {
+        val origin = UrlHelper.extractOrigin(item.url).ifEmpty {
+            if (fallbackDomain.startsWith("http")) fallbackDomain else "https://$fallbackDomain"
+        }
+        return Autocomplete.LoginEntry.Builder()
+            .guid(item.id)
+            .origin(origin)
+            .formActionOrigin(origin)
+            .username(item.username)
+            .password(item.password)
+            .build()
+    }
+
+    private fun activeItems(): List<VaultItem> =
+        currentVault.items.filter { !it.deleted }.sortedByDescending { it.updatedAt }
+
+    private fun tryUnlockLocal(email: String, key: SecretKey): Boolean {
+        if (!vaultFile.exists()) return false
+        return try {
+            val obj = JSONObject(vaultFile.readText())
+            val storedEmail = obj.optString("email", "")
+            if (storedEmail.isNotEmpty() && storedEmail != email) return false
+            val iv = obj.getString("iv")
+            val ct = obj.getString("ciphertext")
+            val decrypted = VaultCrypto.decryptVault(key, iv, ct)
+            encryptionKey = key
+            currentVault = decrypted
+            version = obj.optLong("version", 1L)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun persistLocal(email: String, key: SecretKey? = encryptionKey) {
+        val activeKey = key ?: return
+        val enc = VaultCrypto.encryptVault(activeKey, currentVault)
+        val obj = JSONObject().apply {
+            put("email", email)
+            put("version", version)
+            put("iv", enc.iv)
+            put("ciphertext", enc.ciphertext)
+        }
+        vaultFile.writeText(obj.toString())
+    }
+
+    private fun syncWithDesktopServer(
+        serverUrl: String,
+        email: String,
+        derived: DerivedVaultKeys,
+        isRegister: Boolean,
+    ): Result<String> {
+        return try {
+            if (isRegister) {
+                val empty = VaultData()
+                val enc = VaultCrypto.encryptVault(derived.encryptionKey, empty)
+                val body = JSONObject().apply {
+                    put("email", email)
+                    put("auth_hash", derived.authHash)
+                    put("initial_iv", enc.iv)
+                    put("initial_ciphertext", enc.ciphertext)
+                }
+                val resp = httpJson("$serverUrl/api/auth/register", "POST", body.toString(), null)
+                if (resp.first !in 200..299) {
+                    return Result.failure(IllegalStateException(resp.second.optString("message", "Ошибка регистрации (${resp.first})")))
+                }
+                authToken = resp.second.getString("token")
+                encryptionKey = derived.encryptionKey
+                currentVault = empty
+                version = 1L
+                persistLocal(email)
+                return Result.success("Аккаунт создан и синхронизирован")
+            }
+
+            val loginBody = JSONObject().apply {
+                put("email", email)
+                put("auth_hash", derived.authHash)
+            }
+            val loginResp = httpJson("$serverUrl/api/auth/login", "POST", loginBody.toString(), null)
+            if (loginResp.first !in 200..299) {
+                return Result.failure(IllegalStateException(loginResp.second.optString("message", "Ошибка входа (${loginResp.first})")))
+            }
+            val token = loginResp.second.getString("token")
+            val vaultResp = httpJson("$serverUrl/api/vault", "GET", null, token)
+            if (vaultResp.first !in 200..299) {
+                return Result.failure(IllegalStateException("Не удалось загрузить хранилище (${vaultResp.first})"))
+            }
+            val remote = VaultCrypto.decryptVault(
+                derived.encryptionKey,
+                vaultResp.second.getString("iv"),
+                vaultResp.second.getString("ciphertext"),
+            )
+            authToken = token
+            encryptionKey = derived.encryptionKey
+            currentVault = remote
+            version = vaultResp.second.optLong("version", 1L)
+            persistLocal(email)
+            Result.success("Синхронизировано с ПК (${activeItems().size} записей)")
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun pushToServerIfConfigured(key: SecretKey) {
+        val server = _state.value.serverUrl.trim().trimEnd('/')
+        val token = authToken
+        if (server.isEmpty() || token.isNullOrEmpty()) return
+        runCatching {
+            val enc = VaultCrypto.encryptVault(key, currentVault)
+            val body = JSONObject().apply {
+                put("expected_version", version)
+                put("iv", enc.iv)
+                put("ciphertext", enc.ciphertext)
+            }
+            val resp = httpJson("$server/api/vault", "PUT", body.toString(), token)
+            if (resp.first in 200..299) {
+                version = resp.second.optLong("version", version + 1)
+                persistLocal(_state.value.email, key)
+            } else if (resp.first == 409) {
+                val latest = resp.second.optJSONObject("latest") ?: return@runCatching
+                val remote = VaultCrypto.decryptVault(
+                    key,
+                    latest.getString("iv"),
+                    latest.getString("ciphertext"),
+                )
+                currentVault = VaultCrypto.mergeVaults(currentVault, remote)
+                version = latest.optLong("version", version)
+                val mergedEnc = VaultCrypto.encryptVault(key, currentVault)
+                val retryBody = JSONObject().apply {
+                    put("expected_version", version)
+                    put("iv", mergedEnc.iv)
+                    put("ciphertext", mergedEnc.ciphertext)
+                }
+                val retry = httpJson("$server/api/vault", "PUT", retryBody.toString(), token)
+                if (retry.first in 200..299) {
+                    version = retry.second.optLong("version", version + 1)
+                    persistLocal(_state.value.email, key)
+                }
+            }
+        }
+    }
+
+    private fun httpJson(
+        urlStr: String,
+        method: String,
+        body: String?,
+        bearerToken: String?,
+    ): Pair<Int, JSONObject> {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 6000
+            readTimeout = 8000
+            setRequestProperty("Accept", "application/json")
+            if (bearerToken != null) {
+                setRequestProperty("Authorization", "Bearer $bearerToken")
+            }
+            if (body != null) {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            }
+        }
+        return try {
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+            val json = runCatching { JSONObject(text) }.getOrDefault(JSONObject())
+            code to json
+        } finally {
+            conn.disconnect()
+        }
+    }
+}

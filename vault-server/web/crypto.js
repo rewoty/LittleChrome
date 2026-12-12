@@ -1,0 +1,236 @@
+// ============================================================================
+// GeckoChrome Vault — E2E Zero-Knowledge Cryptography (WebCrypto API)
+// Идентичный протокол используется на веб-сайте и в расширении Firefox.
+// ============================================================================
+
+const VaultCrypto = (() => {
+  const PBKDF2_ITERATIONS = 310000;
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  function toBase64(bytes) {
+    const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < arr.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, arr.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  function fromBase64(b64) {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  }
+
+  function normalizeEmail(email) {
+    return String(email || "").trim().toLowerCase();
+  }
+
+  /**
+   * Из (email, masterPassword) локально выводит:
+   *  - encryptionKey (CryptoKey AES-256-GCM — НИКОГДА не отправляется на сервер)
+   *  - authHash (Base64 строка — отправляется на сервер, где дополнительно хешируется Argon2id)
+   */
+  async function deriveKeys(email, masterPassword) {
+    const normEmail = normalizeEmail(email);
+    const baseKey = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(masterPassword),
+      "PBKDF2",
+      false,
+      ["deriveBits"]
+    );
+
+    const masterSalt = encoder.encode(`GeckoChromeVault:v1:master:${normEmail}`);
+    const masterBits = await crypto.subtle.deriveBits(
+      {
+        name: "PBKDF2",
+        salt: masterSalt,
+        iterations: PBKDF2_ITERATIONS,
+        hash: "SHA-256",
+      },
+      baseKey,
+      256
+    );
+
+    const hkdfKey = await crypto.subtle.importKey(
+      "raw",
+      masterBits,
+      "HKDF",
+      false,
+      ["deriveKey", "deriveBits"]
+    );
+
+    const encryptionKey = await crypto.subtle.deriveKey(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: encoder.encode("GeckoChromeVault:v1:enc-salt"),
+        info: encoder.encode("vault-encryption-key"),
+      },
+      hkdfKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+
+    const authBits = await crypto.subtle.deriveBits(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: encoder.encode("GeckoChromeVault:v1:auth-salt"),
+        info: encoder.encode("server-auth-hash"),
+      },
+      hkdfKey,
+      256
+    );
+
+    return {
+      encryptionKey,
+      authHash: toBase64(new Uint8Array(authBits)),
+    };
+  }
+
+  async function encryptVault(encryptionKey, vaultObj) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const plaintext = encoder.encode(JSON.stringify(vaultObj));
+    const ciphertext = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv },
+      encryptionKey,
+      plaintext
+    );
+    return {
+      iv: toBase64(iv),
+      ciphertext: toBase64(new Uint8Array(ciphertext)),
+    };
+  }
+
+  async function decryptVault(encryptionKey, ivB64, ciphertextB64) {
+    const iv = fromBase64(ivB64);
+    const ciphertext = fromBase64(ciphertextB64);
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv },
+      encryptionKey,
+      ciphertext
+    );
+    const parsed = JSON.parse(decoder.decode(plainBuf));
+    if (!parsed || !Array.isArray(parsed.items)) {
+      return { schema: 1, items: [], neverSave: [] };
+    }
+    if (!Array.isArray(parsed.neverSave)) {
+      parsed.neverSave = [];
+    }
+    return parsed;
+  }
+
+  /**
+   * Слияние двух версий хранилища при конфликте (409 Conflict):
+   * побеждает запись с более свежим updatedAt (учитывает мягкое удаление deleted).
+   */
+  function mergeVaults(localVault, remoteVault) {
+    const byId = new Map();
+    for (const item of remoteVault.items || []) {
+      byId.set(item.id, item);
+    }
+    for (const item of localVault.items || []) {
+      const prev = byId.get(item.id);
+      if (!prev || (item.updatedAt || 0) >= (prev.updatedAt || 0)) {
+        byId.set(item.id, item);
+      }
+    }
+    const neverSet = new Set([
+      ...(remoteVault.neverSave || []),
+      ...(localVault.neverSave || []),
+    ]);
+    return {
+      schema: 1,
+      items: Array.from(byId.values()),
+      neverSave: Array.from(neverSet),
+    };
+  }
+
+  function generatePassword(options = {}) {
+    const length = Math.max(8, Math.min(64, Number(options.length) || 18));
+    const useUpper = options.upper !== false;
+    const useLower = options.lower !== false;
+    const useDigits = options.digits !== false;
+    const useSymbols = options.symbols !== false;
+
+    const sets = [];
+    if (useUpper) sets.push("ABCDEFGHJKLMNPQRSTUVWXYZ");
+    if (useLower) sets.push("abcdefghijkmnopqrstuvwxyz");
+    if (useDigits) sets.push("23456789");
+    if (useSymbols) sets.push("!@#$%^&*()-_=+[]{}?");
+    if (sets.length === 0) sets.push("abcdefghijkmnopqrstuvwxyz23456789");
+
+    const all = sets.join("");
+    const result = [];
+    const randIndex = (max) => {
+      const limit = Math.floor(0x100000000 / max) * max;
+      const buf = new Uint32Array(1);
+      let v;
+      do {
+        crypto.getRandomValues(buf);
+        v = buf[0];
+      } while (v >= limit);
+      return v % max;
+    };
+
+    for (const set of sets) {
+      result.push(set[randIndex(set.length)]);
+    }
+    while (result.length < length) {
+      result.push(all[randIndex(all.length)]);
+    }
+    for (let i = result.length - 1; i > 0; i--) {
+      const j = randIndex(i + 1);
+      [result[i], result[j]] = [result[j], result[i]];
+    }
+    return result.join("");
+  }
+
+  function evaluateStrength(password) {
+    const p = String(password || "");
+    if (!p) return { score: 0, label: "Пустой", level: "weak" };
+    let score = 0;
+    if (p.length >= 8) score += 1;
+    if (p.length >= 12) score += 1;
+    if (p.length >= 16) score += 1;
+    if (/[a-z]/.test(p) && /[A-Z]/.test(p)) score += 1;
+    if (/\d/.test(p)) score += 1;
+    if (/[^A-Za-z0-9]/.test(p)) score += 1;
+    if (/^(123456|password|qwerty|admin|111111)/i.test(p)) score = Math.min(score, 1);
+
+    if (score <= 2 || p.length < 8) {
+      return { score, label: "Слабый", level: "weak" };
+    }
+    if (score <= 4) {
+      return { score, label: "Средний", level: "medium" };
+    }
+    return { score, label: "Надёжный", level: "strong" };
+  }
+
+  function randomId() {
+    if (crypto.randomUUID) return crypto.randomUUID();
+    const b = crypto.getRandomValues(new Uint8Array(16));
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const hex = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+
+  return {
+    deriveKeys,
+    encryptVault,
+    decryptVault,
+    mergeVaults,
+    generatePassword,
+    evaluateStrength,
+    randomId,
+  };
+})();

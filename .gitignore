@@ -1,0 +1,47 @@
+# ============================================================================
+# Personal / Private Runtime Data (NEVER commit!)
+# Contains personal encrypted vault DB, Firefox cookies, sessions & logs.
+# ============================================================================
+data/
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# ============================================================================
+# Desktop Rust Build Artifacts & Machine-Specific Shortcuts
+# ============================================================================
+target/
+bin/
+LittleChrome.lnk
+.cargo/config.toml
+
+# ============================================================================
+# Android Build Artifacts, Local SDK Config & Signing Secrets
+# ============================================================================
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/*.iml
+android/app/*.iml
+android/captures/
+android/.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.jks
+*.keystore
+dist-android/
+
+# ============================================================================
+# OS / Editor Noise
+# ============================================================================
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.bak
+*.old

@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <title>Новая вкладка</title>
+  <link rel="icon" href="icons/icon.png" />
+  <link rel="stylesheet" href="newtab.css" />
+</head>
+<body>
+  <header class="top-links">
+    <a href="https://mail.google.com/">Почта</a>
+    <a href="https://images.google.com/">Картинки</a>
+    <a href="http://127.0.0.1:8765">🔑 Пароли</a>
+    <a href="https://accounts.google.com/" class="google-pill">Аккаунт Google</a>
+  </header>
+
+  <main class="center">
+    <div class="brand-hero">
+      <img src="icons/icon.png" class="brand-icon" width="54" height="54" alt="" />
+      <div class="wordmark" aria-label="LittleChrome">
+        <span class="c-b">L</span><span class="c-r">i</span><span class="c-y">t</span><span class="c-b">t</span><span class="c-g">l</span><span class="c-r">e</span><span class="c-t">Chrome</span>
+      </div>
+    </div>
+
+    <form id="search-form" class="search-box" action="https://www.google.com/search" method="GET">
+      <svg class="s-icon" viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+      <input id="q" name="q" type="search" placeholder="Введите поисковый запрос в Google или URL" autofocus autocomplete="off" />
+    </form>
+
+    <nav class="shortcuts">
+      <a class="tile" href="https://www.google.com/"><div class="bubble" style="background:#4285f4">G</div><span>Google</span></a>
+      <a class="tile" href="https://www.youtube.com/"><div class="bubble" style="background:#ea4335">▶</div><span>YouTube</span></a>
+      <a class="tile" href="https://mail.google.com/"><div class="bubble" style="background:#c5221f">M</div><span>Gmail</span></a>
+      <a class="tile" href="https://drive.google.com/"><div class="bubble" style="background:#34a853">D</div><span>Диск</span></a>
+      <a class="tile" href="https://github.com/"><div class="bubble" style="background:#24292e">GH</div><span>GitHub</span></a>
+      <a class="tile" href="http://127.0.0.1:8765"><div class="bubble" style="background:#1a73e8">🔑</div><span>Пароли</span></a>
+    </nav>
+  </main>
+
+  <!-- ===== КАСТОМИЗАЦИЯ ЦВЕТА АДРЕСНОЙ СТРОКИ (как «Настроить Chrome») ===== -->
+  <button id="btn-customize" class="customize-fab" type="button">🎨 Цвет адресной строки</button>
+
+  <aside id="theme-popover" class="theme-popover hidden" aria-label="Цвет адресной строки">
+    <div class="pop-head">
+      <strong>Цвет адресной строки</strong>
+      <button id="pop-close" class="pop-close" type="button">✕</button>
+    </div>
+
+    <div class="preset-grid" id="preset-grid">
+      <button class="swatch" data-bg="" data-border="" title="По умолчанию (авто)">Авто</button>
+      <button class="swatch" data-bg="#202124" data-border="#8ab4f8" style="background:#202124;color:#e8eaed" title="Графит"></button>
+      <button class="swatch" data-bg="#0b0b0d" data-border="#a8c7fa" style="background:#0b0b0d;color:#e8eaed" title="Чёрный OLED"></button>
+      <button class="swatch" data-bg="#15243b" data-border="#669df6" style="background:#15243b;color:#e8eaed" title="Ночной синий"></button>
+      <button class="swatch" data-bg="#132b24" data-border="#81c995" style="background:#132b24;color:#e8eaed" title="Изумруд"></button>
+      <button class="swatch" data-bg="#261c3a" data-border="#c58af9" style="background:#261c3a;color:#e8eaed" title="Индиго"></button>
+      <button class="swatch" data-bg="#361822" data-border="#f28b82" style="background:#361822;color:#e8eaed" title="Бордовый"></button>
+      <button class="swatch" data-bg="#edf2fa" data-border="#1a73e8" style="background:#edf2fa;color:#1f1f1f" title="Светлый Chrome"></button>
+    </div>
+
+    <div class="custom-pickers">
+      <label class="picker-row">
+        <span>Фон адресной строки</span>
+        <input id="pick-bg" type="color" value="#202124" />
+      </label>
+      <label class="picker-row">
+        <span>Обводка при фокусе</span>
+        <input id="pick-border" type="color" value="#8ab4f8" />
+      </label>
+    </div>
+
+    <div class="pop-footer">
+      <button id="btn-reset-theme" class="btn-reset" type="button">Сбросить</button>
+      <span id="theme-saved" class="saved-hint"></span>
+    </div>
+  </aside>
+
+  <script src="newtab.js"></script>
+</body>
+</html>

@@ -1,0 +1,561 @@
+package com.littlechrome.browser.engine
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.mozilla.geckoview.AllowOrDeny
+import org.mozilla.geckoview.Autocomplete
+import org.mozilla.geckoview.ContentBlocking
+import org.mozilla.geckoview.GeckoResult
+import org.mozilla.geckoview.GeckoRuntime
+import org.mozilla.geckoview.GeckoSession
+import org.mozilla.geckoview.GeckoSessionSettings
+import java.util.UUID
+
+sealed class PendingLoginPrompt {
+    data class Select(
+        val options: List<Autocomplete.LoginSelectOption>,
+        val onConfirm: (Autocomplete.LoginSelectOption) -> Unit,
+        val onDismiss: () -> Unit,
+    ) : PendingLoginPrompt()
+
+    data class Save(
+        val option: Autocomplete.LoginSaveOption,
+        val onConfirm: () -> Unit,
+        val onDismiss: () -> Unit,
+    ) : PendingLoginPrompt()
+}
+
+data class BrowserTab(
+    val id: String = UUID.randomUUID().toString(),
+    val title: String = "Новая вкладка",
+    val url: String = UrlHelper.HOME_URL,
+    val isPrivate: Boolean = false,
+    val isDesktopMode: Boolean = false,
+    val isLoading: Boolean = false,
+    val progress: Int = 0,
+    val canGoBack: Boolean = false,
+    val canGoForward: Boolean = false,
+    val isSecure: Boolean = false,
+    val isHibernated: Boolean = false,
+    val blockedTrackers: Int = 0,
+    val savedState: GeckoSession.SessionState? = null,
+) {
+    val isHome: Boolean
+        get() = UrlHelper.isHomeUrl(url)
+}
+
+data class TabsUiState(
+    val tabs: List<BrowserTab> = emptyList(),
+    val activeTabId: String = "",
+    val activeSession: GeckoSession? = null,
+    val isFullscreen: Boolean = false,
+    val pendingPrompt: PendingLoginPrompt? = null,
+) {
+    val activeTab: BrowserTab?
+        get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.firstOrNull()
+}
+
+class TabManager(
+    private val runtime: GeckoRuntime,
+    private val settings: BrowserSettings,
+) {
+    private val sessions = LinkedHashMap<String, GeckoSession>()
+
+    private val _state = MutableStateFlow(TabsUiState())
+    val state: StateFlow<TabsUiState> = _state.asStateFlow()
+
+    init {
+        openNewTab(url = UrlHelper.HOME_URL, switchTo = true)
+    }
+
+    fun openNewTab(
+        url: String = UrlHelper.HOME_URL,
+        isPrivate: Boolean = false,
+        switchTo: Boolean = true,
+    ): String {
+        val tab = BrowserTab(
+            url = url,
+            title = UrlHelper.displayTitleFor(url, null),
+            isPrivate = isPrivate,
+        )
+        val updatedTabs = _state.value.tabs + tab
+
+        if (switchTo) {
+            if (settings.current.autoHibernateBackgroundTabs) {
+                hibernateAllExcept(tab.id, updatedTabs)
+            }
+            val session = if (!tab.isHome) ensureSession(tab) else null
+            if (session != null) {
+                session.loadUri(url)
+            }
+            _state.value = _state.value.copy(
+                tabs = updatedTabs.map { t ->
+                    if (t.id == tab.id) t else markIfHibernated(t)
+                },
+                activeTabId = tab.id,
+                activeSession = session,
+                pendingPrompt = null,
+            )
+            updateSessionActiveFlags(tab.id)
+        } else {
+            _state.value = _state.value.copy(tabs = updatedTabs)
+        }
+        return tab.id
+    }
+
+    fun selectTab(tabId: String) {
+        val currentTabs = _state.value.tabs
+        val target = currentTabs.firstOrNull { it.id == tabId } ?: return
+
+        if (settings.current.autoHibernateBackgroundTabs) {
+            hibernateAllExcept(tabId, currentTabs)
+        }
+
+        val session = if (target.isHome) {
+            null
+        } else {
+            val existing = sessions[tabId]
+            if (existing != null && existing.isOpen) {
+                existing
+            } else {
+                val created = ensureSession(target)
+                if (target.savedState != null) {
+                    created.restoreState(target.savedState)
+                } else {
+                    created.loadUri(target.url)
+                }
+                created
+            }
+        }
+
+        _state.value = _state.value.copy(
+            tabs = _state.value.tabs.map { t ->
+                when {
+                    t.id == tabId -> t.copy(isHibernated = false)
+                    else -> markIfHibernated(t)
+                }
+            },
+            activeTabId = tabId,
+            activeSession = session,
+            pendingPrompt = null,
+        )
+        updateSessionActiveFlags(tabId)
+    }
+
+    fun closeTab(tabId: String) {
+        sessions.remove(tabId)?.let { s ->
+            runCatching { s.close() }
+        }
+        val remaining = _state.value.tabs.filterNot { it.id == tabId }
+        if (remaining.isEmpty()) {
+            _state.value = _state.value.copy(tabs = emptyList(), activeTabId = "", activeSession = null)
+            openNewTab(url = UrlHelper.HOME_URL, switchTo = true)
+            return
+        }
+        val wasActive = _state.value.activeTabId == tabId
+        _state.value = _state.value.copy(tabs = remaining)
+        if (wasActive) {
+            selectTab(remaining.last().id)
+        }
+    }
+
+    fun navigateActiveTab(input: String) {
+        val active = _state.value.activeTab ?: return
+        val targetUrl = UrlHelper.normalizeInputToUrl(input, settings.current.searchEngine)
+        if (UrlHelper.isHomeUrl(targetUrl)) {
+            goHome()
+            return
+        }
+        val session = ensureSession(active)
+        updateTab(active.id) {
+            it.copy(
+                url = targetUrl,
+                title = UrlHelper.displayTitleFor(targetUrl, it.title),
+                isHibernated = false,
+                isLoading = true,
+                progress = 10,
+            )
+        }
+        _state.value = _state.value.copy(activeSession = session, pendingPrompt = null)
+        session.setActive(true)
+        session.loadUri(targetUrl)
+    }
+
+    fun goHome() {
+        val active = _state.value.activeTab ?: return
+        sessions.remove(active.id)?.let { runCatching { it.close() } }
+        updateTab(active.id) {
+            it.copy(
+                url = UrlHelper.HOME_URL,
+                title = "Новая вкладка",
+                isLoading = false,
+                progress = 0,
+                canGoBack = false,
+                canGoForward = false,
+                isSecure = false,
+                isHibernated = false,
+                savedState = null,
+            )
+        }
+        _state.value = _state.value.copy(activeSession = null, pendingPrompt = null)
+    }
+
+    fun goBack(): Boolean {
+        val active = _state.value.activeTab ?: return false
+        val session = sessions[active.id]
+        if (session != null && active.canGoBack) {
+            session.goBack()
+            return true
+        }
+        if (!active.isHome) {
+            goHome()
+            return true
+        }
+        return false
+    }
+
+    fun goForward() {
+        val active = _state.value.activeTab ?: return
+        sessions[active.id]?.goForward()
+    }
+
+    fun reloadOrStop() {
+        val active = _state.value.activeTab ?: return
+        val session = sessions[active.id] ?: return
+        if (active.isLoading) {
+            session.stop()
+        } else {
+            session.reload()
+        }
+    }
+
+    fun toggleDesktopMode() {
+        val active = _state.value.activeTab ?: return
+        val nextDesktop = !active.isDesktopMode
+        updateTab(active.id) { it.copy(isDesktopMode = nextDesktop) }
+        val session = sessions[active.id] ?: return
+        session.settings.userAgentMode = if (nextDesktop) {
+            GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+        } else {
+            GeckoSessionSettings.USER_AGENT_MODE_MOBILE
+        }
+        session.settings.viewportMode = if (nextDesktop) {
+            GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+        } else {
+            GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+        }
+        session.reload()
+    }
+
+    fun hibernateTab(tabId: String): Boolean {
+        if (tabId == _state.value.activeTabId) return false
+        val session = sessions.remove(tabId) ?: return false
+        runCatching {
+            session.setActive(false)
+            session.close()
+        }
+        updateTab(tabId) { it.copy(isHibernated = !it.isHome, isLoading = false, progress = 0) }
+        return true
+    }
+
+    fun hibernateInactiveTabs(): Int {
+        val activeId = _state.value.activeTabId
+        return hibernateAllExcept(activeId, _state.value.tabs)
+    }
+
+    fun dismissPrompt() {
+        _state.value.pendingPrompt?.let { prompt ->
+            when (prompt) {
+                is PendingLoginPrompt.Select -> prompt.onDismiss()
+                is PendingLoginPrompt.Save -> prompt.onDismiss()
+            }
+        }
+        _state.value = _state.value.copy(pendingPrompt = null)
+    }
+
+    fun closeAllSessions() {
+        for (s in sessions.values) {
+            runCatching { s.close() }
+        }
+        sessions.clear()
+    }
+
+    private fun hibernateAllExcept(keepTabId: String, tabs: List<BrowserTab>): Int {
+        var count = 0
+        for (tab in tabs) {
+            if (tab.id == keepTabId) continue
+            val s = sessions.remove(tab.id)
+            if (s != null) {
+                runCatching {
+                    s.setActive(false)
+                    s.close()
+                }
+                count++
+            }
+        }
+        if (count > 0) {
+            _state.value = _state.value.copy(
+                tabs = _state.value.tabs.map { t ->
+                    if (t.id == keepTabId) t else markIfHibernated(t)
+                }
+            )
+        }
+        return count
+    }
+
+    private fun markIfHibernated(tab: BrowserTab): BrowserTab {
+        val hasOpenSession = sessions[tab.id]?.isOpen == true
+        return if (!tab.isHome && !hasOpenSession) {
+            tab.copy(isHibernated = true, isLoading = false, progress = 0)
+        } else {
+            tab
+        }
+    }
+
+    private fun updateSessionActiveFlags(activeId: String) {
+        for ((id, session) in sessions) {
+            runCatching { session.setActive(id == activeId) }
+        }
+    }
+
+    private fun ensureSession(tab: BrowserTab): GeckoSession {
+        val existing = sessions[tab.id]
+        if (existing != null && existing.isOpen) {
+            return existing
+        }
+        val sessionSettings = GeckoSessionSettings.Builder()
+            .usePrivateMode(tab.isPrivate)
+            .useTrackingProtection(settings.current.trackerBlockerEnabled)
+            .suspendMediaWhenInactive(false)
+            .userAgentMode(
+                if (tab.isDesktopMode) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
+            )
+            .viewportMode(
+                if (tab.isDesktopMode) GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+                else GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+            )
+            .build()
+
+        val session = GeckoSession(sessionSettings)
+        attachDelegates(tab.id, session)
+        session.open(runtime)
+        sessions[tab.id] = session
+        return session
+    }
+
+    private fun attachDelegates(tabId: String, session: GeckoSession) {
+        session.navigationDelegate = object : GeckoSession.NavigationDelegate {
+            override fun onLocationChange(
+                session: GeckoSession,
+                url: String?,
+                perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>,
+                hasUserGesture: Boolean,
+            ) {
+                if (url.isNullOrBlank()) return
+                updateTab(tabId) {
+                    it.copy(
+                        url = url,
+                        title = UrlHelper.displayTitleFor(url, it.title),
+                    )
+                }
+            }
+
+            override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
+                updateTab(tabId) { it.copy(canGoBack = canGoBack) }
+            }
+
+            override fun onCanGoForward(session: GeckoSession, canGoForward: Boolean) {
+                updateTab(tabId) { it.copy(canGoForward = canGoForward) }
+            }
+
+            override fun onLoadRequest(
+                session: GeckoSession,
+                request: GeckoSession.NavigationDelegate.LoadRequest,
+            ): GeckoResult<AllowOrDeny> {
+                if (settings.current.trackerBlockerEnabled && UrlHelper.isBlockedTrackerUrl(request.uri)) {
+                    updateTab(tabId) { it.copy(blockedTrackers = it.blockedTrackers + 1) }
+                    return GeckoResult.fromValue(AllowOrDeny.DENY)
+                }
+                return GeckoResult.fromValue(AllowOrDeny.ALLOW)
+            }
+
+            override fun onSubframeLoadRequest(
+                session: GeckoSession,
+                request: GeckoSession.NavigationDelegate.LoadRequest,
+            ): GeckoResult<AllowOrDeny> {
+                if (settings.current.trackerBlockerEnabled && UrlHelper.isBlockedTrackerUrl(request.uri)) {
+                    updateTab(tabId) { it.copy(blockedTrackers = it.blockedTrackers + 1) }
+                    return GeckoResult.fromValue(AllowOrDeny.DENY)
+                }
+                return GeckoResult.fromValue(AllowOrDeny.ALLOW)
+            }
+
+            override fun onNewSession(
+                session: GeckoSession,
+                uri: String,
+            ): GeckoResult<GeckoSession> {
+                val parentTab = _state.value.tabs.firstOrNull { it.id == tabId }
+                val newTab = BrowserTab(
+                    url = uri,
+                    title = UrlHelper.displayTitleFor(uri, null),
+                    isPrivate = parentTab?.isPrivate == true,
+                )
+                val newSession = GeckoSession(
+                    GeckoSessionSettings.Builder()
+                        .usePrivateMode(newTab.isPrivate)
+                        .useTrackingProtection(settings.current.trackerBlockerEnabled)
+                        .suspendMediaWhenInactive(false)
+                        .build()
+                )
+                attachDelegates(newTab.id, newSession)
+                sessions[newTab.id] = newSession
+                _state.value = _state.value.copy(
+                    tabs = _state.value.tabs + newTab,
+                    activeTabId = newTab.id,
+                    activeSession = newSession,
+                )
+                return GeckoResult.fromValue(newSession)
+            }
+        }
+
+        session.progressDelegate = object : GeckoSession.ProgressDelegate {
+            override fun onPageStart(session: GeckoSession, url: String) {
+                updateTab(tabId) { it.copy(isLoading = true, progress = 12, url = url) }
+            }
+
+            override fun onPageStop(session: GeckoSession, success: Boolean) {
+                updateTab(tabId) { it.copy(isLoading = false, progress = 100) }
+            }
+
+            override fun onProgressChange(session: GeckoSession, progress: Int) {
+                updateTab(tabId) { it.copy(progress = progress, isLoading = progress in 1..99) }
+            }
+
+            override fun onSecurityChange(
+                session: GeckoSession,
+                securityInfo: GeckoSession.ProgressDelegate.SecurityInformation,
+            ) {
+                updateTab(tabId) { it.copy(isSecure = securityInfo.isSecure) }
+            }
+
+            override fun onSessionStateChange(
+                session: GeckoSession,
+                sessionState: GeckoSession.SessionState,
+            ) {
+                updateTab(tabId) { it.copy(savedState = sessionState) }
+            }
+        }
+
+        session.contentDelegate = object : GeckoSession.ContentDelegate {
+            override fun onTitleChange(session: GeckoSession, title: String?) {
+                if (!title.isNullOrBlank()) {
+                    updateTab(tabId) { it.copy(title = title.trim()) }
+                }
+            }
+
+            override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
+                if (tabId == _state.value.activeTabId) {
+                    _state.value = _state.value.copy(isFullscreen = fullScreen)
+                }
+            }
+
+            override fun onCrash(session: GeckoSession) {
+                sessions.remove(tabId)
+                updateTab(tabId) { it.copy(isHibernated = true, isLoading = false) }
+            }
+
+            override fun onKill(session: GeckoSession) {
+                sessions.remove(tabId)
+                updateTab(tabId) { it.copy(isHibernated = true, isLoading = false) }
+            }
+        }
+
+        session.contentBlockingDelegate = object : ContentBlocking.Delegate {
+            override fun onContentBlocked(
+                session: GeckoSession,
+                event: ContentBlocking.BlockEvent,
+            ) {
+                updateTab(tabId) { it.copy(blockedTrackers = it.blockedTrackers + 1) }
+            }
+        }
+
+        session.permissionDelegate = object : GeckoSession.PermissionDelegate {
+            override fun onContentPermissionRequest(
+                session: GeckoSession,
+                perm: GeckoSession.PermissionDelegate.ContentPermission,
+            ): GeckoResult<Int> {
+                val decision = when (perm.permission) {
+                    GeckoSession.PermissionDelegate.PERMISSION_MEDIA_KEY_SYSTEM_ACCESS,
+                    GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE,
+                    GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_INAUDIBLE ->
+                        GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
+                    else ->
+                        GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY
+                }
+                return GeckoResult.fromValue(decision)
+            }
+        }
+
+        session.promptDelegate = object : GeckoSession.PromptDelegate {
+            override fun onLoginSelect(
+                session: GeckoSession,
+                request: GeckoSession.PromptDelegate.AutocompleteRequest<Autocomplete.LoginSelectOption>,
+            ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
+                val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                val opts = request.options.toList()
+                if (opts.isEmpty()) {
+                    result.complete(request.dismiss())
+                    return result
+                }
+                _state.value = _state.value.copy(
+                    pendingPrompt = PendingLoginPrompt.Select(
+                        options = opts,
+                        onConfirm = { chosen ->
+                            _state.value = _state.value.copy(pendingPrompt = null)
+                            result.complete(request.confirm(chosen))
+                        },
+                        onDismiss = {
+                            _state.value = _state.value.copy(pendingPrompt = null)
+                            result.complete(request.dismiss())
+                        },
+                    )
+                )
+                return result
+            }
+
+            override fun onLoginSave(
+                session: GeckoSession,
+                request: GeckoSession.PromptDelegate.AutocompleteRequest<Autocomplete.LoginSaveOption>,
+            ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
+                val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                val opt = request.options.firstOrNull()
+                if (opt == null) {
+                    result.complete(request.dismiss())
+                    return result
+                }
+                _state.value = _state.value.copy(
+                    pendingPrompt = PendingLoginPrompt.Save(
+                        option = opt,
+                        onConfirm = {
+                            _state.value = _state.value.copy(pendingPrompt = null)
+                            result.complete(request.confirm(opt))
+                        },
+                        onDismiss = {
+                            _state.value = _state.value.copy(pendingPrompt = null)
+                            result.complete(request.dismiss())
+                        },
+                    )
+                )
+                return result
+            }
+        }
+    }
+
+    private fun updateTab(tabId: String, transform: (BrowserTab) -> BrowserTab) {
+        val current = _state.value
+        val nextTabs = current.tabs.map { if (it.id == tabId) transform(it) else it }
+        _state.value = current.copy(tabs = nextTabs)
+    }
+}

@@ -1,0 +1,2307 @@
+// ============================================================================
+// LittleChrome Parent-Process Bootstrap (выполняется лаунчером через Firefox RDP)
+// 1. Глобальный ребрендинг всех настроек, меню и about:-страниц на LittleChrome.
+// 2. Живое отображение потребления ОЗУ (RAM) каждой вкладки при наведении.
+// 3. Chrome-подобный Memory Saver: автоусыпление неактивных вкладок,
+//    пункт «Выгрузить вкладку» в контекстном меню и кнопка очистки ОЗУ на панели.
+// ============================================================================
+(function initLittleChromeRuntime() {
+  if (globalThis.__littleChromeBootstrapped) {
+    return "already_initialized";
+  }
+  globalThis.__littleChromeBootstrapped = true;
+
+  const BRAND_NAME = "LittleChrome";
+  const LC_ICON_SVG =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAM9SURBVFhH7ZdLiM9RFMfHY8YjJTZEyYJSRJMNycJCIlIjZae8d7KwligLUeQRRSgLpSykbJSUYqa8hgyllAVZeOT9mPno+59z/p3/+d+f/6Rs5Fu3+597z/e87rnn/qat7V8AMMLm3cDpuPbXEYzvZRA/gPlx748ADNPI6xHB+FYz/s3mh8Bo7bfSUUSJlB0ChtvaNOAj8BMYsFk4Z3IjGxS1ghsx7yfb7yYlvgYcCal3+O9dLpsDKMKFgDHANWBHSPMUOWT7HbY2FngF9NuIcCc2ZDtFmGJF3Q5cNfJ221tnhuYlTlcwGNMf/9ZYCCwCxldmIkR63BSIeBRYHxROsizsAy4AV4BbwItgOGbCfz9WJoDz0VYTgCVG8PR9tdkLbDYwHdgCTA28cca9bPKC5J0rnASeAJsarRosNTcqUqlINPcAExKnIZ12XN9N3p3Q/A64DzwHRkWOExcEQ9G4w9P5yBuN8eSErqTuvTKzVtVvTuTC/GLzqkbrg4r222aMPsP3Ppv8DCtcOaChI3oGvAQ+Ja7gAZ7K9uXAzSBUQj4aQUfS4Q6YHl1XOeicCNfdm+2LqGsmZFJee2tneQmYaVw33m7zQZONzSnifbYvUpWwG38NbNZVzFyH935gmXFyxhz9mStyKfV+AxR1Z5Kvpz2u2dwZ+CUMRJ6TdU1qm0HQI7huMuqSzV3MEDKw2HiloIQPmSvyPduMJHfmDTCxFHVEeKB2Gi8fq+vry1yRYguO8L/3mJyqvikLFr2PPuPkDHhHPZv5UrDUhPK5eR2I3BXkZUjPrEa9twOHjZcDEdyh1XXDgajz7Q0GI7Tm6+py9XYc+Hojzph8lXHpeKqumfk1hJcvn50QM6NOdxE4AByy51tfRUJ23uE6t2W7NViBKa23TbAUhVC1LlTt+boamDLdXMjhDs/SNak4Cof2pFRRaXhxlSAdGnqI5pqNyu8B/yhZEbyuimooiNxaAVcad4S7vFI928iKsiobJUjWz1yv4pqouyWCE3PCKyl46r2i47pf1bje7S18yMYd4ThUnBuBu0FxKzywf1Y8kN+nvQqxWq3hLAeOAXesPXuB6bFSKz9hR1f7bM86/qOEX9zfzzu7NyaRAAAAAElFTkSuQmCC";
+
+  // Очищаем устаревший перехват домашней/новой вкладки из прежней версии расширения,
+  // чтобы домашняя страница всегда оставалась чистой (логотип LittleChrome + поиск, без виджетов)
+  try {
+    const hp = Services.prefs.getStringPref("browser.startup.homepage", "");
+    if (hp.startsWith("moz-extension://") && hp.endsWith("/newtab.html")) {
+      Services.prefs.clearUserPref("browser.startup.homepage");
+    }
+    if (Services.prefs.getBoolPref("browser.startup.homepage_override.extensionControlled", false)) {
+      Services.prefs.clearUserPref("browser.startup.homepage_override.extensionControlled");
+    }
+    if (Services.prefs.getBoolPref("browser.newtab.extensionControlled", false)) {
+      Services.prefs.clearUserPref("browser.newtab.extensionControlled");
+    }
+  } catch {}
+
+  // ==================== 1. ГЛОБАЛЬНЫЙ РЕБРЕНДИНГ FLUENT (L10nRegistry) ====================
+  try {
+    const profileDir = Services.dirsvc.get("ProfD", Ci.nsIFile);
+    const l10nRoot = profileDir.clone();
+    l10nRoot.append("littlechrome-l10n");
+
+    if (l10nRoot.exists() && typeof L10nFileSource !== "undefined" && typeof L10nRegistry !== "undefined") {
+      const baseUri = Services.io.newFileURI(l10nRoot).spec;
+      const prefix = baseUri.endsWith("/") ? baseUri : baseUri + "/";
+      const src = new L10nFileSource(
+        "littlechrome-brand-override",
+        "app",
+        ["ru", "en-US"],
+        `${prefix}{locale}/`
+      );
+      L10nRegistry.getInstance().registerSources([src]);
+    }
+  } catch {}
+
+  // ==================== 2. РЕБРЕНДИНГ ВСЕХ НАСТРОЕК, МЕНЮ И SHADOW DOM ====================
+  const BRAND_RE =
+    /\b(?:Mozilla\s+Firefox(?:\s+Developer\s+Edition|\s+Nightly)?|Firefox\s+Developer\s+Edition|Firefox\s+Nightly|Firefox\s+Develope(?:r)?|Firefox)\b/gi;
+
+  function replaceBrandText(str) {
+    if (!str || typeof str !== "string") return str;
+    if (/firefox\.exe|mozilla\.org|addons\.mozilla/i.test(str)) {
+      return str;
+    }
+    if (!/firefox/i.test(str)) return str;
+    return str.replace(BRAND_RE, BRAND_NAME);
+  }
+
+  function isBrandIconUrl(url) {
+    if (!url || typeof url !== "string") return false;
+    return (
+      url.includes("chrome://branding/content/icon") ||
+      url.includes("chrome://branding/content/about-logo") ||
+      url.includes("chrome://browser/skin/firefox") ||
+      url.includes("firefox-dev")
+    );
+  }
+
+  const TEXT_ATTRS = ["label", "value", "tooltiptext", "title", "aria-label", "placeholder", "alt"];
+
+  function rebrandElement(el) {
+    if (!el || el.nodeType !== 1) return;
+
+    for (const attr of TEXT_ATTRS) {
+      if (el.hasAttribute && el.hasAttribute(attr)) {
+        const cur = el.getAttribute(attr);
+        const next = replaceBrandText(cur);
+        if (next !== cur) {
+          el.setAttribute(attr, next);
+        }
+      }
+    }
+
+    for (const imgAttr of ["src", "image", "iconsrc"]) {
+      if (el.hasAttribute && el.hasAttribute(imgAttr)) {
+        const v = el.getAttribute(imgAttr);
+        if (isBrandIconUrl(v)) {
+          el.setAttribute(imgAttr, LC_ICON_SVG);
+        }
+      }
+    }
+
+    try {
+      if (typeof el.label === "string" && /firefox/i.test(el.label)) {
+        const next = replaceBrandText(el.label);
+        if (next !== el.label) el.label = next;
+      }
+    } catch {}
+
+    if (el.shadowRoot) {
+      rebrandSubtree(el.shadowRoot);
+    }
+  }
+
+  function rebrandSubtree(root) {
+    if (!root) return;
+    try {
+      if (root.nodeType === 1) {
+        rebrandElement(root);
+      }
+      const walker = (root.ownerDocument || root).createTreeWalker(root, 0x1 | 0x4);
+      let node;
+      while ((node = walker.nextNode())) {
+        if (node.nodeType === 3) {
+          const cur = node.nodeValue;
+          const next = replaceBrandText(cur);
+          if (next !== cur) node.nodeValue = next;
+        } else if (node.nodeType === 1) {
+          rebrandElement(node);
+        }
+      }
+    } catch {}
+  }
+
+  function isTabDragActive(win) {
+    const tc = win?.gBrowser?.tabContainer;
+    return Boolean(tc && (tc.hasAttribute("movingtab") || tc.hasAttribute("lc-movingtab")));
+  }
+
+  function attachRebranderToDoc(doc) {
+    if (!doc || doc.__lcRebrandAttached) return;
+    const uri = doc.documentURI || "";
+    if (
+      !uri.startsWith("about:") &&
+      !uri.startsWith("chrome://browser/") &&
+      !uri.startsWith("chrome://global/")
+    ) {
+      return;
+    }
+    doc.__lcRebrandAttached = true;
+
+    const win = doc.defaultView;
+    const isBrowserChrome = uri.startsWith("chrome://browser/content/browser.xhtml");
+
+    const runFull = () => {
+      if (isBrowserChrome && isTabDragActive(win)) {
+        return;
+      }
+      if (doc.title && /firefox/i.test(doc.title)) {
+        doc.title = replaceBrandText(doc.title);
+      }
+      if (doc.documentElement) {
+        rebrandSubtree(doc.documentElement);
+      }
+    };
+
+    if (doc.readyState === "loading") {
+      doc.addEventListener("DOMContentLoaded", runFull, { once: true });
+    } else {
+      runFull();
+    }
+
+    // Инъекция нативных настроек «Автоматическая очистка памяти LittleChrome» в about:preferences
+    if (uri.startsWith("about:preferences") || uri.startsWith("about:settings")) {
+      const mountPrefs = () => injectAutoCleanPrefsUI(doc);
+      if (doc.readyState === "loading") {
+        doc.addEventListener("DOMContentLoaded", mountPrefs, { once: true });
+      } else {
+        mountPrefs();
+      }
+      if (win) {
+        win.setTimeout(mountPrefs, 350);
+        win.setTimeout(mountPrefs, 1100);
+      }
+    }
+
+    if (win) {
+      win.setTimeout(runFull, 250);
+      if (!isBrowserChrome) {
+        win.setTimeout(runFull, 900);
+      }
+    }
+
+    // Для главного окна browser.xhtml НИКОГДА не прогоняем полный TreeWalker по всему DOM
+    // при каждой мутации — иначе на 165 Гц появляются микрофризы при перетаскивании вкладок!
+    // Вместо этого точечно обрабатываем только реально добавленные/изменённые узлы.
+    if (isBrowserChrome) {
+      const pendingNodes = new Set();
+      let flushTimer = null;
+
+      const flushChromeNodes = () => {
+        flushTimer = null;
+        if (isTabDragActive(win)) {
+          if (pendingNodes.size > 0 && win) {
+            flushTimer = win.setTimeout(flushChromeNodes, 250);
+          }
+          return;
+        }
+        if (doc.title && /firefox/i.test(doc.title)) {
+          doc.title = replaceBrandText(doc.title);
+        }
+        let budget = 60;
+        for (const n of Array.from(pendingNodes)) {
+          pendingNodes.delete(n);
+          if (--budget < 0) break;
+          if (!n || !n.isConnected) continue;
+          if (n.nodeType === 3) {
+            const cur = n.nodeValue;
+            const next = replaceBrandText(cur);
+            if (next !== cur) n.nodeValue = next;
+          } else if (n.nodeType === 1) {
+            rebrandElement(n);
+          }
+        }
+      };
+
+      try {
+        const isMemSaverNode = (node) => {
+          if (!node) return false;
+          const el = node.nodeType === 1 ? node : node.parentElement;
+          return Boolean(
+            el && (el.id === "lc-memory-saver-btn" || (el.closest && el.closest("#lc-memory-saver-btn")))
+          );
+        };
+        const obs = new (win ? win.MutationObserver : MutationObserver)((records) => {
+          if (isTabDragActive(win)) return;
+          for (const rec of records) {
+            if (isMemSaverNode(rec.target)) continue;
+            if (rec.type === "attributes" && rec.target) {
+              pendingNodes.add(rec.target);
+            } else if (rec.type === "childList") {
+              for (const added of rec.addedNodes) {
+                if (added && (added.nodeType === 1 || added.nodeType === 3) && !isMemSaverNode(added)) {
+                  pendingNodes.add(added);
+                }
+              }
+            }
+          }
+          if (pendingNodes.size > 0 && !flushTimer && win) {
+            flushTimer = win.setTimeout(flushChromeNodes, 220);
+          }
+        });
+        if (doc.documentElement) {
+          obs.observe(doc.documentElement, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ["label", "value", "title"],
+          });
+        }
+      } catch {}
+      return;
+    }
+
+    let scheduled = false;
+    const schedule = () => {
+      if (scheduled || !win) return;
+      scheduled = true;
+      win.setTimeout(() => {
+        scheduled = false;
+        runFull();
+      }, 160);
+    };
+
+    try {
+      const obs = new (win ? win.MutationObserver : MutationObserver)(() => schedule());
+      if (doc.documentElement) {
+        obs.observe(doc.documentElement, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ["label", "value", "src", "image", "title"],
+        });
+      }
+    } catch {}
+  }
+
+  // ==================== 3. ПРОЦЕССЫ И ОЗУ (ChromeUtils.requestProcInfo) ====================
+  let cachedProcInfo = null;
+  let cachedProcTime = 0;
+  let pendingProcPromise = null;
+
+  async function getCachedProcInfo(force = false) {
+    const now = Date.now();
+    if (!force && cachedProcInfo && now - cachedProcTime < 1200) {
+      return cachedProcInfo;
+    }
+    if (pendingProcPromise) {
+      return pendingProcPromise;
+    }
+    pendingProcPromise = ChromeUtils.requestProcInfo()
+      .then((info) => {
+        cachedProcInfo = info;
+        cachedProcTime = Date.now();
+        pendingProcPromise = null;
+        return info;
+      })
+      .catch(() => {
+        pendingProcPromise = null;
+        return cachedProcInfo;
+      });
+    return pendingProcPromise;
+  }
+
+  function formatRam(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 МБ";
+    const mb = bytes / (1024 * 1024);
+    if (mb >= 1024) {
+      return `${(mb / 1024).toFixed(2).replace(".", ",")} ГБ`;
+    }
+    return `${Math.round(mb)} МБ`;
+  }
+
+  function getTotalBrowserBytes(procInfo) {
+    if (!procInfo) return 0;
+    let total = procInfo.memory || 0;
+    for (const c of procInfo.children || []) {
+      total += c.memory || 0;
+    }
+    return total;
+  }
+
+  function getTabPid(tab) {
+    try {
+      const br = tab && tab.linkedBrowser;
+      if (!br) return null;
+      return (
+        br.browsingContext?.currentWindowGlobal?.osPid ??
+        br.frameLoader?.remoteTab?.osPid ??
+        null
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  function isTabSleeping(tab) {
+    return Boolean(
+      !tab ||
+        tab.hasAttribute("pending") ||
+        tab.hasAttribute("lc-sleeping") ||
+        !tab.linkedPanel
+    );
+  }
+
+  function isTabDiscardEligible(tab) {
+    if (!tab || tab.selected || tab.pinned || tab.closing) return false;
+    if (isTabSleeping(tab)) return false;
+    if (tab.soundPlaying || tab.hasAttribute("soundplaying")) return false;
+    try {
+      const uri = tab.linkedBrowser?.currentURI?.spec || "";
+      if (uri.startsWith("http://127.0.0.1:8765")) return false;
+      if (uri === "about:blank" || uri === "about:newtab") return false;
+    } catch {}
+    return true;
+  }
+
+  async function getSingleTabEstimatedBytes(win, tab, procInfo) {
+    const pid = getTabPid(tab);
+    const parentPid = getParentOsPid();
+    if (!pid || (parentPid && pid === parentPid)) return 0;
+
+    let shared = 0;
+    try {
+      for (const t of win.gBrowser.tabs) {
+        if (!isTabSleeping(t) && getTabPid(t) === pid) shared++;
+      }
+    } catch {}
+
+    // Основной путь: точный Private Working Set из Rust-движка (совпадает с Диспетчером задач)
+    const rustMem = await fetchRustEngineMemory(false);
+    if (rustMem && Array.isArray(rustMem.processes)) {
+      const proc = rustMem.processes.find((p) => p && p.pid === pid);
+      if (proc) {
+        const privBytes =
+          proc.private_ws_bytes > 0 ? proc.private_ws_bytes : proc.ws_bytes || 0;
+        if (privBytes > 0) {
+          return shared > 1 ? Math.round(privBytes / shared) : privBytes;
+        }
+      }
+    }
+
+    // Фоллбэк: ChromeUtils.requestProcInfo(), только если Rust-движок недоступен
+    const info = procInfo || (await getCachedProcInfo());
+    if (!info || pid === info.pid) return 0;
+    const child = (info.children || []).find((c) => c.pid === pid);
+    if (!child || typeof child.memory !== "number") return 0;
+    return shared > 1 ? Math.round(child.memory / shared) : child.memory;
+  }
+
+  async function discardTabWithStats(win, tab, procInfoOverride = null) {
+    if (!tab || !win.gBrowser || typeof win.gBrowser.discardBrowser !== "function") {
+      return false;
+    }
+    if (tab.selected) {
+      // Если пользователь вручную выгрузил активную вкладку — переключаемся на соседнюю
+      const other = Array.from(win.gBrowser.tabs).find((t) => t !== tab && !t.closing);
+      if (!other) return false;
+      win.gBrowser.selectedTab = other;
+    }
+    const savedBytes = await getSingleTabEstimatedBytes(win, tab, procInfoOverride);
+    if (savedBytes > 0) {
+      tab.__lcSavedRamBytes = savedBytes;
+    }
+    try {
+      win.gBrowser.discardBrowser(tab);
+      tab.setAttribute("lc-sleeping", "true");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function triggerAsyncCacheShed() {
+    try {
+      // Асинхронный сброс RAM-кэшей и уведомление дочерних процессов без синхронных GC/CC пауз UI-потока
+      try {
+        Services.cache2.purgeFromMemory(Ci.nsICacheStorageService.PURGE_EVERYTHING);
+      } catch {}
+      try {
+        const imgTools = Cc["@mozilla.org/image/tools;1"].getService(Ci.imgITools);
+        imgTools.getImgCacheForDocument(null).clearCache(false);
+      } catch {}
+      Services.obs.notifyObservers(null, "memory-pressure", "heap-minimize");
+    } catch {}
+  }
+
+  function triggerHeapMinimize() {
+    try {
+      triggerAsyncCacheShed();
+      if (typeof Cu !== "undefined") {
+        Cu.forceGC();
+        Cu.forceCC();
+      }
+    } catch {}
+  }
+
+  async function fetchOsWorkingSet(procInfo) {
+    try {
+      const info = procInfo || (await getCachedProcInfo(false));
+      if (!info) return null;
+      const pids = [];
+      if (info.pid) pids.push(info.pid);
+      for (const c of info.children || []) {
+        if (c.pid) pids.push(c.pid);
+      }
+      if (pids.length === 0) return null;
+      const resp = await fetch("http://127.0.0.1:8765/api/system/memory-stats", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pids }),
+      });
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      return Number.isFinite(data.working_set_bytes) ? data.working_set_bytes : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // ==================== КАСТОМИЗАЦИЯ ЦВЕТА АДРЕСНОЙ СТРОКИ (LIVE PUSH) ====================
+  let currentTheme = { version: 0, urlbar_bg: "", urlbar_border: "", urlbar_text: "" };
+
+  function applyUrlbarThemeToWindow(win, theme) {
+    if (!win || !win.document || !win.document.documentElement) return;
+    const style = win.document.documentElement.style;
+    if (theme && theme.urlbar_bg) {
+      style.setProperty("--lc-custom-urlbar-bg", theme.urlbar_bg);
+      style.setProperty(
+        "--lc-custom-urlbar-hover",
+        `color-mix(in srgb, ${theme.urlbar_bg} 88%, white 12%)`
+      );
+    } else {
+      style.removeProperty("--lc-custom-urlbar-bg");
+      style.removeProperty("--lc-custom-urlbar-hover");
+    }
+    if (theme && theme.urlbar_border) {
+      style.setProperty("--lc-custom-urlbar-border", theme.urlbar_border);
+    } else {
+      style.removeProperty("--lc-custom-urlbar-border");
+    }
+    if (theme && theme.urlbar_text) {
+      style.setProperty("--lc-custom-urlbar-text", theme.urlbar_text);
+    } else {
+      style.removeProperty("--lc-custom-urlbar-text");
+    }
+  }
+
+  function applyUrlbarThemeEverywhere(theme) {
+    currentTheme = theme || currentTheme;
+    for (const win of Services.wm.getEnumerator("navigator:browser")) {
+      applyUrlbarThemeToWindow(win, currentTheme);
+    }
+  }
+
+  function sleepMs(ms) {
+    return new Promise((resolve) => {
+      const w = Services.wm.getMostRecentWindow("navigator:browser");
+      if (w) w.setTimeout(resolve, ms);
+      else resolve();
+    });
+  }
+
+  async function startThemeSyncLoop() {
+    try {
+      const resp = await fetch("http://127.0.0.1:8765/api/system/theme");
+      if (resp.ok) {
+        applyUrlbarThemeEverywhere(await resp.json());
+      }
+    } catch {}
+
+    (async function pollThemeChanges() {
+      while (true) {
+        try {
+          const resp = await fetch(
+            `http://127.0.0.1:8765/api/system/theme/wait?v=${currentTheme.version || 0}`
+          );
+          if (resp.ok) {
+            const next = await resp.json();
+            if (next && next.version !== currentTheme.version) {
+              applyUrlbarThemeEverywhere(next);
+            }
+          } else {
+            await sleepMs(4000);
+          }
+        } catch {
+          await sleepMs(4000);
+        }
+      }
+    })();
+  }
+
+  // ==================== 3.1 НАТИВНЫЙ RUST-ДВИЖОК ПАМЯТИ GECKO ====================
+  let lastEngineContextJson = "";
+
+  function getParentOsPid() {
+    try {
+      if (Services.appinfo && typeof Services.appinfo.processID === "number" && Services.appinfo.processID > 0) {
+        return Services.appinfo.processID;
+      }
+    } catch {}
+    return cachedProcInfo?.pid || null;
+  }
+
+  function pushEngineContext(win, overrides = {}) {
+    try {
+      const targetWin = win || Services.wm.getMostRecentWindow("navigator:browser");
+      const parentPid = getParentOsPid();
+      const activeTabPid = targetWin?.gBrowser?.selectedTab
+        ? getTabPid(targetWin.gBrowser.selectedTab)
+        : null;
+
+      const audibleSet = new Set();
+      for (const bw of Services.wm.getEnumerator("navigator:browser")) {
+        if (!bw?.gBrowser?.tabs) continue;
+        for (const t of bw.gBrowser.tabs) {
+          if (t && (t.soundPlaying || t.hasAttribute("soundplaying"))) {
+            const pid = getTabPid(t);
+            if (pid) audibleSet.add(pid);
+          }
+        }
+      }
+
+      const extensionPids = [];
+      for (const c of cachedProcInfo?.children || []) {
+        if (c && c.pid && c.type === "extension") {
+          extensionPids.push(c.pid);
+        }
+      }
+
+      const dragging =
+        overrides.dragging !== undefined
+          ? Boolean(overrides.dragging)
+          : Boolean(targetWin && isTabDragActive(targetWin));
+      const focused =
+        overrides.focused !== undefined
+          ? Boolean(overrides.focused)
+          : Boolean(Services.focus && Services.focus.activeWindow);
+
+      const payload = {
+        parent_pid: parentPid,
+        active_tab_pid: activeTabPid,
+        audible_pids: Array.from(audibleSet),
+        extension_pids: extensionPids,
+        dragging,
+        focused,
+      };
+      const body = JSON.stringify(payload);
+      if (!overrides.force && body === lastEngineContextJson) {
+        return;
+      }
+      lastEngineContextJson = body;
+
+      fetch("http://127.0.0.1:8765/api/engine/context", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+      }).catch(() => {});
+    } catch {}
+  }
+
+  let cachedRustMem = null;
+  let cachedRustMemAt = 0;
+  let pendingRustMemPromise = null;
+
+  async function fetchRustEngineMemory(force = false) {
+    const now = Date.now();
+    if (!force && cachedRustMem && now - cachedRustMemAt < 1500) {
+      return cachedRustMem;
+    }
+    if (!force && pendingRustMemPromise) {
+      return pendingRustMemPromise;
+    }
+    const req = fetch("http://127.0.0.1:8765/api/engine/memory", { cache: "no-store" })
+      .then((resp) => (resp.ok ? resp.json() : null))
+      .then((data) => {
+        if (data && data.ok) {
+          cachedRustMem = data;
+          cachedRustMemAt = Date.now();
+          return data;
+        }
+        return null;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (pendingRustMemPromise === req) {
+          pendingRustMemPromise = null;
+        }
+      });
+    pendingRustMemPromise = req;
+    return req;
+  }
+
+  async function requestOsWorkingSetTrim(procInfo, mode = "all") {
+    try {
+      const excludePids = [];
+      if (mode !== "all") {
+        const info = procInfo || cachedProcInfo;
+        for (const c of info?.children || []) {
+          if (c.pid && c.type === "gpu") excludePids.push(c.pid);
+        }
+      }
+      // Основной путь — нативный Rust-движок (/api/engine/purge: ProcessMemoryPriority + K32EmptyWorkingSet)
+      try {
+        const engResp = await fetch("http://127.0.0.1:8765/api/engine/purge", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: mode === "all" ? "all" : "background",
+            exclude_pids: excludePids,
+          }),
+        });
+        if (engResp.ok) {
+          return await engResp.json();
+        }
+      } catch {}
+
+      // Фоллбэк на старый эндпоинт, если запущен старый vault-server до перезапуска
+      const info = procInfo || (await getCachedProcInfo(true));
+      if (!info) return null;
+      const pids = [];
+      if ((mode === "all" || mode === "no-gpu") && info.pid) {
+        pids.push(info.pid);
+      }
+      for (const c of info.children || []) {
+        if (!c.pid) continue;
+        if (mode !== "all" && c.type === "gpu") continue;
+        pids.push(c.pid);
+      }
+      if (pids.length === 0) return null;
+      const resp = await fetch("http://127.0.0.1:8765/api/system/trim-memory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pids }),
+      });
+      if (!resp.ok) return null;
+      return await resp.json();
+    } catch {
+      return null;
+    }
+  }
+
+  // ==================== 3.2 НАСТРАИВАЕМАЯ АВТООЧИСТКА ПАМЯТИ (about:preferences) ====================
+  const PREF_AUTOCLEAN_ENABLED = "littlechrome.autoClean.enabled";
+  const PREF_AUTOCLEAN_INTERVAL = "littlechrome.autoClean.intervalMinutes";
+
+  function getAutoCleanConfig() {
+    let enabled = false;
+    let intervalMinutes = 10;
+    try {
+      enabled = Services.prefs.getBoolPref(PREF_AUTOCLEAN_ENABLED, false);
+    } catch {}
+    try {
+      intervalMinutes = Services.prefs.getIntPref(PREF_AUTOCLEAN_INTERVAL, 10);
+    } catch {}
+    intervalMinutes = Math.max(1, Math.min(180, Math.round(intervalMinutes || 10)));
+    return { enabled, intervalMinutes };
+  }
+
+  let autoCleanTimerId = null;
+  let autoCleanTimerWin = null;
+  let autoCleanNextAt = 0;
+  let autoCleanLastSummary = "";
+  const autoCleanPrefsSyncers = new Set();
+
+  function notifyAutoCleanUI() {
+    for (const fn of Array.from(autoCleanPrefsSyncers)) {
+      try {
+        fn();
+      } catch {
+        autoCleanPrefsSyncers.delete(fn);
+      }
+    }
+  }
+
+  function clearAutoCleanTimer() {
+    if (autoCleanTimerId && autoCleanTimerWin) {
+      try {
+        autoCleanTimerWin.clearTimeout(autoCleanTimerId);
+      } catch {}
+    }
+    autoCleanTimerId = null;
+    autoCleanTimerWin = null;
+  }
+
+  function rescheduleAutoClean(delayOverrideMs = null) {
+    clearAutoCleanTimer();
+    const cfg = getAutoCleanConfig();
+    if (!cfg.enabled) {
+      autoCleanNextAt = 0;
+      notifyAutoCleanUI();
+      return;
+    }
+    const win = Services.wm.getMostRecentWindow("navigator:browser");
+    if (!win) return;
+
+    const delayMs = delayOverrideMs != null ? delayOverrideMs : cfg.intervalMinutes * 60 * 1000;
+    autoCleanNextAt = Date.now() + delayMs;
+    autoCleanTimerWin = win;
+    autoCleanTimerId = win.setTimeout(async () => {
+      autoCleanTimerId = null;
+      autoCleanTimerWin = null;
+      if (!getAutoCleanConfig().enabled) {
+        autoCleanNextAt = 0;
+        notifyAutoCleanUI();
+        return;
+      }
+      const targetWin = Services.wm.getMostRecentWindow("navigator:browser");
+      if (!targetWin) return;
+      if (isTabDragActive(targetWin)) {
+        rescheduleAutoClean(5000);
+        return;
+      }
+      try {
+        if (typeof targetWin.__lcTriggerMemoryClean === "function") {
+          await targetWin.__lcTriggerMemoryClean("auto");
+        } else {
+          await minimizeMemoryNow(true);
+        }
+      } catch {}
+      rescheduleAutoClean();
+    }, delayMs);
+
+    notifyAutoCleanUI();
+  }
+
+  const autoCleanPrefObserver = {
+    observe() {
+      rescheduleAutoClean();
+    },
+  };
+  try {
+    Services.prefs.addObserver("littlechrome.autoClean.", autoCleanPrefObserver);
+  } catch {}
+
+  function injectAutoCleanPrefsUI(doc) {
+    try {
+      if (!doc || doc.getElementById("lc-autoclean-group")) return;
+      const nav = doc.querySelector("moz-page-nav, #categories");
+      const mainPane = doc.getElementById("mainPrefPane");
+      if (!nav || !mainPane) return;
+
+      const pwin = doc.defaultView;
+      const htmlNs = "http://www.w3.org/1999/xhtml";
+
+      // Если Firefox 151 открыл скрытую вкладку Sync по умолчанию — сразу переключаем на «Домашняя страница и запуск»
+      if (nav.currentView === "paneSync" && (!pwin?.location?.hash || pwin.location.hash === "#sync")) {
+        const homeBtn = doc.getElementById("category-home");
+        if (homeBtn) {
+          pwin.setTimeout(() => {
+            try {
+              if (nav.currentView === "paneSync") homeBtn.click();
+            } catch {}
+          }, 30);
+        }
+      }
+
+      // 1. Добавляем нативный пункт «Очистка памяти» в боковое меню настроек (сразу после «Домашняя страница и запуск»)
+      let navBtn = doc.getElementById("category-lc-memory");
+      if (!navBtn) {
+        navBtn = doc.createElementNS(htmlNs, "moz-page-nav-button");
+        navBtn.id = "category-lc-memory";
+        navBtn.setAttribute("view", "paneLcMemory");
+        navBtn.setAttribute(
+          "iconSrc",
+          "data:image/svg+xml," +
+            encodeURIComponent(
+              '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="context-stroke" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10z"/><path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12"/></svg>'
+            )
+        );
+        navBtn.textContent = "Очистка памяти";
+
+        const homeBtn = doc.getElementById("category-home");
+        if (homeBtn && homeBtn.nextSibling) {
+          nav.insertBefore(navBtn, homeBtn.nextSibling);
+        } else {
+          nav.appendChild(navBtn);
+        }
+      }
+
+      // 2. Создаём саму страницу настроек автоочистки памяти в #mainPrefPane
+      const box = doc.createElementNS(htmlNs, "section");
+      box.id = "lc-autoclean-group";
+      box.setAttribute("data-category", "paneLcMemory");
+      box.hidden = true;
+
+      const pageHeader = doc.createElementNS(htmlNs, "h1");
+      pageHeader.className = "lc-pref-page-heading";
+      pageHeader.textContent = "Очистка памяти LittleChrome";
+
+      const card = doc.createElementNS(htmlNs, "div");
+      card.className = "lc-pref-card";
+
+      const title = doc.createElementNS(htmlNs, "h2");
+      title.className = "lc-pref-title";
+      title.textContent = "Автоматическая очистка оперативной памяти";
+
+      const desc = doc.createElementNS(htmlNs, "p");
+      desc.className = "lc-pref-desc";
+      desc.textContent =
+        "Периодически запускает ту же полную очистку, что и кнопка на панели инструментов: усыпляет фоновые вкладки без звука, сбрасывает кэши Gecko и сжимает память процессов через нативный Rust-движок.";
+
+      const toggleRow = doc.createElementNS(htmlNs, "label");
+      toggleRow.className = "lc-pref-check-row";
+      const checkbox = doc.createElementNS(htmlNs, "input");
+      checkbox.id = "lc-autoclean-enabled";
+      checkbox.type = "checkbox";
+      const checkLabel = doc.createElementNS(htmlNs, "span");
+      checkLabel.textContent = "Включить автоматическую очистку памяти";
+      toggleRow.append(checkbox, checkLabel);
+
+      const intervalRow = doc.createElementNS(htmlNs, "div");
+      intervalRow.className = "lc-pref-interval-row";
+
+      const intervalLabel = doc.createElementNS(htmlNs, "label");
+      intervalLabel.htmlFor = "lc-autoclean-preset";
+      intervalLabel.textContent = "Интервал очистки:";
+
+      const presetSelect = doc.createElementNS(htmlNs, "select");
+      presetSelect.id = "lc-autoclean-preset";
+      const presets = [
+        [1, "Каждую 1 минуту"],
+        [2, "Каждые 2 минуты"],
+        [5, "Каждые 5 минут"],
+        [10, "Каждые 10 минут"],
+        [15, "Каждые 15 минут"],
+        [30, "Каждые 30 минут"],
+        [60, "Каждый 1 час"],
+        [0, "Свой интервал…"],
+      ];
+      for (const [val, label] of presets) {
+        const opt = doc.createElementNS(htmlNs, "option");
+        opt.value = String(val);
+        opt.textContent = label;
+        presetSelect.appendChild(opt);
+      }
+
+      const customWrap = doc.createElementNS(htmlNs, "span");
+      customWrap.className = "lc-pref-custom-wrap";
+      const customInput = doc.createElementNS(htmlNs, "input");
+      customInput.id = "lc-autoclean-minutes";
+      customInput.type = "number";
+      customInput.min = "1";
+      customInput.max = "180";
+      customInput.step = "1";
+      const minsUnit = doc.createElementNS(htmlNs, "span");
+      minsUnit.textContent = "мин";
+      customWrap.append(customInput, minsUnit);
+
+      intervalRow.append(intervalLabel, presetSelect, customWrap);
+
+      const engineLine = doc.createElementNS(htmlNs, "div");
+      engineLine.id = "lc-rust-engine-stats";
+      engineLine.className = "lc-pref-engine-line";
+      engineLine.textContent = "Rust-движок памяти Gecko: измерение…";
+
+      const footerRow = doc.createElementNS(htmlNs, "div");
+      footerRow.className = "lc-pref-footer";
+
+      const cleanNowBtn = doc.createElementNS(htmlNs, "button");
+      cleanNowBtn.id = "lc-autoclean-now-btn";
+      cleanNowBtn.type = "button";
+      cleanNowBtn.textContent = "🍃 Очистить память сейчас";
+
+      const statusEl = doc.createElementNS(htmlNs, "span");
+      statusEl.id = "lc-autoclean-status";
+      statusEl.className = "lc-pref-status";
+
+      footerRow.append(cleanNowBtn, statusEl);
+      card.append(title, desc, toggleRow, intervalRow, engineLine, footerRow);
+      box.append(pageHeader, card);
+      mainPane.appendChild(box);
+
+      const refreshEngineLine = async () => {
+        if (!box.isConnected || box.hidden) return;
+        const rustMem = await fetchRustEngineMemory();
+        if (rustMem && rustMem.ok) {
+          const ramBytes =
+            rustMem.private_ws_bytes > 0 ? rustMem.private_ws_bytes : rustMem.working_set_bytes;
+          engineLine.textContent =
+            `Rust-движок памяти Gecko (${rustMem.engine || "littlechrome-rust-engine"}): ОЗУ ${formatRam(ramBytes)}` +
+            ` · Процессов Gecko: ${rustMem.process_count}`;
+        } else {
+          engineLine.textContent = "Rust-движок памяти Gecko: активен после запуска vault-server";
+        }
+      };
+
+      const showLcMemoryPane = () => {
+        for (const ch of Array.from(mainPane.children)) {
+          if (ch !== box) ch.hidden = true;
+        }
+        box.hidden = false;
+        try {
+          nav.currentView = "paneLcMemory";
+        } catch {}
+        refreshEngineLine();
+      };
+
+      const hideLcMemoryPane = () => {
+        box.hidden = true;
+      };
+
+      navBtn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        showLcMemoryPane();
+        try {
+          pwin.history.replaceState(null, "", "#memory");
+        } catch {}
+      });
+
+      nav.addEventListener("change-view", () => {
+        if (nav.currentView === "paneLcMemory") {
+          showLcMemoryPane();
+        } else {
+          hideLcMemoryPane();
+        }
+      });
+
+      nav.addEventListener("click", (ev) => {
+        const clicked = ev.target && ev.target.closest ? ev.target.closest("moz-page-nav-button") : null;
+        if (clicked && clicked !== navBtn) {
+          hideLcMemoryPane();
+        }
+      });
+
+      if (pwin?.location?.hash === "#memory") {
+        pwin.setTimeout(showLcMemoryPane, 40);
+      }
+
+      const presetValues = new Set([1, 2, 5, 10, 15, 30, 60]);
+
+      const syncUIFromPrefs = () => {
+        if (!box.isConnected) {
+          autoCleanPrefsSyncers.delete(syncUIFromPrefs);
+          return;
+        }
+        const cfg = getAutoCleanConfig();
+        checkbox.checked = cfg.enabled;
+        presetSelect.disabled = !cfg.enabled;
+        customInput.disabled = !cfg.enabled;
+        intervalRow.toggleAttribute("data-disabled", !cfg.enabled);
+
+        if (presetValues.has(cfg.intervalMinutes)) {
+          presetSelect.value = String(cfg.intervalMinutes);
+        } else {
+          presetSelect.value = "0";
+        }
+        customInput.value = String(cfg.intervalMinutes);
+
+        if (!cfg.enabled) {
+          statusEl.textContent = autoCleanLastSummary
+            ? `Автоочистка выключена · Последняя: ${autoCleanLastSummary}`
+            : "Автоочистка выключена";
+        } else {
+          const remainMin = autoCleanNextAt
+            ? Math.max(1, Math.ceil((autoCleanNextAt - Date.now()) / 60000))
+            : cfg.intervalMinutes;
+          const tail = autoCleanLastSummary ? ` · Последняя: ${autoCleanLastSummary}` : "";
+          statusEl.textContent = `Активна (каждые ${cfg.intervalMinutes} мин, следующая ~через ${remainMin} мин)${tail}`;
+        }
+      };
+
+      const saveInterval = (mins) => {
+        const clamped = Math.max(1, Math.min(180, Math.round(Number(mins) || 10)));
+        Services.prefs.setIntPref(PREF_AUTOCLEAN_INTERVAL, clamped);
+      };
+
+      checkbox.addEventListener("change", () => {
+        Services.prefs.setBoolPref(PREF_AUTOCLEAN_ENABLED, Boolean(checkbox.checked));
+      });
+
+      presetSelect.addEventListener("change", () => {
+        const val = parseInt(presetSelect.value, 10);
+        if (val > 0) {
+          saveInterval(val);
+        } else {
+          customInput.focus();
+          customInput.select();
+        }
+      });
+
+      customInput.addEventListener("change", () => {
+        saveInterval(customInput.value);
+      });
+
+      cleanNowBtn.addEventListener("click", async () => {
+        cleanNowBtn.disabled = true;
+        cleanNowBtn.textContent = "⏳ Очистка…";
+        try {
+          const bwin = Services.wm.getMostRecentWindow("navigator:browser");
+          if (bwin && typeof bwin.__lcTriggerMemoryClean === "function") {
+            await bwin.__lcTriggerMemoryClean("manual-prefs");
+          } else {
+            await minimizeMemoryNow(true);
+          }
+        } finally {
+          cleanNowBtn.disabled = false;
+          cleanNowBtn.textContent = "🍃 Очистить память сейчас";
+          syncUIFromPrefs();
+          refreshEngineLine();
+        }
+      });
+
+      autoCleanPrefsSyncers.add(syncUIFromPrefs);
+      syncUIFromPrefs();
+    } catch {}
+  }
+
+  async function minimizeMemoryNow(discardAllBackground = true) {
+    const beforeInfo = await getCachedProcInfo(true);
+    const beforeBytes = getTotalBrowserBytes(beforeInfo);
+    let discardedCount = 0;
+
+    if (discardAllBackground) {
+      for (const win of Services.wm.getEnumerator("navigator:browser")) {
+        if (!win.gBrowser) continue;
+        for (const tab of Array.from(win.gBrowser.tabs)) {
+          if (isTabDiscardEligible(tab)) {
+            if (await discardTabWithStats(win, tab, beforeInfo)) {
+              discardedCount++;
+            }
+          }
+        }
+      }
+    }
+
+    triggerHeapMinimize();
+    // Даём дочерним процессам tab и gpu 850 мс завершить асинхронный compacting GC/CC
+    // ДО вызова K32EmptyWorkingSet, чтобы избежать обратного re-fault ~60 МБ сразу после trim!
+    await sleepMs(850);
+
+    const midInfo = await getCachedProcInfo(true);
+    const trimStats = await requestOsWorkingSetTrim(midInfo, "all");
+
+    await sleepMs(350);
+
+    const afterInfo = await getCachedProcInfo(true);
+    const afterBytes = getTotalBrowserBytes(afterInfo);
+    const procFreed = Math.max(0, beforeBytes - afterBytes);
+    const wsFreed =
+      trimStats && Number.isFinite(trimStats.freed_priv_ws_bytes)
+        ? trimStats.freed_priv_ws_bytes
+        : trimStats && Number.isFinite(trimStats.freed_ws_bytes)
+          ? trimStats.freed_ws_bytes
+          : 0;
+    const freedBytes = Math.max(procFreed, wsFreed);
+    return { discardedCount, beforeBytes, afterBytes, freedBytes };
+  }
+
+  // Экспортируем для диагностики/бенчмарка через RDP
+  globalThis.__littleChromeMinimizeMemory = minimizeMemoryNow;
+
+  async function computeTabMemory(win, tab) {
+    if (!tab) return null;
+    if (isTabSleeping(tab)) {
+      if (tab.__lcSavedRamBytes && tab.__lcSavedRamBytes > 0) {
+        return {
+          text: `Спящий режим (0 МБ) · Освобождено: ${formatRam(tab.__lcSavedRamBytes)}`,
+          level: "low",
+        };
+      }
+      return { text: "Спящий режим · Использование памяти: 0 МБ", level: "low" };
+    }
+
+    const pid = getTabPid(tab);
+    const parentPid = getParentOsPid();
+
+    // Основной путь: точный Private Working Set (Windows Task Manager) из Rust-движка
+    const rustMem = await fetchRustEngineMemory(false);
+    if (rustMem && Array.isArray(rustMem.processes) && rustMem.processes.length > 0) {
+      if (!pid || (parentPid && pid === parentPid)) {
+        const parentProc = rustMem.processes.find(
+          (p) => p && (p.is_parent || p.role === "parent" || (parentPid && p.pid === parentPid))
+        );
+        if (parentProc) {
+          const bytes =
+            parentProc.private_ws_bytes > 0
+              ? parentProc.private_ws_bytes
+              : parentProc.ws_bytes || 0;
+          const mb = bytes / (1024 * 1024);
+          return {
+            text: `Использование памяти: ${formatRam(bytes)} (системная)`,
+            level: mb >= 250 ? "high" : mb >= 100 ? "mid" : "low",
+          };
+        }
+      } else {
+        const proc = rustMem.processes.find((p) => p && p.pid === pid);
+        if (proc) {
+          let sharedCount = 0;
+          try {
+            for (const t of win.gBrowser.tabs) {
+              if (!isTabSleeping(t) && getTabPid(t) === pid) sharedCount++;
+            }
+          } catch {}
+          const totalBytes =
+            proc.private_ws_bytes > 0 ? proc.private_ws_bytes : proc.ws_bytes || 0;
+          const perTabBytes = sharedCount > 1 ? Math.round(totalBytes / sharedCount) : totalBytes;
+          const mb = perTabBytes / (1024 * 1024);
+          const level = mb >= 250 ? "high" : mb >= 100 ? "mid" : "low";
+          if (sharedCount > 1) {
+            return {
+              text: `Использование памяти: ~${formatRam(perTabBytes)} (${formatRam(totalBytes)} на ${sharedCount} вкл.)`,
+              level,
+            };
+          }
+          return {
+            text: `Использование памяти: ${formatRam(totalBytes)}`,
+            level,
+          };
+        }
+      }
+    }
+
+    // Фоллбэк: ChromeUtils.requestProcInfo(), только если Rust-движок недоступен
+    const procInfo = await getCachedProcInfo();
+    if (!procInfo) {
+      return { text: "Использование памяти: недоступно", level: "low" };
+    }
+
+    if (!pid || pid === procInfo.pid) {
+      const bytes = procInfo.memory || 0;
+      const mb = bytes / (1024 * 1024);
+      return {
+        text: `Использование памяти: ${formatRam(bytes)} (системная)`,
+        level: mb >= 250 ? "high" : mb >= 100 ? "mid" : "low",
+      };
+    }
+
+    const child = (procInfo.children || []).find((c) => c.pid === pid);
+    if (!child || typeof child.memory !== "number") {
+      return { text: "Использование памяти: измерение…", level: "low" };
+    }
+
+    let sharedCount = 0;
+    try {
+      for (const t of win.gBrowser.tabs) {
+        if (!isTabSleeping(t) && getTabPid(t) === pid) sharedCount++;
+      }
+    } catch {}
+
+    const totalBytes = child.memory;
+    const perTabBytes = sharedCount > 1 ? Math.round(totalBytes / sharedCount) : totalBytes;
+    const mb = perTabBytes / (1024 * 1024);
+    const level = mb >= 250 ? "high" : mb >= 100 ? "mid" : "low";
+
+    if (sharedCount > 1) {
+      return {
+        text: `Использование памяти: ~${formatRam(perTabBytes)} (${formatRam(totalBytes)} на ${sharedCount} вкл.)`,
+        level,
+      };
+    }
+    return {
+      text: `Использование памяти: ${formatRam(totalBytes)}`,
+      level,
+    };
+  }
+
+  // ==================== 4. ПОДКЛЮЧЕНИЕ К ОКНАМ БРАУЗЕРА ====================
+  function attachBrowserWindow(win) {
+    if (!win || win.__lcWindowAttached) return;
+    win.__lcWindowAttached = true;
+
+    attachRebranderToDoc(win.document);
+
+    const setupFeatures = () => {
+      const doc = win.document;
+      if (!win.gBrowser || !win.gBrowser.tabContainer) return;
+
+      const now = Date.now();
+      for (const t of win.gBrowser.tabs) {
+        t.__lcLastActive = now;
+      }
+
+      // --- 4.0 Chrome-style 165 Гц перетаскивание вкладок через pointer capture по всему окну браузера ---
+      // После захвата вкладки можно увести мышь куда угодно по браузеру (на панель, страницу, вниз окна)
+      // и плавно двигать вкладку влево/вправо на чистом GPU translate3d без OLE DoDragDrop рывков!
+      const tc = win.gBrowser.tabContainer;
+      if (!tc.__lcChromeDragAttached) {
+        tc.__lcChromeDragAttached = true;
+
+        const resolveTabFromTarget = (target) => {
+          if (tc.verticalMode || !target) return null;
+          const el = target.nodeType === 1 ? target : target.parentElement;
+          if (!el || !el.closest) return null;
+          const tab = el.closest(".tabbrowser-tab");
+          if (!tab || tab.pinned || tab.group || tab.multiselected || tab.closing) {
+            return null;
+          }
+          return tab;
+        };
+
+        const isEligibleTab = (target) => {
+          const el = target && target.nodeType === 1 ? target : target?.parentElement;
+          if (!el || !el.closest) return null;
+          if (
+            el.closest(
+              ".tab-close-button, .tab-audio-button, .tab-icon-overlay, #tabs-newtab-button, #new-tab-button, .tab-group-label"
+            )
+          ) {
+            return null;
+          }
+          return resolveTabFromTarget(el);
+        };
+
+        // 100% блокируем встроенный Firefox tabDragAndDrop (OLE DoDragDrop) для горизонтальных вкладок,
+        // включая текстовые узлы, иконки звука (.tab-audio-button) и системную группу событий,
+        // чтобы два механизма перетаскивания никогда не конфликтовали и не создавали пустые провалы!
+        if (tc.tabDragAndDrop && !tc.tabDragAndDrop.__lcWrapped) {
+          tc.tabDragAndDrop.__lcWrapped = true;
+          const origHandleDragStart = tc.tabDragAndDrop.handle_dragstart.bind(tc.tabDragAndDrop);
+          tc.tabDragAndDrop.handle_dragstart = function (ev) {
+            if (resolveTabFromTarget(ev.target) || isTabDragActive(win)) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              return;
+            }
+            return origHandleDragStart(ev);
+          };
+        }
+
+        const blockNativeTabDragStart = (ev) => {
+          if (resolveTabFromTarget(ev.target) || isTabDragActive(win)) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            ev.stopImmediatePropagation();
+          }
+        };
+        win.addEventListener("dragstart", blockNativeTabDragStart, true);
+        tc.addEventListener("dragstart", blockNativeTabDragStart, true);
+
+        // Двухслойное 165 Гц отслеживание курсора при перетаскивании вкладки:
+        //  1) внутри окна — прозрачный полнооконный щит #lc-drag-shield с pointer capture:
+        //     pointermove приходит в chrome-документ с 0 мс задержки, даже поверх веб-страницы (<browser>);
+        //  2) за пределами окна (рабочий стол, панель задач, выше заголовка, 2-й монитор)
+        //     или при любом срыве DOM-событий — прямой опрос аппаратного курсора Win32 GetCursorPos
+        //     и физической ЛКМ GetAsyncKeyState через vault-server (~2.8 мс RTT, быстрее кадра 165 Гц).
+        // Вкладка идёт строго 1-в-1 за курсором по X без дрейфа и не залипает при отпускании за окном.
+        const HW_CURSOR_URL = "http://127.0.0.1:8765/api/system/cursor";
+        const DOM_STALE_MS = 12;
+        const HW_IDLE_POLL_MS = 10;
+
+        tc.addEventListener(
+          "pointerdown",
+          (ev) => {
+            if (ev.button !== 0 || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.metaKey) return;
+            if (ev.pointerType && ev.pointerType !== "mouse" && ev.pointerType !== "pen") return;
+            const dragTab = isEligibleTab(ev.target);
+            if (!dragTab) return;
+            if (win.__lcTabDragSession) {
+              try {
+                win.__lcTabDragSession(true);
+              } catch {}
+            }
+
+            const movableSnapshot = Array.from(win.gBrowser.tabs).filter(
+              (t) => !t.pinned && !t.hidden && !t.closing && !t.group
+            );
+            if (movableSnapshot.length <= 1) return;
+
+            const fetchFn = win.fetch ? win.fetch.bind(win) : fetch;
+            const pointerId = ev.pointerId;
+            const startScreenX = ev.screenX;
+            const startScreenY = ev.screenY;
+            let latestScreenX = ev.screenX;
+            let latestScreenY = ev.screenY;
+            let lastDomMoveAt = win.performance.now();
+            let lastFrameAt = lastDomMoveAt;
+            let active = false;
+            let finished = false;
+            let loopId = 0;
+            let watchdogId = 0;
+            let shield = null;
+
+            // Аппаратный курсор Win32: на основном мониторе data.x / dpr точно совпадает с ev.screenX
+            // (проверено до 0.001 px). Калибровку включаем только на доп. мониторе со смещённым началом.
+            const isSecondaryScreen = Boolean(
+              win.screen && ((win.screen.left || 0) !== 0 || (win.screen.top || 0) !== 0)
+            );
+            let hwInFlight = false;
+            let hwCalibrated = !isSecondaryScreen;
+            let hwOffsetX = 0;
+            let hwOffsetY = 0;
+            let lastHwX = NaN;
+            let lastHwY = NaN;
+            let hwMoving = true;
+            let lastHwPollAt = 0;
+            let hwFailures = 0;
+
+            // До порога 5px держим capture на самой вкладке, чтобы обычный клик работал нативно
+            try {
+              dragTab.setPointerCapture(pointerId);
+            } catch {}
+
+            let items = [];
+            let rects = [];
+            let origIndex = -1;
+            let targetIndex = -1;
+            let tabW = 0;
+            let stepW = 0;
+            let minDx = 0;
+            let maxDx = 0;
+            let lastDx = NaN;
+
+            const swallow = (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            };
+
+            const mountShield = () => {
+              if (shield) return;
+              try {
+                shield = doc.createElementNS("http://www.w3.org/1999/xhtml", "div");
+                shield.id = "lc-drag-shield";
+                shield.style.cssText =
+                  "position:fixed!important;inset:0!important;margin:0!important;padding:0!important;" +
+                  "z-index:2147483647!important;background:rgba(0,0,0,0.004)!important;" +
+                  "pointer-events:auto!important;cursor:default!important;-moz-window-dragging:no-drag!important;";
+                shield.addEventListener("pointermove", onMove, true);
+                shield.addEventListener("pointerup", onUp, true);
+                shield.addEventListener("mousemove", onMouseMove, true);
+                shield.addEventListener("mouseup", onMouseUp, true);
+                shield.addEventListener("lostpointercapture", onLostCapture);
+                shield.addEventListener("contextmenu", swallow, true);
+                shield.addEventListener("click", swallow, true);
+                (doc.body || doc.documentElement).appendChild(shield);
+                // Переносим capture напрямую на щит без промежуточного releasePointerCapture
+                try {
+                  shield.setPointerCapture(pointerId);
+                } catch {}
+              } catch {
+                shield = null;
+              }
+            };
+
+            const unmountShield = () => {
+              if (!shield) return;
+              const s = shield;
+              shield = null;
+              try {
+                if (s.hasPointerCapture && s.hasPointerCapture(pointerId)) {
+                  s.releasePointerCapture(pointerId);
+                }
+              } catch {}
+              s.removeEventListener("pointermove", onMove, true);
+              s.removeEventListener("pointerup", onUp, true);
+              s.removeEventListener("mousemove", onMouseMove, true);
+              s.removeEventListener("mouseup", onMouseUp, true);
+              s.removeEventListener("lostpointercapture", onLostCapture);
+              s.removeEventListener("contextmenu", swallow, true);
+              s.removeEventListener("click", swallow, true);
+              s.remove();
+            };
+
+            const renderDrag = () => {
+              const dx = Math.max(minDx, Math.min(maxDx, latestScreenX - startScreenX));
+              if (dx === lastDx) return;
+              lastDx = dx;
+              dragTab.style.transform = `translate3d(${dx}px, 0, 0)`;
+
+              const dragCenter = rects[origIndex].left + tabW / 2 + dx;
+              let nextIdx = origIndex;
+              if (dx > 0) {
+                for (let i = origIndex + 1; i < items.length; i++) {
+                  if (dragCenter >= rects[i].left) nextIdx = i;
+                }
+              } else if (dx < 0) {
+                for (let i = origIndex - 1; i >= 0; i--) {
+                  if (dragCenter <= rects[i].right) nextIdx = i;
+                }
+              }
+
+              if (nextIdx !== targetIndex) {
+                targetIndex = nextIdx;
+                for (let i = 0; i < items.length; i++) {
+                  if (i === origIndex) continue;
+                  let shift = 0;
+                  if (origIndex < targetIndex && i > origIndex && i <= targetIndex) {
+                    shift = -stepW;
+                  } else if (origIndex > targetIndex && i >= targetIndex && i < origIndex) {
+                    shift = stepW;
+                  }
+                  items[i].style.transform = shift ? `translate3d(${shift}px, 0, 0)` : "";
+                }
+              }
+            };
+
+            const beginDrag = () => {
+              items = Array.from(win.gBrowser.tabs).filter(
+                (t) => !t.pinned && !t.hidden && !t.closing && !t.group
+              );
+              origIndex = items.indexOf(dragTab);
+              if (origIndex < 0 || items.length <= 1) return false;
+
+              try {
+                tc.tabDragAndDrop?.finishAnimateTabMove?.();
+              } catch {}
+              tc.removeAttribute("movingtab");
+              for (const t of items) {
+                t.removeAttribute("dragtarget");
+                t.style.transition = "none";
+                t.style.transform = "";
+              }
+              rects = items.map((t) => t.getBoundingClientRect());
+              for (const t of items) {
+                t.style.transition = "";
+              }
+              tabW = rects[origIndex].width;
+              stepW =
+                items.length > 1
+                  ? Math.abs(rects[items.length - 1].left - rects[0].left) / (items.length - 1) ||
+                    tabW
+                  : tabW;
+              minDx = rects[0].left - rects[origIndex].left;
+              maxDx = rects[items.length - 1].right - rects[origIndex].right;
+              targetIndex = origIndex;
+              lastDx = NaN;
+              active = true;
+
+              mountShield();
+              try {
+                doc.getElementById("tab-preview-panel")?.hidePopup();
+              } catch {}
+
+              doc.documentElement.setAttribute("lc-tab-dragging", "true");
+              tc.setAttribute("lc-movingtab", "true");
+              dragTab.setAttribute("lc-dragtarget", "true");
+              pushEngineContext(win, { dragging: true, force: true });
+              if (!dragTab.selected) {
+                win.gBrowser.selectedTab = dragTab;
+              }
+              return true;
+            };
+
+            const maybeStartAndRender = () => {
+              if (!active) {
+                if (Math.hypot(latestScreenX - startScreenX, latestScreenY - startScreenY) < 5) {
+                  return;
+                }
+                if (!beginDrag()) {
+                  cleanupAndFinish(true);
+                  return;
+                }
+              }
+              renderDrag();
+            };
+
+            // Прямой опрос аппаратного курсора Win32 (без дрейфующих якорей)
+            const pollHardwareCursor = (isCalibrationOnly) => {
+              if (hwInFlight || finished || hwFailures > 5) return;
+              hwInFlight = true;
+              lastHwPollAt = win.performance.now();
+              fetchFn(HW_CURSOR_URL, { cache: "no-store" })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((data) => {
+                  hwInFlight = false;
+                  if (finished) return;
+                  if (!data || !data.ok) {
+                    hwFailures++;
+                    return;
+                  }
+                  hwFailures = 0;
+                  const dpr = win.devicePixelRatio || 1;
+                  const hx = data.x / dpr;
+                  const hy = data.y / dpr;
+
+                  if (!hwCalibrated) {
+                    hwCalibrated = true;
+                    // Поправка нужна только на доп. мониторе с другим DPI и пока мышь ещё не сорвалась в рывок
+                    if (isCalibrationOnly && !active && win.performance.now() - lastDomMoveAt < 10) {
+                      if (Math.abs(latestScreenX - hx) > 40) hwOffsetX = latestScreenX - hx;
+                      if (Math.abs(latestScreenY - hy) > 40) hwOffsetY = latestScreenY - hy;
+                    }
+                  }
+                  if (isCalibrationOnly) return;
+
+                  if (!data.lmb) {
+                    // ЛКМ отпущена где угодно (в т.ч. на рабочем столе / в другом окне) — завершаем перенос
+                    cleanupAndFinish(false);
+                    return;
+                  }
+                  // Если за время запроса пришло свежее DOM-событие — приоритет у него (0 мс)
+                  if (win.performance.now() - lastDomMoveAt <= DOM_STALE_MS) return;
+
+                  hwMoving = hx !== lastHwX || hy !== lastHwY;
+                  lastHwX = hx;
+                  lastHwY = hy;
+                  latestScreenX = hx + hwOffsetX;
+                  latestScreenY = hy + hwOffsetY;
+                  maybeStartAndRender();
+                })
+                .catch(() => {
+                  hwInFlight = false;
+                  hwFailures++;
+                });
+            };
+
+            // Непрерывный VSync-цикл 165 Гц на время удержания ЛКМ
+            const frameLoop = () => {
+              loopId = 0;
+              if (finished) return;
+              const now = win.performance.now();
+              lastFrameAt = now;
+
+              if (now - lastDomMoveAt > DOM_STALE_MS) {
+                if (hwMoving || now - lastHwPollAt >= HW_IDLE_POLL_MS) {
+                  pollHardwareCursor(false);
+                }
+              }
+
+              maybeStartAndRender();
+              if (!finished) {
+                loopId = win.requestAnimationFrame(frameLoop);
+              }
+            };
+
+            const cleanupAndFinish = (cancelled) => {
+              if (finished) return;
+              finished = true;
+              if (win.__lcTabDragSession === cleanupAndFinish) {
+                win.__lcTabDragSession = null;
+              }
+              if (loopId) {
+                win.cancelAnimationFrame(loopId);
+                loopId = 0;
+              }
+              if (watchdogId) {
+                win.clearInterval(watchdogId);
+                watchdogId = 0;
+              }
+              win.removeEventListener("pointermove", onMove, true);
+              win.removeEventListener("pointerup", onUp, true);
+              win.removeEventListener("mousemove", onMouseMove, true);
+              win.removeEventListener("mouseup", onMouseUp, true);
+              win.removeEventListener("pointercancel", onCancel, true);
+              win.removeEventListener("keydown", onKeyDown, true);
+              dragTab.removeEventListener("lostpointercapture", onLostCapture);
+
+              try {
+                if (dragTab.hasPointerCapture && dragTab.hasPointerCapture(pointerId)) {
+                  dragTab.releasePointerCapture(pointerId);
+                }
+              } catch {}
+              unmountShield();
+
+              if (!active) return;
+              active = false;
+
+              // После реального перетаскивания гасим возможный случайный click по элементу под курсором
+              const swallowAfterDrop = (ce) => {
+                ce.preventDefault();
+                ce.stopPropagation();
+                win.removeEventListener("click", swallowAfterDrop, true);
+              };
+              win.addEventListener("click", swallowAfterDrop, true);
+              win.setTimeout(() => win.removeEventListener("click", swallowAfterDrop, true), 80);
+
+              const movedItems = items;
+              const finalIdx = targetIndex;
+              const startIdx = origIndex;
+
+              const allToReset = Array.from(win.gBrowser.tabs);
+              for (const t of allToReset) {
+                t.style.transition = "none";
+                t.style.transform = "";
+                t.removeAttribute("lc-dragtarget");
+                t.removeAttribute("dragtarget");
+              }
+              tc.removeAttribute("lc-movingtab");
+              tc.removeAttribute("movingtab");
+              doc.documentElement.removeAttribute("lc-tab-dragging");
+              pushEngineContext(win, { dragging: false, force: true });
+
+              if (!cancelled && finalIdx !== startIdx && finalIdx >= 0 && finalIdx < movedItems.length) {
+                const destTab = movedItems[finalIdx];
+                const allTabs = Array.from(win.gBrowser.tabs);
+                const destPos = allTabs.indexOf(destTab);
+                if (destPos >= 0) {
+                  try {
+                    win.gBrowser.moveTabTo(dragTab, { tabIndex: destPos, forceUngrouped: true });
+                  } catch {
+                    try {
+                      win.gBrowser.moveTabTo(dragTab, destPos);
+                    } catch {}
+                  }
+                }
+              }
+
+              win.requestAnimationFrame(() => {
+                for (const t of allToReset) {
+                  t.style.transition = "";
+                }
+              });
+            };
+
+            const trackPoint = (sx, sy) => {
+              latestScreenX = sx;
+              latestScreenY = sy;
+              lastDomMoveAt = win.performance.now();
+            };
+
+            const onMove = (mev) => {
+              if (finished || mev.pointerId !== pointerId) return;
+              if ((mev.buttons & 1) === 0) {
+                cleanupAndFinish(false);
+                return;
+              }
+              trackPoint(mev.screenX, mev.screenY);
+              maybeStartAndRender();
+              if (active) mev.preventDefault();
+            };
+
+            const onMouseMove = (mev) => {
+              if (finished) return;
+              if ((mev.buttons & 1) === 0) return;
+              trackPoint(mev.screenX, mev.screenY);
+              maybeStartAndRender();
+            };
+
+            const onUp = (uev) => {
+              if (uev.pointerId !== pointerId) return;
+              if (active) swallow(uev);
+              cleanupAndFinish(false);
+            };
+
+            const onMouseUp = (uev) => {
+              if (uev.button !== 0) return;
+              cleanupAndFinish(false);
+            };
+
+            const onLostCapture = () => {
+              if (finished) return;
+              // Не прерываем перенос при потере capture (выход за окно / на <browser>) —
+              // мгновенно переключаемся на аппаратный курсор без задержки!
+              lastDomMoveAt = 0;
+              pollHardwareCursor(false);
+            };
+
+            const onCancel = (cev) => {
+              if (cev.pointerId !== pointerId) return;
+              lastDomMoveAt = 0;
+              pollHardwareCursor(false);
+            };
+
+            const onKeyDown = (kev) => {
+              if (kev.key === "Escape") {
+                kev.preventDefault();
+                cleanupAndFinish(true);
+              }
+            };
+
+            win.__lcTabDragSession = cleanupAndFinish;
+            win.addEventListener("pointermove", onMove, true);
+            win.addEventListener("pointerup", onUp, true);
+            win.addEventListener("mousemove", onMouseMove, true);
+            win.addEventListener("mouseup", onMouseUp, true);
+            win.addEventListener("pointercancel", onCancel, true);
+            win.addEventListener("keydown", onKeyDown, true);
+            dragTab.addEventListener("lostpointercapture", onLostCapture);
+
+            // Тихая калибровка только на дополнительном мониторе
+            if (isSecondaryScreen) {
+              pollHardwareCursor(true);
+            }
+
+            // Страховочный таймер: при обычном 165 Гц rAF ничего не делает, но если окно
+            // потеряло фокус/перекрылось во время переноса и rAF затормозился, продолжает вести
+            // вкладку по аппаратному курсору (~83 Гц) и мгновенно ловит отпускание ЛКМ.
+            watchdogId = win.setInterval(() => {
+              if (finished) return;
+              const now = win.performance.now();
+              if (now - lastFrameAt > 18 && now - lastDomMoveAt > DOM_STALE_MS) {
+                pollHardwareCursor(false);
+              }
+            }, 12);
+
+            loopId = win.requestAnimationFrame(frameLoop);
+          },
+          true
+        );
+      }
+
+      // Отслеживаем активность вкладок, снимаем статус сна и передаём контекст нативному Rust-губернатору
+      win.gBrowser.tabContainer.addEventListener("TabSelect", (ev) => {
+        const tab = ev.target;
+        if (tab) {
+          tab.__lcLastActive = Date.now();
+          tab.removeAttribute("lc-sleeping");
+          delete tab.__lcSavedRamBytes;
+        }
+        pushEngineContext(win);
+      });
+
+      win.gBrowser.tabContainer.addEventListener("TabOpen", (ev) => {
+        if (ev.target) ev.target.__lcLastActive = Date.now();
+      });
+
+      win.gBrowser.tabContainer.addEventListener("TabAttrModified", (ev) => {
+        const changed = ev.detail && ev.detail.changed;
+        if (Array.isArray(changed) && changed.includes("soundplaying")) {
+          pushEngineContext(win);
+        }
+      });
+
+      win.addEventListener("focus", () => pushEngineContext(win, { focused: true }));
+      win.addEventListener("blur", () => pushEngineContext(win, { focused: false }));
+
+      // Автоматическая выгрузка ОЗУ при закрытии любой вкладки (с дебаунсом 650мс)
+      let tabCloseTrimTimer = null;
+      win.gBrowser.tabContainer.addEventListener("TabClose", () => {
+        pushEngineContext(win);
+        if (tabCloseTrimTimer) win.clearTimeout(tabCloseTrimTimer);
+        tabCloseTrimTimer = win.setTimeout(async () => {
+          tabCloseTrimTimer = null;
+          pushEngineContext(win);
+          triggerHeapMinimize();
+          await requestOsWorkingSetTrim();
+          refreshMemoryBtn(true);
+        }, 650);
+      });
+
+      // Начальная отправка контекста в Rust-губернатор (и повтор после однократного обнаружения extension PID)
+      pushEngineContext(win, { force: true });
+      getCachedProcInfo(false)
+        .then(() => pushEngineContext(win))
+        .catch(() => {});
+
+      applyUrlbarThemeToWindow(win, currentTheme);
+
+      // --- 4.1 Карточка ОЗУ при наведении на вкладку ---
+      let lastHoveredTab = null;
+
+      function ensureMemoryRow() {
+        const panel = doc.getElementById("tab-preview-panel");
+        if (!panel) return null;
+        const container = panel.querySelector(".tab-preview-text-container");
+        if (!container) return null;
+
+        let row = container.querySelector(".lc-tab-memory");
+        if (!row) {
+          row = doc.createElementNS("http://www.w3.org/1999/xhtml", "div");
+          row.className = "lc-tab-memory";
+          const dot = doc.createElementNS("http://www.w3.org/1999/xhtml", "span");
+          dot.className = "lc-ram-dot";
+          const label = doc.createElementNS("http://www.w3.org/1999/xhtml", "span");
+          label.className = "lc-ram-text";
+          row.append(dot, label);
+          container.appendChild(row);
+        }
+        return row;
+      }
+
+      async function updateForTab(tab) {
+        if (!tab) return;
+        const row = ensureMemoryRow();
+        if (!row) return;
+        const label = row.querySelector(".lc-ram-text");
+        if (label && !label.textContent) {
+          label.textContent = "Использование памяти: …";
+        }
+        const info = await computeTabMemory(win, tab);
+        if (!info || lastHoveredTab !== tab) return;
+        row.setAttribute("data-level", info.level);
+        if (label) label.textContent = info.text;
+      }
+
+      win.gBrowser.tabContainer.addEventListener("TabHoverStart", (ev) => {
+        if (isTabDragActive(win)) return;
+        const tab = ev.target && ev.target.closest ? ev.target.closest(".tabbrowser-tab") : null;
+        if (!tab) return;
+        lastHoveredTab = tab;
+        updateForTab(tab);
+      });
+
+      win.gBrowser.tabContainer.addEventListener("mouseover", (ev) => {
+        if (isTabDragActive(win)) return;
+        const tab = ev.target && ev.target.closest ? ev.target.closest(".tabbrowser-tab") : null;
+        if (!tab || tab === lastHoveredTab) return;
+        lastHoveredTab = tab;
+        updateForTab(tab);
+      });
+
+      const panel = doc.getElementById("tab-preview-panel");
+      if (panel) {
+        panel.addEventListener("popupshowing", () => {
+          if (lastHoveredTab) updateForTab(lastHoveredTab);
+        });
+      }
+
+      // --- 4.2 Пункт «Выгрузить вкладку (освободить ОЗУ)» в контекстном меню вкладки ---
+      const tabMenu = doc.getElementById("tabContextMenu");
+      if (tabMenu && !doc.getElementById("lc-context-unload-tab")) {
+        const sep = doc.createXULElement("menuseparator");
+        sep.id = "lc-context-unload-sep";
+        const item = doc.createXULElement("menuitem");
+        item.id = "lc-context-unload-tab";
+        item.setAttribute("label", "Выгрузить вкладку (освободить ОЗУ)");
+        item.addEventListener("command", async () => {
+          const targetTab = win.TabContextMenu?.contextTab;
+          if (targetTab) {
+            await discardTabWithStats(win, targetTab);
+            triggerHeapMinimize();
+            refreshMemoryBtn();
+          }
+        });
+        tabMenu.appendChild(sep);
+        tabMenu.appendChild(item);
+
+        tabMenu.addEventListener("popupshowing", () => {
+          const targetTab = win.TabContextMenu?.contextTab;
+          const canUnload = Boolean(
+            targetTab && !isTabSleeping(targetTab) && win.gBrowser.tabs.length > 1
+          );
+          item.hidden = !canUnload;
+          sep.hidden = !canUnload;
+        });
+      }
+
+      // --- 4.3 Кнопка Memory Saver («🍃 XXX МБ») со спиннером загрузки — в правой группе перед меню расширений ---
+      const navBar = doc.getElementById("nav-bar");
+      let memBtn = doc.getElementById("lc-memory-saver-btn");
+      let memIconEl = memBtn ? memBtn.querySelector(".lc-mem-icon") : null;
+      let memTextEl = memBtn ? memBtn.querySelector(".lc-mem-text") : null;
+
+      let lastMemSnap = null;
+
+      function setMemBtnVisual(iconText, labelText) {
+        if (memIconEl && memIconEl.textContent !== iconText) {
+          memIconEl.textContent = iconText;
+        }
+        if (memTextEl && memTextEl.textContent !== labelText) {
+          memTextEl.textContent = labelText;
+        }
+      }
+
+      if (navBar && !memBtn) {
+        memBtn = doc.createElementNS("http://www.w3.org/1999/xhtml", "button");
+        memBtn.id = "lc-memory-saver-btn";
+        memBtn.type = "button";
+        memBtn.title = "LittleChrome Memory Saver — нажмите, чтобы очистить ОЗУ и усыпить фоновые вкладки";
+
+        memIconEl = doc.createElementNS("http://www.w3.org/1999/xhtml", "span");
+        memIconEl.className = "lc-mem-icon";
+        memIconEl.textContent = "🍃";
+
+        const svgNs = "http://www.w3.org/2000/svg";
+        const spinSvg = doc.createElementNS(svgNs, "svg");
+        spinSvg.setAttribute("class", "lc-spinner-svg");
+        spinSvg.setAttribute("viewBox", "0 0 24 24");
+        spinSvg.setAttribute("aria-hidden", "true");
+        const track = doc.createElementNS(svgNs, "circle");
+        track.setAttribute("cx", "12");
+        track.setAttribute("cy", "12");
+        track.setAttribute("r", "9");
+        track.setAttribute("fill", "none");
+        track.setAttribute("stroke", "currentColor");
+        track.setAttribute("stroke-opacity", "0.25");
+        track.setAttribute("stroke-width", "3");
+        const arc = doc.createElementNS(svgNs, "path");
+        arc.setAttribute("d", "M21 12a9 9 0 0 0-9-9");
+        arc.setAttribute("fill", "none");
+        arc.setAttribute("stroke", "currentColor");
+        arc.setAttribute("stroke-width", "3");
+        arc.setAttribute("stroke-linecap", "round");
+        spinSvg.append(track, arc);
+
+        memTextEl = doc.createElementNS("http://www.w3.org/1999/xhtml", "span");
+        memTextEl.className = "lc-mem-text";
+        memTextEl.textContent = "…";
+
+        memBtn.append(memIconEl, spinSvg, memTextEl);
+
+        let busy = false;
+        const runToolbarClean = async () => {
+          if (busy) return null;
+          busy = true;
+          const startedAt = Date.now();
+          memBtn.removeAttribute("data-flash");
+          memBtn.setAttribute("data-busy", "true");
+          setMemBtnVisual("", "Очистка…");
+
+          // Даём браузеру 60 мс (~10 кадров на 165 Гц) гарантированно отрисовать SVG-спиннер
+          // и полосу прогресса ДО синхронного GC (не зависает даже если окно в фоне!)
+          await sleepMs(60);
+
+          let res = null;
+          try {
+            res = await minimizeMemoryNow(true);
+            // Удерживаем видимое вращение спиннера минимум 950 мс
+            const elapsed = Date.now() - startedAt;
+            if (elapsed < 950) {
+              await sleepMs(950 - elapsed);
+            }
+            memBtn.removeAttribute("data-busy");
+            memBtn.setAttribute("data-flash", "true");
+            const freedMb = Math.round((res.freedBytes || 0) / (1024 * 1024));
+            let summaryText = "Очищено";
+            if (freedMb >= 5) {
+              summaryText =
+                res.discardedCount > 0
+                  ? `−${freedMb} МБ (${res.discardedCount} вкл.)`
+                  : `−${freedMb} МБ`;
+            } else if (res.discardedCount > 0) {
+              summaryText = `Усыплено: ${res.discardedCount}`;
+            }
+            autoCleanLastSummary = summaryText;
+            setMemBtnVisual("✓", summaryText);
+            notifyAutoCleanUI();
+            win.setTimeout(() => {
+              memBtn.removeAttribute("data-flash");
+              refreshMemoryBtn(true);
+            }, 2200);
+          } finally {
+            busy = false;
+            memBtn.removeAttribute("data-busy");
+          }
+          return res;
+        };
+
+        win.__lcTriggerMemoryClean = runToolbarClean;
+
+        const onCleanTrigger = async (ev) => {
+          if (ev.type === "mousedown" && ev.button !== 0) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          await runToolbarClean();
+        };
+
+        // Слушаем и mousedown (для мгновенного перехвата реальной мыши в XUL-панели), и click
+        memBtn.addEventListener("mousedown", onCleanTrigger);
+        memBtn.addEventListener("click", onCleanTrigger);
+        memBtn.addEventListener("mouseenter", () => {
+          if (lastMemSnap) {
+            memBtn.title =
+              `LittleChrome Memory Saver (Rust Engine) — нажмите для очистки ОЗУ\n` +
+              `ОЗУ (Private WS / Диспетчер задач): ${formatRam(lastMemSnap.displayBytes)}\n` +
+              `Общий Working Set: ${formatRam(lastMemSnap.wsBytes)}\n` +
+              `Выделено (Private Commit): ${formatRam(lastMemSnap.commitBytes)}`;
+          }
+        });
+
+        // Вставляем в правый блок #nav-bar (ровно перед кнопкой расширений или меню)
+        const anchor =
+          doc.getElementById("unified-extensions-button") ||
+          doc.getElementById("PanelUI-button");
+        if (anchor && anchor.parentElement) {
+          anchor.parentElement.insertBefore(memBtn, anchor);
+        } else {
+          navBar.appendChild(memBtn);
+        }
+      }
+
+      async function refreshMemoryBtn(force = false) {
+        if (!memBtn || !memBtn.isConnected) return;
+        if (isTabDragActive(win)) return;
+        // Основной опрос — напрямую через нативный Rust-движок (/api/engine/memory) без JS-нагрузки на Gecko
+        const rustMem = await fetchRustEngineMemory(force);
+        let displayBytes = 0;
+        let wsBytes = 0;
+        let commitBytes = 0;
+        if (rustMem && (rustMem.private_ws_bytes > 0 || rustMem.working_set_bytes > 0)) {
+          displayBytes =
+            rustMem.private_ws_bytes > 0 ? rustMem.private_ws_bytes : rustMem.working_set_bytes;
+          wsBytes = rustMem.working_set_bytes || displayBytes;
+          commitBytes = rustMem.commit_bytes || wsBytes;
+        } else {
+          const info = await getCachedProcInfo(force);
+          if (!info) return;
+          commitBytes = getTotalBrowserBytes(info);
+          const osWs = await fetchOsWorkingSet(info);
+          displayBytes = osWs && osWs > 0 ? osWs : commitBytes;
+          wsBytes = displayBytes;
+        }
+        lastMemSnap = { displayBytes, wsBytes, commitBytes };
+        if (!memBtn.hasAttribute("data-flash") && !memBtn.hasAttribute("data-busy")) {
+          setMemBtnVisual("🍃", formatRam(displayBytes));
+        }
+      }
+
+      refreshMemoryBtn(true);
+      const ramTimer = win.setInterval(() => refreshMemoryBtn(false), 4000);
+
+      // Гидрационно-адаптивный неблокирующий пост-нагрузочный сброс кэшей (SPA / Spotify):
+      // первый замер через +5с, затем каждые 2.5с (до 6 проверок / ~17.5с макс), ждёт стабилизации роста PrivWS
+      // (или >= 10с при > 180 МБ), выполняет ASYNC-ONLY shed + /api/engine/purge и поддерживает spike re-arm (> +120 МБ через 10с).
+      const MB = 1024 * 1024;
+      let postLoadSettleTimer = null;
+      let postLoadSettleSeq = 0;
+      let lastPostLoadShedAt = 0;
+      let lastPostShedPrivBytes = 0;
+
+      const schedulePostLoadSettle = () => {
+        if (postLoadSettleTimer) win.clearTimeout(postLoadSettleTimer);
+        const seq = ++postLoadSettleSeq;
+        const startedAt = Date.now();
+        let prevPriv = null;
+        let checkIdx = 0;
+        let shedCount = 0;
+        const MAX_CHECKS = 6;
+
+        const runSettleCheck = async () => {
+          postLoadSettleTimer = null;
+          if (seq !== postLoadSettleSeq) return;
+          if (isTabDragActive(win)) {
+            if (checkIdx < MAX_CHECKS) {
+              postLoadSettleTimer = win.setTimeout(runSettleCheck, 2500);
+            }
+            return;
+          }
+
+          try {
+            const rustMem = await fetchRustEngineMemory(true);
+            if (seq !== postLoadSettleSeq) return;
+            if (!rustMem || !rustMem.ok) {
+              if (checkIdx < MAX_CHECKS) {
+                postLoadSettleTimer = win.setTimeout(runSettleCheck, 2500);
+              }
+              return;
+            }
+
+            checkIdx++;
+            const curPriv =
+              rustMem.private_ws_bytes > 0
+                ? rustMem.private_ws_bytes
+                : rustMem.working_set_bytes || 0;
+            const gpuCommit = Array.isArray(rustMem.processes)
+              ? rustMem.processes.reduce(
+                  (mx, p) => (p && p.role === "gpu" && p.commit_bytes > mx ? p.commit_bytes : mx),
+                  0
+                )
+              : 0;
+
+            const now = Date.now();
+            const sinceLastShed = now - lastPostLoadShedAt;
+            const spikeRearmAllowed =
+              lastPostLoadShedAt > 0 &&
+              sinceLastShed >= 10000 &&
+              curPriv > lastPostShedPrivBytes + 120 * MB;
+
+            if (lastPostLoadShedAt > 0 && sinceLastShed < 30000 && !spikeRearmAllowed) {
+              prevPriv = curPriv;
+              if (checkIdx < MAX_CHECKS) {
+                postLoadSettleTimer = win.setTimeout(runSettleCheck, 2500);
+              }
+              return;
+            }
+
+            const elapsed = now - startedAt;
+            const stabilizedAndHeavy =
+              prevPriv !== null &&
+              Math.abs(curPriv - prevPriv) < 18 * MB &&
+              (curPriv >= 140 * MB || gpuCommit > 180 * MB);
+            const overdueAndHeavy = elapsed >= 10000 && curPriv > 180 * MB;
+            prevPriv = curPriv;
+
+            if (stabilizedAndHeavy || overdueAndHeavy) {
+              if (isTabDragActive(win)) return;
+              triggerAsyncCacheShed();
+              await sleepMs(1300);
+              if (seq !== postLoadSettleSeq || isTabDragActive(win)) return;
+
+              let postPriv = curPriv;
+              try {
+                const pResp = await fetch("http://127.0.0.1:8765/api/engine/purge", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ mode: "all", exclude_pids: [] }),
+                });
+                if (pResp.ok) {
+                  const pData = await pResp.json();
+                  if (
+                    pData &&
+                    Number.isFinite(pData.after_priv_ws_bytes) &&
+                    pData.after_priv_ws_bytes > 0
+                  ) {
+                    postPriv = pData.after_priv_ws_bytes;
+                  }
+                }
+              } catch {}
+
+              await sleepMs(250);
+              const afterSnap = await fetchRustEngineMemory(true);
+              if (afterSnap && afterSnap.private_ws_bytes > 0) {
+                postPriv = afterSnap.private_ws_bytes;
+              }
+              lastPostShedPrivBytes = postPriv;
+              lastPostLoadShedAt = Date.now();
+              shedCount++;
+              refreshMemoryBtn(false);
+              // Одноразовая контрольная проверка через 10.2с для многоэтапной SPA-гидрации (spike re-arm > +120 МБ без повторного STATE_STOP)
+              if (shedCount === 1 && seq === postLoadSettleSeq) {
+                prevPriv = postPriv;
+                checkIdx = MAX_CHECKS - 1;
+                postLoadSettleTimer = win.setTimeout(runSettleCheck, 10200);
+              }
+              return;
+            }
+
+            if (checkIdx < MAX_CHECKS) {
+              postLoadSettleTimer = win.setTimeout(runSettleCheck, 2500);
+            }
+          } catch {}
+        };
+
+        postLoadSettleTimer = win.setTimeout(runSettleCheck, 5000);
+      };
+
+      const postLoadProgressListener = {
+        onStateChange(browser, webProgress, request, stateFlags) {
+          const STOP = Ci.nsIWebProgressListener.STATE_STOP;
+          const DOC = Ci.nsIWebProgressListener.STATE_IS_DOCUMENT;
+          if ((stateFlags & STOP) && (stateFlags & DOC) && webProgress?.isTopLevel) {
+            pushEngineContext(win);
+            schedulePostLoadSettle();
+          }
+        },
+      };
+      try {
+        win.gBrowser.addTabsProgressListener(postLoadProgressListener);
+      } catch {}
+      // Однократное планирование на случай, если стартовая вкладка успела завершить STATE_STOP до подключения bootstrap
+      schedulePostLoadSettle();
+
+      // Если из прошлой сессии восстановилась устаревшая вкладка moz-extension://.../newtab.html —
+      // аккуратно возвращаем её на чистую домашнюю страницу LittleChrome (about:home).
+      win.setTimeout(() => {
+        try {
+          for (const tab of Array.from(win.gBrowser.tabs)) {
+            const spec = tab.linkedBrowser?.currentURI?.spec || "";
+            if (spec.startsWith("moz-extension://") && spec.endsWith("/newtab.html")) {
+              tab.linkedBrowser.loadURI(Services.io.newURI("about:home"), {
+                triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+              });
+            }
+          }
+        } catch {}
+      }, 350);
+
+      // --- 4.4 Автоусыпление неактивных вкладок (Memory Saver по таймеру) ---
+      const idleTimer = win.setInterval(async () => {
+        try {
+          const enabled = Services.prefs.getBoolPref("littlechrome.memorySaver.enabled", true);
+          if (!enabled) return;
+          const idleMins = Math.max(
+            1,
+            Services.prefs.getIntPref("littlechrome.memorySaver.idleMinutes", 2)
+          );
+          const cutoff = Date.now() - idleMins * 60 * 1000;
+          const info = await getCachedProcInfo(true);
+          let sleptAny = false;
+          for (const tab of Array.from(win.gBrowser.tabs)) {
+            if (isTabDiscardEligible(tab) && (tab.__lcLastActive || 0) < cutoff) {
+              if (await discardTabWithStats(win, tab, info)) {
+                sleptAny = true;
+              }
+            }
+          }
+          if (sleptAny) {
+            triggerHeapMinimize();
+            await requestOsWorkingSetTrim(null, "no-gpu");
+            refreshMemoryBtn(true);
+          }
+        } catch {}
+      }, 60000);
+
+      win.addEventListener(
+        "unload",
+        () => {
+          win.clearInterval(ramTimer);
+          win.clearInterval(idleTimer);
+          postLoadSettleSeq++;
+          if (postLoadSettleTimer) {
+            win.clearTimeout(postLoadSettleTimer);
+            postLoadSettleTimer = null;
+          }
+          try {
+            win.gBrowser.removeTabsProgressListener(postLoadProgressListener);
+          } catch {}
+        },
+        { once: true }
+      );
+    };
+
+    if (win.document.readyState === "complete") {
+      setupFeatures();
+    } else {
+      win.addEventListener("load", setupFeatures, { once: true });
+    }
+  }
+
+  for (const win of Services.wm.getEnumerator("navigator:browser")) {
+    attachBrowserWindow(win);
+    try {
+      for (const tab of win.gBrowser.tabs) {
+        const contentDoc = tab.linkedBrowser?.contentDocument;
+        if (contentDoc) attachRebranderToDoc(contentDoc);
+      }
+    } catch {}
+  }
+
+  const docObserver = {
+    observe(subject, topic) {
+      if (topic === "document-element-inserted" && subject) {
+        attachRebranderToDoc(subject);
+      } else if (topic === "domwindowopened" && subject) {
+        subject.addEventListener(
+          "load",
+          () => {
+            if (subject.document?.documentElement?.getAttribute("windowtype") === "navigator:browser") {
+              attachBrowserWindow(subject);
+            } else if (subject.document) {
+              attachRebranderToDoc(subject.document);
+            }
+          },
+          { once: true }
+        );
+      }
+    },
+  };
+
+  Services.obs.addObserver(docObserver, "document-element-inserted");
+  Services.obs.addObserver(docObserver, "domwindowopened");
+
+  startThemeSyncLoop();
+  rescheduleAutoClean();
+
+  // В продакшн-запуске (без явного --rdp-port) закрываем DevToolsServer через 2.5с,
+  // освобождая ~18-30 МБ Commit / ~6-12 МБ PrivWS родительского процесса.
+  if (globalThis.__lcCloseRdpAfterInit === true) {
+    const teardownDevTools = () => {
+      try {
+        const mod = ChromeUtils.importESModule(
+          "resource://devtools/server/devtools-server.sys.mjs"
+        );
+        if (mod && mod.DevToolsServer && typeof mod.DevToolsServer.destroy === "function") {
+          mod.DevToolsServer.destroy();
+        }
+      } catch {}
+    };
+    const w = Services.wm.getMostRecentWindow("navigator:browser");
+    if (w) {
+      w.setTimeout(teardownDevTools, 2500);
+    } else {
+      try {
+        const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+        globalThis.__lcRdpTeardownTimer = timer;
+        timer.initWithCallback(
+          () => {
+            delete globalThis.__lcRdpTeardownTimer;
+            teardownDevTools();
+          },
+          2500,
+          Ci.nsITimer.TYPE_ONE_SHOT
+        );
+      } catch {}
+    }
+  }
+
+  return "littlechrome_runtime_ok";
+})();

@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <title>LittleChrome</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <img src="icons/icon.png" width="22" height="22" alt="" />
+      <span>LittleChrome</span>
+    </div>
+    <button id="btn-open-web" class="icon-btn" title="Открыть веб-менеджер паролей">↗</button>
+  </header>
+
+  <!-- ===== АВТОРИЗАЦИЯ В GOOGLE (вместо Firefox Account) ===== -->
+  <section class="google-card">
+    <div class="google-top">
+      <svg class="google-g" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+        <path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.51h6.47a5.53 5.53 0 0 1-2.4 3.63v3h3.88c2.27-2.09 3.54-5.17 3.54-8.87z"/>
+        <path fill="#34A853" d="M12 24c3.24 0 5.95-1.07 7.94-2.9l-3.88-3c-1.08.72-2.45 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.96H1.28v3.1A12 12 0 0 0 12 24z"/>
+        <path fill="#FBBC05" d="M5.28 14.29A7.2 7.2 0 0 1 4.9 12c0-.79.14-1.57.38-2.29V6.61H1.28A12 12 0 0 0 0 12c0 1.94.46 3.77 1.28 5.39l4-3.1z"/>
+        <path fill="#EA4335" d="M12 4.75c1.76 0 3.34.61 4.59 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.28 6.61l4 3.1C6.23 6.86 8.88 4.75 12 4.75z"/>
+      </svg>
+      <div class="google-meta">
+        <div class="google-title">Аккаунт Google</div>
+        <div id="google-status" class="google-sub">Проверка входа...</div>
+      </div>
+      <button id="btn-google-login" class="google-btn" type="button">Войти</button>
+    </div>
+    <div id="google-links" class="google-links hidden">
+      <button class="g-chip" data-url="https://myaccount.google.com/" type="button">Аккаунт</button>
+      <button class="g-chip" data-url="https://mail.google.com/" type="button">Gmail</button>
+      <button class="g-chip" data-url="https://drive.google.com/" type="button">Диск</button>
+      <button class="g-chip" data-url="https://passwords.google.com/" type="button">Google Пароли</button>
+    </div>
+  </section>
+
+  <!-- ===== ЭКОНОМ-БЛОКИРОВЩИК ТРЕКЕРОВ (снижает ОЗУ на тяжёлых сайтах) ===== -->
+  <section class="blocker-bar">
+    <span id="blocker-label" class="blocker-text">🛡️ Трекеры заблокированы: 0</span>
+    <label class="switch-inline">
+      <input id="blocker-toggle" type="checkbox" checked />
+      <span>Вкл</span>
+    </label>
+  </section>
+
+  <!-- ===== КАСТОМИЗАЦИЯ ЦВЕТА АДРЕСНОЙ СТРОКИ ===== -->
+  <details id="theme-box" class="theme-card">
+    <summary class="theme-summary">
+      <span>🎨 Цвет адресной строки</span>
+      <span id="theme-saved" class="theme-saved"></span>
+    </summary>
+    <div class="theme-body">
+      <div class="swatch-row">
+        <button class="swatch" data-bg="" data-border="" type="button" title="Авто">Авто</button>
+        <button class="swatch" data-bg="#202124" data-border="#8ab4f8" style="background:#202124" type="button" title="Графит"></button>
+        <button class="swatch" data-bg="#0b0b0d" data-border="#a8c7fa" style="background:#0b0b0d" type="button" title="OLED"></button>
+        <button class="swatch" data-bg="#15243b" data-border="#669df6" style="background:#15243b" type="button" title="Синий"></button>
+        <button class="swatch" data-bg="#132b24" data-border="#81c995" style="background:#132b24" type="button" title="Изумруд"></button>
+        <button class="swatch" data-bg="#261c3a" data-border="#c58af9" style="background:#261c3a" type="button" title="Индиго"></button>
+        <button class="swatch" data-bg="#361822" data-border="#f28b82" style="background:#361822" type="button" title="Бордовый"></button>
+        <button class="swatch" data-bg="#edf2fa" data-border="#1a73e8" style="background:#edf2fa" type="button" title="Светлый"></button>
+      </div>
+      <div class="picker-inline">
+        <label class="picker-item"><span>Фон</span><input id="pick-bg" type="color" value="#202124" /></label>
+        <label class="picker-item"><span>Обводка</span><input id="pick-border" type="color" value="#8ab4f8" /></label>
+        <button id="btn-reset-theme" class="link-btn" type="button">Сброс</button>
+      </div>
+    </div>
+  </details>
+
+  <!-- ===== ВХОД / РАЗБЛОКИРОВКА VAULT ===== -->
+  <section id="login-view" class="panel">
+    <div class="section-label">Менеджер паролей LittleChrome Vault</div>
+    <div class="tabs">
+      <button id="p-tab-login" class="tab active" type="button">Вход</button>
+      <button id="p-tab-reg" class="tab" type="button">Создать</button>
+    </div>
+
+    <form id="p-auth-form" class="form">
+      <input id="p-email" type="email" placeholder="Email хранилища" required />
+      <input id="p-password" type="password" placeholder="Мастер-пароль" required />
+      <details class="server-box">
+        <summary>Адрес веб-сервера хранилища</summary>
+        <input id="p-server" type="url" placeholder="http://127.0.0.1:8765" />
+      </details>
+      <div id="p-error" class="error hidden"></div>
+      <button id="p-submit" type="submit" class="btn-primary">Разблокировать</button>
+    </form>
+  </section>
+
+  <!-- ===== РАЗБЛОКИРОВАННОЕ ХРАНИЛИЩЕ ===== -->
+  <section id="vault-view" class="panel hidden">
+    <div class="search-bar">
+      <input id="p-search" type="search" placeholder="Поиск паролей по сайту или логину..." />
+    </div>
+
+    <div id="site-section">
+      <div class="section-label">Для текущей вкладки</div>
+      <div id="site-list" class="list"></div>
+    </div>
+
+    <div id="all-section" class="hidden">
+      <div class="section-label">Результаты поиска</div>
+      <div id="all-list" class="list"></div>
+    </div>
+
+    <div class="quick-bar">
+      <button id="btn-gen" class="btn-secondary">✨ Сгенерировать пароль</button>
+      <div id="gen-toast" class="toast hidden"></div>
+    </div>
+
+    <footer class="footer">
+      <span id="p-user-info" class="user-info"></span>
+      <div class="footer-btns">
+        <button id="btn-sync" class="link-btn" title="Синхронизировать">↻</button>
+        <button id="btn-lock" class="link-btn">Заблокировать</button>
+      </div>
+    </footer>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>

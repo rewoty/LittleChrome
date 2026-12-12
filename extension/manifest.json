@@ -1,0 +1,49 @@
+{
+  "manifest_version": 2,
+  "name": "LittleChrome — Google и Менеджер паролей",
+  "version": "1.1.0",
+  "description": "Авторизация Google и встроенный E2E-менеджер паролей LittleChrome с автозаполнением как в Google Chrome.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "vault@littlechrome.local",
+      "strict_min_version": "109.0"
+    }
+  },
+  "icons": {
+    "48": "icons/icon.png",
+    "96": "icons/icon.png"
+  },
+  "permissions": [
+    "<all_urls>",
+    "storage",
+    "tabs",
+    "activeTab",
+    "cookies",
+    "webRequest",
+    "webRequestBlocking"
+  ],
+  "background": {
+    "scripts": [
+      "lib/crypto.js",
+      "lib/domain.js",
+      "lib/blocker.js",
+      "background.js"
+    ]
+  },
+  "browser_action": {
+    "default_icon": {
+      "32": "icons/icon.png",
+      "48": "icons/icon.png"
+    },
+    "default_title": "LittleChrome — Аккаунт Google и Пароли",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ]
+}

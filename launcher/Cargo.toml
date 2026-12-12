@@ -1,0 +1,11 @@
+[package]
+name = "littlechrome"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "littlechrome"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
