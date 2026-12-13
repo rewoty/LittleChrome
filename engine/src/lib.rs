@@ -1,27 +1,42 @@
-//! LittleChrome Native Rust Memory & Browser Engine (`littlechrome-engine`).
+//! LittleChrome Native Rust Memory & Browser Core Engine (`littlechrome-engine`).
 //!
-//! Модули:
-//! - `metrics`: точное измерение Windows Task Manager `PrivateWorkingSetSize` через
-//!   `K32GetProcessMemoryInfo(PROCESS_MEMORY_COUNTERS_EX2)` с фоллбэком на
-//!   `NtQueryInformationProcess(ProcessVmCounters -> VM_COUNTERS_EX2)` и `PROCESS_MEMORY_COUNTERS_EX`.
-//! - `classifier`: перечисление дерева процессов Gecko (`firefox.exe`/`librewolf.exe`/
-//!   `waterfox.exe`/`plugin-container.exe`) и Rust-помощников (`littlechrome.exe`/`vault-server.exe`),
-//!   безопасное чтение командной строки через `NtQueryInformationProcess(ProcessCommandLineInformation=60)`
-//!   и точная классификация `ProcessRole`.
-//! - `governor`: адаптивный 5-секундный контроллер памяти и приоритетов (`ProcessMemoryPriority`,
-//!   `ProcessPowerThrottling`/EcoQoS, многоуровневый мягкий trim с Thrash Circuit-Breaker и защитой
-//!   165 Гц tab drag / Widevine DRM).
+//! Cross-platform modules (Windows Desktop + Android `liblittlechrome_core.so`):
+//! - `filter`: zero-allocation sorted domain/path ad, tracker, telemetry & Spotify-Canvas blocker.
+//! - `url_core`: DNS-over-HTTPS presets (Cloudflare/Google/OpenDNS), search engine router
+//!   (Google/DuckDuckGo/Tor; Yandex removed; Incognito strictly DuckDuckGo/Tor), and fast
+//!   language detection for Google-speed page translation.
+//! - `android_governor`: stateful cross-platform Android memory governor (rolling PSS/PrivateDirty
+//!   trend, spike detection, thrash backoff, action bitmask).
+//! - `linux_mem`: zero-allocation `/proc` memory sampler & Android bionic/Scudo heap reclaimer.
+//!
+//! Platform-specific kernel engines:
+//! - Windows (`#[cfg(windows)]`): `metrics`, `classifier`, `governor`.
 
+pub mod android_governor;
+pub mod filter;
+pub mod linux_mem;
+pub mod url_core;
+
+#[cfg(windows)]
 pub mod classifier;
+#[cfg(windows)]
 pub mod governor;
+#[cfg(windows)]
 pub mod metrics;
 
-pub use classifier::{ClassifiedProcess, ProcessRole};
-pub use governor::{
-    BrowserContext, EngineMemorySnapshot, EnginePurgeResult, MemoryGovernor, ProcMemInfo,
-    TickReport, MEMORY_PRIORITY_BELOW_NORMAL, MEMORY_PRIORITY_LOW, MEMORY_PRIORITY_MEDIUM,
-    MEMORY_PRIORITY_NORMAL, MEMORY_PRIORITY_VERY_LOW,
+pub use android_governor::{
+    AndroidMemoryGovernor, ACTION_DEEP_CLEAN, ACTION_NONE, ACTION_RECLAIM_NATIVE_HEAP,
 };
+
+#[cfg(windows)]
+pub use classifier::{ClassifiedProcess, ProcessRole};
+#[cfg(windows)]
+pub use governor::{
+    trim_current_process_working_set, BrowserContext, EngineMemorySnapshot, EnginePurgeResult,
+    MemoryGovernor, ProcMemInfo, PurgeMode, TickReport, MEMORY_PRIORITY_BELOW_NORMAL,
+    MEMORY_PRIORITY_LOW, MEMORY_PRIORITY_MEDIUM, MEMORY_PRIORITY_NORMAL, MEMORY_PRIORITY_VERY_LOW,
+};
+#[cfg(windows)]
 pub use metrics::{
     read_current_process_memory, read_process_memory, ProcessMemoryCountersEx2,
     ProcessMemoryMetrics,

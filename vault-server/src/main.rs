@@ -159,14 +159,27 @@ fn parse_args() -> ServerConfig {
     ServerConfig { bind, db_path }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Компактный пул Tokio: 2 рабочих потока и максимум 4 blocking-потока (вместо 12–16+ по числу ядер)
+    // ради минимального Private WS самого vault-server.exe (< 3 МБ).
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .thread_keep_alive(std::time::Duration::from_secs(10))
+        .enable_all()
+        .build()
+        .expect("Не удалось инициализировать Tokio runtime");
+    runtime.block_on(async_main());
+}
+
+async fn async_main() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::fs::remove_file(exe.with_extension("exe.old"));
     }
 
     let cfg = parse_args();
     let db = Database::open(&cfg.db_path).expect("Не удалось открыть SQLite базу хранилища");
+    let trim_db = db.clone();
     let theme_path = cfg
         .db_path
         .parent()
@@ -185,6 +198,33 @@ async fn main() {
 
     println!("[vault-server] LittleChrome Менеджер паролей запущен: http://{addr}");
     println!("[vault-server] База данных: {}", cfg.db_path.display());
+
+    // Немедленный мягкий самосброс после инициализации SQLite/роутера + периодический каждые 30с
+    // (удерживает vault-server.exe < 3 МБ Private WS даже в простое или при перетаскивании вкладок).
+    trim_db.shrink_memory();
+    let _ = engine::trim_current_process_working_set();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let db_boot = trim_db.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            db_boot.shrink_memory();
+            let _ = engine::trim_current_process_working_set();
+        })
+        .await;
+
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let db_tick = trim_db.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                db_tick.shrink_memory();
+                let _ = engine::trim_current_process_working_set();
+            })
+            .await;
+        }
+    });
 
     // Адаптивный фоновый Rust-губернатор памяти Gecko (`littlechrome-engine`):
     // каждые 3с применяет ProcessMemoryPriority, EcoQoS, Late-GC Catchup и трёхуровневый мягкий trim
@@ -377,6 +417,47 @@ mod tests {
         assert!(json["private_ws_bytes"].is_u64());
         assert!(json["working_set_bytes"].is_u64());
         assert!(json["commit_bytes"].is_u64());
+        assert!(json["processes"].is_array());
+
+        // Summary mode omits the `processes` array for lightweight toolbar polling
+        let sum_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/engine/memory?summary=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sum_resp.status(), StatusCode::OK);
+        let sum_bytes = axum::body::to_bytes(sum_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let sum_json: serde_json::Value = serde_json::from_slice(&sum_bytes).unwrap();
+        assert_eq!(sum_json["engine"], "littlechrome-rust-engine");
+        assert!(sum_json.get("processes").is_none());
+
+        // `post_load` purge mode accepted cleanly
+        let purge_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/engine/purge")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"mode":"post_load","exclude_pids":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(purge_resp.status(), StatusCode::OK);
+        let purge_bytes = axum::body::to_bytes(purge_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let purge_json: serde_json::Value = serde_json::from_slice(&purge_bytes).unwrap();
+        assert_eq!(purge_json["ok"], true);
 
         let ctx_body = serde_json::json!({
             "parent_pid": 1234,

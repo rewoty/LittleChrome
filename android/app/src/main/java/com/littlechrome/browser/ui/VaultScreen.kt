@@ -22,13 +22,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoFixHigh
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -175,7 +170,7 @@ private fun VaultUnlockPane(
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Key, contentDescription = null, tint = colors.primary)
+                    Icon(LittleChromeIcons.Key, contentDescription = null, tint = colors.primary)
                     Spacer(Modifier.width(8.dp))
                     Text(
                         text = "LittleChrome E2E Хранилище (AES-256-GCM)",
@@ -207,7 +202,7 @@ private fun VaultUnlockPane(
                     trailingIcon = {
                         IconButton(onClick = { showPassword = !showPassword }) {
                             Icon(
-                                if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                if (showPassword) LittleChromeIcons.VisibilityOff else LittleChromeIcons.Visibility,
                                 contentDescription = null,
                             )
                         }
@@ -340,7 +335,7 @@ private fun VaultUnlockedPane(
                                     )
                                 }
                                 IconButton(onClick = { onCopy("Логин", item.username) }) {
-                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Копировать логин", tint = colors.onSurfaceVariant)
+                                    Icon(LittleChromeIcons.ContentCopy, contentDescription = "Копировать логин", tint = colors.onSurfaceVariant)
                                 }
                                 IconButton(onClick = { onDelete(item.id) }) {
                                     Icon(Icons.Rounded.Delete, contentDescription = "Удалить", tint = colors.onSurfaceVariant)
@@ -359,7 +354,7 @@ private fun VaultUnlockedPane(
                                 )
                                 IconButton(onClick = { revealed = !revealed }) {
                                     Icon(
-                                        if (revealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        if (revealed) LittleChromeIcons.VisibilityOff else LittleChromeIcons.Visibility,
                                         contentDescription = "Показать",
                                         tint = colors.onSurfaceVariant,
                                     )
@@ -417,7 +412,7 @@ private fun AddPasswordDialog(
                     singleLine = true,
                     trailingIcon = {
                         IconButton(onClick = { password = VaultCrypto.generatePassword(18) }) {
-                            Icon(Icons.Rounded.AutoFixHigh, contentDescription = "Сгенерировать")
+                            Icon(LittleChromeIcons.AutoFixHigh, contentDescription = "Сгенерировать")
                         }
                     },
                 )

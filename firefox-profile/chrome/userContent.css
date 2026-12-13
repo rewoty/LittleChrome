@@ -19,6 +19,30 @@
     }
   }
 
+  :root[data-lc-theme="light"] body {
+    --newtab-background-color: #ffffff !important;
+    --newtab-background-color-secondary: #f1f3f4 !important;
+    --newtab-text-primary-color: #202124 !important;
+  }
+
+  :root[data-lc-theme="amoled"] body {
+    --newtab-background-color: #000000 !important;
+    --newtab-background-color-secondary: #16181c !important;
+    --newtab-text-primary-color: #f1f3f4 !important;
+  }
+
+  :root[data-lc-theme="midnight"] body {
+    --newtab-background-color: #0f172a !important;
+    --newtab-background-color-secondary: #1e293b !important;
+    --newtab-text-primary-color: #e2e8f0 !important;
+  }
+
+  :root[data-lc-theme="emerald"] body {
+    --newtab-background-color: #0d1f1a !important;
+    --newtab-background-color-secondary: #163029 !important;
+    --newtab-text-primary-color: #e6f4ef !important;
+  }
+
   .search-wrapper .search-handoff-button,
   .search-wrapper input {
     border-radius: 9999px !important;

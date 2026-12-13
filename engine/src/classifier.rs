@@ -35,6 +35,18 @@ pub struct ClassifiedProcess {
     pub sub_role: Option<String>,
 }
 
+/// Кэшированные метаданные процесса Gecko (чтобы не вызывать `NtQueryInformationProcess`
+/// и не парсить cmdline каждые 3с для уже известных живых PID).
+#[derive(Debug, Clone)]
+pub struct CachedPidMeta {
+    pub ppid: u32,
+    pub exe_lower: &'static str,
+    pub gecko_parent_pid: Option<u32>,
+    pub child_role: Option<ProcessRole>,
+    pub utility_sub_role: Option<String>,
+    pub has_wait_for_browser: bool,
+}
+
 /// Разбивает Windows command line на токены (с учётом двойных кавычек), приводя к нижнему регистру.
 pub(crate) fn split_cmdline_lower(cmdline: &str) -> Vec<String> {
     let mut tokens = Vec::new();
@@ -192,11 +204,23 @@ pub(crate) fn classify_child_tokens(tokens: &[String]) -> Option<ProcessRole> {
     Some(ProcessRole::Tab)
 }
 
+/// Проверяет ASCII case-insensitive равенство UTF-16 имени файла без аллокации `String`.
+pub(crate) fn eq_ignore_ascii_case_utf16(wide: &[u16], ascii_lower: &str) -> bool {
+    let bytes = ascii_lower.as_bytes();
+    if wide.len() != bytes.len() {
+        return false;
+    }
+    wide.iter().zip(bytes.iter()).all(|(&w, &b)| {
+        w <= 0x7F && (w as u8).to_ascii_lowercase() == b
+    })
+}
+
 #[cfg(target_os = "windows")]
 mod win_impl {
     use super::{
-        classify_child_tokens, extract_gecko_parent_pid, extract_utility_sub_role,
-        split_cmdline_lower, ClassifiedProcess, ProcessRole,
+        classify_child_tokens, eq_ignore_ascii_case_utf16, extract_gecko_parent_pid,
+        extract_utility_sub_role, split_cmdline_lower, CachedPidMeta, ClassifiedProcess,
+        ProcessRole,
     };
     use crate::metrics::get_nt_query_information_process;
     use std::collections::{HashMap, HashSet};
@@ -243,19 +267,27 @@ mod win_impl {
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
 
-    fn is_gecko_exe_name(name_lower: &str) -> bool {
-        matches!(
-            name_lower,
-            "firefox.exe" | "librewolf.exe" | "waterfox.exe" | "plugin-container.exe"
-        )
+    fn match_gecko_exe_utf16(wide: &[u16]) -> Option<&'static str> {
+        for name in [
+            "firefox.exe",
+            "librewolf.exe",
+            "waterfox.exe",
+            "plugin-container.exe",
+        ] {
+            if eq_ignore_ascii_case_utf16(wide, name) {
+                return Some(name);
+            }
+        }
+        None
     }
 
-    fn is_helper_exe_name(name_lower: &str) -> bool {
-        matches!(name_lower, "littlechrome.exe" | "vault-server.exe")
+    fn is_helper_exe_utf16(wide: &[u16]) -> bool {
+        eq_ignore_ascii_case_utf16(wide, "littlechrome.exe")
+            || eq_ignore_ascii_case_utf16(wide, "vault-server.exe")
     }
 
     /// Безопасно читает командную строку процесса через `NtQueryInformationProcess(ProcessCommandLineInformation = 60)`.
-    /// Строго проверяет, что `UNICODE_STRING.Buffer` лежит внутри локально выделенного буфера.
+    /// Использует стековый буфер 4 КБ (без аллокации кучи в 99.9% случаев) и строго проверяет границы `UNICODE_STRING.Buffer`.
     pub(crate) fn read_process_cmdline(pid: u32) -> Option<String> {
         let nt_query = get_nt_query_information_process()?;
         unsafe {
@@ -269,44 +301,7 @@ mod win_impl {
         }
     }
 
-    unsafe fn read_process_cmdline_by_handle(
-        h: *mut c_void,
-        nt_query: crate::metrics::NtQueryInformationProcessFn,
-    ) -> Option<String> {
-        // Выделяем u64-буфер (выравнивание >= 8 байт) на 4096 байт
-        let mut buf: Vec<u64> = vec![0u64; 512];
-        let mut ret_len: u32 = 0;
-
-        let mut status = nt_query(
-            h,
-            PROCESS_COMMAND_LINE_INFORMATION,
-            buf.as_mut_ptr() as *mut c_void,
-            (buf.len() * std::mem::size_of::<u64>()) as u32,
-            &mut ret_len,
-        );
-
-        if (status == STATUS_INFO_LENGTH_MISMATCH
-            || status == STATUS_BUFFER_TOO_SMALL
-            || status == STATUS_BUFFER_OVERFLOW)
-            && ret_len > 0
-            && ret_len <= 1024 * 1024
-        {
-            let words = (ret_len as usize).div_ceil(std::mem::size_of::<u64>()) + 4;
-            buf.resize(words, 0);
-            ret_len = 0;
-            status = nt_query(
-                h,
-                PROCESS_COMMAND_LINE_INFORMATION,
-                buf.as_mut_ptr() as *mut c_void,
-                (buf.len() * std::mem::size_of::<u64>()) as u32,
-                &mut ret_len,
-            );
-        }
-
-        if status < 0 {
-            return None;
-        }
-
+    unsafe fn decode_unicode_string_from_buf(buf: &[u64]) -> Option<String> {
         let buf_start = buf.as_ptr() as usize;
         let buf_byte_len = buf.len() * std::mem::size_of::<u64>();
         let buf_end = buf_start.checked_add(buf_byte_len)?;
@@ -338,25 +333,70 @@ mod win_impl {
         Some(String::from_utf16_lossy(slice))
     }
 
+    unsafe fn read_process_cmdline_by_handle(
+        h: *mut c_void,
+        nt_query: crate::metrics::NtQueryInformationProcessFn,
+    ) -> Option<String> {
+        // Быстрый путь: стековый u64-буфер (выравнивание >= 8 байт) на 4096 байт без аллокации кучи
+        let mut stack_buf = [0u64; 512];
+        let mut ret_len: u32 = 0;
+
+        let status = nt_query(
+            h,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            stack_buf.as_mut_ptr() as *mut c_void,
+            (stack_buf.len() * std::mem::size_of::<u64>()) as u32,
+            &mut ret_len,
+        );
+
+        if status >= 0 {
+            return decode_unicode_string_from_buf(&stack_buf);
+        }
+
+        if (status == STATUS_INFO_LENGTH_MISMATCH
+            || status == STATUS_BUFFER_TOO_SMALL
+            || status == STATUS_BUFFER_OVERFLOW)
+            && ret_len > 0
+            && ret_len <= 1024 * 1024
+        {
+            let words = (ret_len as usize).div_ceil(std::mem::size_of::<u64>()) + 4;
+            let mut heap_buf: Vec<u64> = vec![0u64; words];
+            ret_len = 0;
+            let retry_status = nt_query(
+                h,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                heap_buf.as_mut_ptr() as *mut c_void,
+                (heap_buf.len() * std::mem::size_of::<u64>()) as u32,
+                &mut ret_len,
+            );
+            if retry_status >= 0 {
+                return decode_unicode_string_from_buf(&heap_buf);
+            }
+        }
+
+        None
+    }
+
     struct RawEntry {
         pid: u32,
         ppid: u32,
-        exe_lower: String,
+        exe_lower: &'static str,
     }
 
     struct ParsedGecko {
         pid: u32,
         ppid: u32,
-        exe_lower: String,
+        exe_lower: &'static str,
         gecko_parent_pid: Option<u32>,
         child_role: Option<ProcessRole>,
         utility_sub_role: Option<String>,
         has_wait_for_browser: bool,
     }
 
-    pub fn enumerate_classified(
+    pub fn enumerate_classified_cached(
         known_parent_pid: Option<u32>,
         extension_pids: &[u32],
+        cache: &mut HashMap<u32, CachedPidMeta>,
     ) -> Vec<ClassifiedProcess> {
         let mut raw_gecko: Vec<RawEntry> = Vec::new();
         let mut helpers: Vec<ClassifiedProcess> = Vec::new();
@@ -377,16 +417,15 @@ mod win_impl {
                         .iter()
                         .position(|&c| c == 0)
                         .unwrap_or(entry.sz_exe_file.len());
-                    let exe_lower =
-                        String::from_utf16_lossy(&entry.sz_exe_file[..end]).to_ascii_lowercase();
+                    let exe_wide = &entry.sz_exe_file[..end];
 
-                    if is_gecko_exe_name(&exe_lower) {
+                    if let Some(exe_lower) = match_gecko_exe_utf16(exe_wide) {
                         raw_gecko.push(RawEntry {
                             pid: entry.th32_process_id,
                             ppid: entry.th32_parent_process_id,
                             exe_lower,
                         });
-                    } else if is_helper_exe_name(&exe_lower) {
+                    } else if is_helper_exe_utf16(exe_wide) {
                         helpers.push(ClassifiedProcess {
                             pid: entry.th32_process_id,
                             ppid: entry.th32_parent_process_id,
@@ -403,13 +442,33 @@ mod win_impl {
             CloseHandle(snap);
         }
 
+        let live_raw_pids: HashSet<u32> = raw_gecko.iter().map(|r| r.pid).collect();
+        cache.retain(|pid, _| live_raw_pids.contains(pid));
+
         let ext_set: HashSet<u32> = extension_pids.iter().copied().collect();
         let mut parsed: Vec<ParsedGecko> = Vec::with_capacity(raw_gecko.len());
         let mut ppid_map: HashMap<u32, u32> = HashMap::with_capacity(raw_gecko.len());
 
         for r in raw_gecko {
             ppid_map.insert(r.pid, r.ppid);
+            if let Some(cached) = cache
+                .get(&r.pid)
+                .filter(|m| m.ppid == r.ppid && m.exe_lower == r.exe_lower)
+            {
+                parsed.push(ParsedGecko {
+                    pid: r.pid,
+                    ppid: r.ppid,
+                    exe_lower: r.exe_lower,
+                    gecko_parent_pid: cached.gecko_parent_pid,
+                    child_role: cached.child_role,
+                    utility_sub_role: cached.utility_sub_role.clone(),
+                    has_wait_for_browser: cached.has_wait_for_browser,
+                });
+                continue;
+            }
+
             let cmdline = read_process_cmdline(r.pid);
+            let cmdline_ok = cmdline.is_some();
             let tokens = cmdline
                 .as_deref()
                 .map(split_cmdline_lower)
@@ -428,6 +487,21 @@ mod win_impl {
             let has_wait_for_browser = tokens
                 .iter()
                 .any(|t| t == "-wait-for-browser" || t == "--wait-for-browser");
+
+            if cmdline_ok || r.exe_lower == "plugin-container.exe" {
+                cache.insert(
+                    r.pid,
+                    CachedPidMeta {
+                        ppid: r.ppid,
+                        exe_lower: r.exe_lower,
+                        gecko_parent_pid,
+                        child_role,
+                        utility_sub_role: utility_sub_role.clone(),
+                        has_wait_for_browser,
+                    },
+                );
+            }
+
             parsed.push(ParsedGecko {
                 pid: r.pid,
                 ppid: r.ppid,
@@ -545,21 +619,31 @@ mod win_impl {
     }
 }
 
+/// Перечисляет и классифицирует процессы дерева Gecko с кэшированием cmdline по живым PID.
+pub fn enumerate_processes_cached(
+    known_parent_pid: Option<u32>,
+    extension_pids: &[u32],
+    cache: &mut std::collections::HashMap<u32, CachedPidMeta>,
+) -> Vec<ClassifiedProcess> {
+    #[cfg(target_os = "windows")]
+    {
+        win_impl::enumerate_classified_cached(known_parent_pid, extension_pids, cache)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (known_parent_pid, extension_pids, cache);
+        Vec::new()
+    }
+}
+
 /// Перечисляет и классифицирует процессы дерева Gecko (ограниченного `known_parent_pid`, если задан)
 /// и процессы Rust-помощников (`littlechrome.exe`, `vault-server.exe`).
 pub fn enumerate_processes(
     known_parent_pid: Option<u32>,
     extension_pids: &[u32],
 ) -> Vec<ClassifiedProcess> {
-    #[cfg(target_os = "windows")]
-    {
-        win_impl::enumerate_classified(known_parent_pid, extension_pids)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (known_parent_pid, extension_pids);
-        Vec::new()
-    }
+    let mut tmp = std::collections::HashMap::new();
+    enumerate_processes_cached(known_parent_pid, extension_pids, &mut tmp)
 }
 
 #[cfg(test)]
@@ -615,6 +699,14 @@ mod tests {
             r#""C:\Program Files\Firefox Developer Edition\firefox.exe" -profile "C:\p" -no-remote -wait-for-browser --start-debugger-server 54321"#,
         );
         assert_eq!(classify_child_tokens(&parent), None);
+    }
+
+    #[test]
+    fn test_eq_ignore_ascii_case_utf16() {
+        let wide: Vec<u16> = "FireFox.EXE".encode_utf16().collect();
+        assert!(eq_ignore_ascii_case_utf16(&wide, "firefox.exe"));
+        assert!(!eq_ignore_ascii_case_utf16(&wide, "chrome.exe"));
+        assert!(!eq_ignore_ascii_case_utf16(&wide, "firefox.ex"));
     }
 
     #[test]

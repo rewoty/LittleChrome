@@ -39,16 +39,12 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DesktopWindows
-import androidx.compose.material.icons.rounded.Eco
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -67,6 +63,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -88,17 +85,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
 import com.littlechrome.browser.engine.BrowserSettingsState
+import com.littlechrome.browser.engine.LittleChromeNative
 import com.littlechrome.browser.engine.MemorySnapshot
 import com.littlechrome.browser.engine.PendingLoginPrompt
 import com.littlechrome.browser.engine.UrlHelper
 import com.littlechrome.browser.ui.HomeScreen
+import com.littlechrome.browser.ui.LittleChromeIcons
 import com.littlechrome.browser.ui.LittleChromeTheme
 import com.littlechrome.browser.ui.SettingsScreen
 import com.littlechrome.browser.ui.TabSwitcherScreen
 import com.littlechrome.browser.ui.VaultScreen
 import com.littlechrome.browser.ui.isColorLight
 import com.littlechrome.browser.ui.parseHexColor
+import com.littlechrome.browser.ui.resolveThemeIsLight
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -153,6 +154,23 @@ class MainActivity : ComponentActivity() {
             var lastCleanSummary by remember { mutableStateOf<String?>(null) }
             var lastCrashReport by remember { mutableStateOf(app.consumeLastCrashLog()) }
 
+            fun updateSettingsAndApply(transform: (BrowserSettingsState) -> BrowserSettingsState) {
+                val prev = app.settings.current
+                app.settings.update(transform)
+                val next = app.settings.current
+                if (next.themeMode != prev.themeMode) {
+                    app.applyThemeRuntime(next.themeMode)
+                }
+                if (next.dnsProvider != prev.dnsProvider) {
+                    app.applyDnsRuntime(next.dnsProvider)
+                }
+                if (next.autoTranslateEnabled != prev.autoTranslateEnabled ||
+                    next.translateTargetLang != prev.translateTargetLang
+                ) {
+                    app.pushTranslatorConfig(next.autoTranslateEnabled, next.translateTargetLang)
+                }
+            }
+
             fun triggerMemoryClean(isAuto: Boolean) {
                 if (isCleaningMemory) return
                 scope.launch {
@@ -162,7 +180,7 @@ class MainActivity : ComponentActivity() {
                         runtime = app.geckoRuntime,
                         hibernateBackgroundTabs = { app.tabManager.hibernateInactiveTabs() },
                     )
-                    memorySnapshot = app.memoryMonitor.sampleMemory()
+                    memorySnapshot = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
                     val summary = if (result.freedMb > 0) {
                         "−${result.freedMb} МБ (сейчас ${result.afterMb} МБ)"
                     } else {
@@ -179,15 +197,31 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Live RAM badge poller (every 4 seconds on IO dispatcher)
+            // Live RAM badge poller + stateful Rust AndroidMemoryGovernor tick (every 4s on IO dispatcher)
             LaunchedEffect(Unit) {
                 while (isActive) {
-                    memorySnapshot = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
+                    val snap = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
+                    memorySnapshot = snap
+                    if (!isCleaningMemory) {
+                        val activeTabs = app.tabManager.state.value.tabs.count { !it.isHibernated }
+                        val action = LittleChromeNative.governorTick(
+                            pssMb = snap.totalPssMb,
+                            privateDirtyMb = snap.privateDirtyMb,
+                            activeTabs = activeTabs,
+                        )
+                        if ((action and LittleChromeNative.GOVERNOR_ACTION_DEEP_CLEAN) != 0) {
+                            triggerMemoryClean(isAuto = true)
+                        } else if ((action and LittleChromeNative.GOVERNOR_ACTION_RECLAIM_HEAP) != 0) {
+                            withContext(Dispatchers.Default) {
+                                LittleChromeNative.reclaimNativeHeap()
+                            }
+                        }
+                    }
                     delay(4_000L)
                 }
             }
 
-            // Configurable Auto-Clean Memory timer (parity with desktop about:preferences#memory)
+            // Configurable Auto-Clean Memory timer
             LaunchedEffect(settings.autoCleanEnabled, settings.autoCleanIntervalMinutes) {
                 if (!settings.autoCleanEnabled) return@LaunchedEffect
                 val intervalMs = settings.autoCleanIntervalMinutes.coerceIn(1, 180) * 60_000L
@@ -197,18 +231,20 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            val isLightTheme = resolveThemeIsLight(settings.themeMode)
+            SideEffect {
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                controller.isAppearanceLightStatusBars = isLightTheme
+                controller.isAppearanceLightNavigationBars = isLightTheme
+            }
+
             LittleChromeTheme(themeMode = settings.themeMode) {
                 if (!lastCrashReport.isNullOrBlank()) {
                     val report = lastCrashReport!!
                     AlertDialog(
                         onDismissRequest = { lastCrashReport = null },
                         title = { Text("Отчёт о предыдущем сбое") },
-                        text = {
-                            Text(
-                                text = report.take(1200),
-                                fontSize = 11.sp,
-                            )
-                        },
+                        text = { Text(text = report.take(1200), fontSize = 11.sp) },
                         confirmButton = {
                             Button(
                                 onClick = {
@@ -238,11 +274,15 @@ class MainActivity : ComponentActivity() {
                             onCloseTab = { id -> app.tabManager.closeTab(id) },
                             onHibernateTab = { id ->
                                 app.tabManager.hibernateTab(id)
-                                memorySnapshot = app.memoryMonitor.sampleMemory()
+                                scope.launch {
+                                    memorySnapshot = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
+                                }
                             },
                             onHibernateAll = {
                                 app.tabManager.hibernateInactiveTabs()
-                                memorySnapshot = app.memoryMonitor.sampleMemory()
+                                scope.launch {
+                                    memorySnapshot = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
+                                }
                             },
                             onNewTab = { isPrivate ->
                                 app.tabManager.openNewTab(isPrivate = isPrivate, switchTo = true)
@@ -258,8 +298,15 @@ class MainActivity : ComponentActivity() {
                             memory = memorySnapshot,
                             isCleaningMemory = isCleaningMemory,
                             lastCleanSummary = lastCleanSummary,
-                            onUpdateSettings = { transform -> app.settings.update(transform) },
+                            onUpdateSettings = ::updateSettingsAndApply,
                             onCleanMemoryNow = { triggerMemoryClean(isAuto = false) },
+                            onClearAllData = { wipeVault ->
+                                app.clearAllBrowserData(wipeVault)
+                                activeScreenState.value = ActiveScreen.BROWSER
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Все данные браузера удалены")
+                                }
+                            },
                             onBack = { activeScreenState.value = ActiveScreen.BROWSER },
                         )
                     }
@@ -269,7 +316,7 @@ class MainActivity : ComponentActivity() {
                             vaultState = vaultState,
                             settings = settings,
                             vaultManager = app.vaultManager,
-                            onUpdateSettings = { transform -> app.settings.update(transform) },
+                            onUpdateSettings = ::updateSettingsAndApply,
                             onBack = { activeScreenState.value = ActiveScreen.BROWSER },
                         )
                     }
@@ -286,13 +333,28 @@ class MainActivity : ComponentActivity() {
                             isCleaningMemory = isCleaningMemory,
                             snackbarHostState = snackbarHostState,
                             onNavigate = { input -> app.tabManager.navigateActiveTab(input) },
+                            onSelectPrivateSearch = { engine ->
+                                updateSettingsAndApply { it.copy(privateSearchEngine = engine) }
+                            },
                             onGoHome = { app.tabManager.goHome() },
                             onBack = { app.tabManager.goBack() },
                             onForward = { app.tabManager.goForward() },
                             onReloadOrStop = { app.tabManager.reloadOrStop() },
                             onToggleDesktop = { app.tabManager.toggleDesktopMode() },
+                            onTranslateNow = {
+                                app.triggerTranslatePage(settings.translateTargetLang)
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Перевод страницы…")
+                                }
+                            },
                             onNewTab = { isPrivate -> app.tabManager.openNewTab(isPrivate = isPrivate, switchTo = true) },
                             onCleanMemory = { triggerMemoryClean(isAuto = false) },
+                            onClearAllDataQuick = {
+                                app.clearAllBrowserData(wipeLocalVault = false)
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Все данные браузера удалены")
+                                }
+                            },
                             onOpenTabs = { activeScreenState.value = ActiveScreen.TABS },
                             onOpenVault = { activeScreenState.value = ActiveScreen.VAULT },
                             onOpenSettings = { activeScreenState.value = ActiveScreen.SETTINGS },
@@ -331,13 +393,16 @@ private fun BrowserMainScreen(
     isCleaningMemory: Boolean,
     snackbarHostState: SnackbarHostState,
     onNavigate: (String) -> Unit,
+    onSelectPrivateSearch: (String) -> Unit,
     onGoHome: () -> Unit,
     onBack: () -> Unit,
     onForward: () -> Unit,
     onReloadOrStop: () -> Unit,
     onToggleDesktop: () -> Unit,
+    onTranslateNow: () -> Unit,
     onNewTab: (Boolean) -> Unit,
     onCleanMemory: () -> Unit,
+    onClearAllDataQuick: () -> Unit,
     onOpenTabs: () -> Unit,
     onOpenVault: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -346,6 +411,7 @@ private fun BrowserMainScreen(
     val focusManager = LocalFocusManager.current
     var menuExpanded by remember { mutableStateOf(false) }
     var isEditingUrl by remember { mutableStateOf(false) }
+    var showQuickClearDialog by remember { mutableStateOf(false) }
 
     val currentUrl = activeTab?.url ?: UrlHelper.HOME_URL
     val isHome = activeTab?.isHome != false
@@ -374,7 +440,6 @@ private fun BrowserMainScreen(
                 .imePadding(),
         ) {
             if (!isFullscreen) {
-                // Chrome-style Top Bar
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -382,7 +447,6 @@ private fun BrowserMainScreen(
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    // Rounded Omnibox
                     Row(
                         modifier = Modifier
                             .weight(1f)
@@ -394,9 +458,10 @@ private fun BrowserMainScreen(
                     ) {
                         Icon(
                             imageVector = when {
+                                activeTab?.isPrivate == true -> LittleChromeIcons.Shield
                                 isHome -> Icons.Rounded.Search
                                 activeTab?.isSecure == true -> Icons.Rounded.Lock
-                                else -> Icons.Rounded.Shield
+                                else -> LittleChromeIcons.Shield
                             },
                             contentDescription = null,
                             tint = urlBarContentColor.copy(alpha = 0.78f),
@@ -406,7 +471,7 @@ private fun BrowserMainScreen(
                         Box(modifier = Modifier.weight(1f)) {
                             if (urlInput.isEmpty() && !isEditingUrl) {
                                 Text(
-                                    text = "Поиск или адрес…",
+                                    text = if (activeTab?.isPrivate == true) "Инкогнито · DuckDuckGo / Tor" else "Поиск или адрес…",
                                     color = urlBarContentColor.copy(alpha = 0.65f),
                                     fontSize = 14.sp,
                                     maxLines = 1,
@@ -460,7 +525,7 @@ private fun BrowserMainScreen(
 
                     Spacer(Modifier.width(6.dp))
 
-                    // Live RAM pill with spinning indicator when cleaning
+                    // Live RAM pill with spinning indicator
                     Row(
                         modifier = Modifier
                             .height(34.dp)
@@ -478,7 +543,7 @@ private fun BrowserMainScreen(
                             )
                         } else {
                             Icon(
-                                imageVector = Icons.Rounded.Eco,
+                                imageVector = LittleChromeIcons.Eco,
                                 contentDescription = "Очистить ОЗУ",
                                 tint = colors.secondary,
                                 modifier = Modifier.size(14.dp),
@@ -495,7 +560,6 @@ private fun BrowserMainScreen(
 
                     Spacer(Modifier.width(6.dp))
 
-                    // Chrome-style Tab Counter Pill
                     Box(
                         modifier = Modifier
                             .size(26.dp)
@@ -512,7 +576,6 @@ private fun BrowserMainScreen(
                         )
                     }
 
-                    // 3-Dot Chrome Menu
                     Box {
                         IconButton(
                             onClick = { menuExpanded = true },
@@ -530,7 +593,6 @@ private fun BrowserMainScreen(
                             expanded = menuExpanded,
                             onDismissRequest = { menuExpanded = false },
                         ) {
-                            // Top navigation icon row inside Chrome menu
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -584,12 +646,22 @@ private fun BrowserMainScreen(
                             )
                             DropdownMenuItem(
                                 text = { Text("Вкладка инкогнито") },
-                                leadingIcon = { Icon(Icons.Rounded.Shield, contentDescription = null) },
+                                leadingIcon = { Icon(LittleChromeIcons.Shield, contentDescription = null) },
                                 onClick = {
                                     menuExpanded = false
                                     onNewTab(true)
                                 },
                             )
+                            if (!isHome) {
+                                DropdownMenuItem(
+                                    text = { Text("Перевести страницу") },
+                                    leadingIcon = { Icon(LittleChromeIcons.Translate, contentDescription = null) },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onTranslateNow()
+                                    },
+                                )
+                            }
                             DropdownMenuItem(
                                 text = {
                                     Text(
@@ -597,7 +669,7 @@ private fun BrowserMainScreen(
                                         else "Версия для ПК"
                                     )
                                 },
-                                leadingIcon = { Icon(Icons.Rounded.DesktopWindows, contentDescription = null) },
+                                leadingIcon = { Icon(LittleChromeIcons.DesktopWindows, contentDescription = null) },
                                 onClick = {
                                     menuExpanded = false
                                     onToggleDesktop()
@@ -614,10 +686,18 @@ private fun BrowserMainScreen(
                             )
                             DropdownMenuItem(
                                 text = { Text("Менеджер паролей") },
-                                leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null) },
+                                leadingIcon = { Icon(LittleChromeIcons.Key, contentDescription = null) },
                                 onClick = {
                                     menuExpanded = false
                                     onOpenVault()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Удалить все данные") },
+                                leadingIcon = { Icon(LittleChromeIcons.DeleteForever, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    showQuickClearDialog = true
                                 },
                             )
                             DropdownMenuItem(
@@ -632,7 +712,6 @@ private fun BrowserMainScreen(
                     }
                 }
 
-                // Thin loading progress line
                 if (activeTab?.isLoading == true && activeTab.progress in 1..99) {
                     LinearProgressIndicator(
                         progress = { activeTab.progress / 100f },
@@ -645,10 +724,6 @@ private fun BrowserMainScreen(
                 }
             }
 
-            // Main Web Content / Clean Home Screen
-            // Keep a single GeckoView attached in the hierarchy and only call setSession()
-            // AFTER attachment & WindowInsets are ready (avoids GeckoView 162's null
-            // getRootWindowInsets() crash inside onAttachedToWindow on Android 11+).
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 val showWeb = !isHome && activeSession != null
                 val coverArgb = colors.background.toArgb()
@@ -695,12 +770,13 @@ private fun BrowserMainScreen(
                 if (!showWeb) {
                     HomeScreen(
                         searchEngine = settings.searchEngine,
+                        privateSearchEngine = settings.privateSearchEngine,
                         isPrivate = activeTab?.isPrivate == true,
+                        onSelectPrivateSearch = onSelectPrivateSearch,
                         onSearchSubmit = onNavigate,
                     )
                 }
 
-                // Autofill / Save Password Banner from GeckoView PromptDelegate
                 if (pendingPrompt != null) {
                     LoginPromptBanner(
                         prompt = pendingPrompt,
@@ -711,6 +787,25 @@ private fun BrowserMainScreen(
                 }
             }
         }
+    }
+
+    if (showQuickClearDialog) {
+        AlertDialog(
+            onDismissRequest = { showQuickClearDialog = false },
+            title = { Text("Удалить все данные браузера?") },
+            text = { Text("Будут закрыты все вкладки и удалены история, куки, кэш, хранилища сайтов и разрешения (пароли в Vault сохранятся).") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showQuickClearDialog = false
+                        onClearAllDataQuick()
+                    }
+                ) { Text("Удалить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showQuickClearDialog = false }) { Text("Отмена") }
+            },
+        )
     }
 }
 
@@ -771,7 +866,7 @@ private fun LoginPromptBanner(
                                 .padding(vertical = 8.dp, horizontal = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(Icons.Rounded.Key, contentDescription = null, tint = colors.primary, modifier = Modifier.size(18.dp))
+                            Icon(LittleChromeIcons.Key, contentDescription = null, tint = colors.primary, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(10.dp))
                             Column {
                                 Text(entry.username.ifEmpty { "(без логина)" }, color = colors.onSurface, fontSize = 14.sp)

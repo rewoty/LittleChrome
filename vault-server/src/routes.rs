@@ -25,6 +25,8 @@ pub struct UrlbarTheme {
     pub urlbar_border: String,
     #[serde(default)]
     pub urlbar_text: String,
+    #[serde(default)]
+    pub browser_theme: String,
 }
 
 #[derive(Clone)]
@@ -135,6 +137,12 @@ pub async fn memory_stats(Json(req): Json<TrimMemoryRequest>) -> impl IntoRespon
 }
 
 #[derive(Deserialize, Default)]
+pub struct EngineMemoryQuery {
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
 pub struct EnginePurgeRequest {
     #[serde(default)]
     pub mode: String,
@@ -143,26 +151,51 @@ pub struct EnginePurgeRequest {
 }
 
 /// Нативное Rust-сканирование дерева процессов Gecko (PrivateWorkingSetSize = Task Manager RAM).
-pub async fn engine_memory(State(state): State<AppState>) -> impl IntoResponse {
+/// Поддерживает `?summary=1` (опускает массив `processes` для лёгкого 5с опроса кнопки на панели).
+pub async fn engine_memory(
+    State(state): State<AppState>,
+    Query(query): Query<EngineMemoryQuery>,
+) -> impl IntoResponse {
+    let summary_only = matches!(
+        query.summary.as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    );
     let gov = state.governor.clone();
-    let snap = tokio::task::spawn_blocking(move || gov.scan_memory())
-        .await
-        .unwrap_or_else(|_| state.governor.scan_memory());
+    let snap = tokio::task::spawn_blocking(move || {
+        if summary_only {
+            gov.scan_memory_summary()
+        } else {
+            gov.scan_memory()
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        if summary_only {
+            state.governor.scan_memory_summary()
+        } else {
+            state.governor.scan_memory()
+        }
+    });
     ([(header::CACHE_CONTROL, "no-store")], Json(snap))
 }
 
 /// Нативное Rust-сжатие памяти Gecko (ProcessMemoryPriority + EcoQoS + K32EmptyWorkingSet).
+/// Поддерживает режимы `all`, `background`, `post_load`.
 pub async fn engine_purge(
     State(state): State<AppState>,
     payload: Option<Json<EnginePurgeRequest>>,
 ) -> impl IntoResponse {
     let req = payload.map(|j| j.0).unwrap_or_default();
-    let include_all = req.mode.is_empty() || req.mode == "all";
+    let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
+        "post_load" | "post-load" => engine::PurgeMode::PostLoad,
+        "background" | "no-gpu" => engine::PurgeMode::Background,
+        _ => engine::PurgeMode::All,
+    };
     let exclude_pids = req.exclude_pids;
     let gov = state.governor.clone();
-    let res = tokio::task::spawn_blocking(move || gov.purge(include_all, &exclude_pids))
+    let res = tokio::task::spawn_blocking(move || gov.purge_with_mode(mode, &exclude_pids))
         .await
-        .unwrap_or_else(|_| state.governor.purge(include_all, &[]));
+        .unwrap_or_else(|_| state.governor.purge_with_mode(mode, &[]));
     ([(header::CACHE_CONTROL, "no-store")], Json(res))
 }
 
@@ -209,11 +242,22 @@ pub async fn wait_theme(
 #[derive(Deserialize)]
 pub struct SetThemeRequest {
     #[serde(default)]
-    pub urlbar_bg: String,
+    pub urlbar_bg: Option<String>,
     #[serde(default)]
-    pub urlbar_border: String,
+    pub urlbar_border: Option<String>,
     #[serde(default)]
-    pub urlbar_text: String,
+    pub urlbar_text: Option<String>,
+    #[serde(default)]
+    pub browser_theme: Option<String>,
+}
+
+fn sanitize_browser_theme(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "system" | "dark" | "light" | "amoled" | "midnight" | "emerald" => {
+            raw.trim().to_ascii_lowercase()
+        }
+        _ => String::new(),
+    }
 }
 
 fn sanitize_css_color(raw: &str) -> String {
@@ -238,9 +282,22 @@ pub async fn set_theme(
     let prev = state.theme_tx.borrow().clone();
     let next = UrlbarTheme {
         version: prev.version.saturating_add(1),
-        urlbar_bg: sanitize_css_color(&req.urlbar_bg),
-        urlbar_border: sanitize_css_color(&req.urlbar_border),
-        urlbar_text: sanitize_css_color(&req.urlbar_text),
+        urlbar_bg: match req.urlbar_bg {
+            Some(v) => sanitize_css_color(&v),
+            None => prev.urlbar_bg,
+        },
+        urlbar_border: match req.urlbar_border {
+            Some(v) => sanitize_css_color(&v),
+            None => prev.urlbar_border,
+        },
+        urlbar_text: match req.urlbar_text {
+            Some(v) => sanitize_css_color(&v),
+            None => prev.urlbar_text,
+        },
+        browser_theme: match req.browser_theme {
+            Some(v) => sanitize_browser_theme(&v),
+            None => prev.browser_theme,
+        },
     };
     if let Some(parent) = state.theme_path.parent() {
         let _ = std::fs::create_dir_all(parent);

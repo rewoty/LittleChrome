@@ -9,9 +9,12 @@ import com.littlechrome.browser.engine.BrowserSettingsState
 import com.littlechrome.browser.engine.MemoryMonitor
 import com.littlechrome.browser.engine.TabManager
 import com.littlechrome.browser.vault.VaultManager
+import org.json.JSONObject
 import org.mozilla.geckoview.ContentBlocking
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
+import org.mozilla.geckoview.StorageController
+import org.mozilla.geckoview.WebExtension
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
@@ -35,15 +38,17 @@ class LittleChromeApp : Application() {
 
     private var mainProcess: Boolean = false
 
+    @Volatile
+    private var translatePort: WebExtension.Port? = null
+
     val crashLogFile: File
         get() = File(filesDir, "last_crash.log")
 
     override fun onCreate() {
         super.onCreate()
 
-        // CRITICAL: GeckoView spawns child service processes (:tab0, :gpu, :socket, :crashhelper).
-        // Android invokes Application.onCreate() in EVERY child process!
-        // Never create GeckoRuntime or browser singletons outside the main UI process.
+        // CRITICAL: GeckoView spawns child processes (:tab0, :gpu, :socket, :crashhelper).
+        // Never initialize GeckoRuntime outside the main UI process!
         mainProcess = checkIsMainProcess()
         if (!mainProcess) {
             return
@@ -55,27 +60,24 @@ class LittleChromeApp : Application() {
         memoryMonitor = MemoryMonitor(this)
         vaultManager = VaultManager(this)
 
-        val geckoConfigFile = memoryMonitor.ensureGeckoConfigFile()
+        val geckoConfigFile = memoryMonitor.ensureGeckoConfigFile(settings.current.dnsProvider)
+
         val cbSettings = ContentBlocking.Settings.Builder()
             .antiTracking(ContentBlocking.AntiTracking.STRICT)
             .safeBrowsing(ContentBlocking.SafeBrowsing.DEFAULT)
             .cookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS)
+            // Zero cookies saved in Incognito mode!
+            .cookieBehaviorPrivateMode(ContentBlocking.CookieBehavior.ACCEPT_NONE)
             .enhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.STRICT)
             .enhancedTrackingProtectionCategory(ContentBlocking.EtpCategory.STRICT)
             .strictSocialTrackingProtection(true)
             .build()
 
-        val colorScheme = when (settings.current.themeMode) {
-            BrowserSettingsState.THEME_LIGHT -> GeckoRuntimeSettings.COLOR_SCHEME_LIGHT
-            BrowserSettingsState.THEME_DARK -> GeckoRuntimeSettings.COLOR_SCHEME_DARK
-            else -> GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM
-        }
-
         val runtimeSettings = GeckoRuntimeSettings.Builder()
             .configFilePath(geckoConfigFile.absolutePath)
             .javaScriptEnabled(true)
             .contentBlocking(cbSettings)
-            .preferredColorScheme(colorScheme)
+            .preferredColorScheme(resolveGeckoColorScheme(settings.current.themeMode))
             .loginAutofillEnabled(true)
             .aboutConfigEnabled(false)
             .consoleOutput(false)
@@ -85,7 +87,116 @@ class LittleChromeApp : Application() {
         geckoRuntime = GeckoRuntime.create(this, runtimeSettings)
         geckoRuntime.setAutocompleteStorageDelegate(vaultManager)
 
+        installFastTranslatorExtension()
+
         tabManager = TabManager(geckoRuntime, settings)
+    }
+
+    private fun resolveGeckoColorScheme(themeMode: String): Int = when (themeMode) {
+        BrowserSettingsState.THEME_LIGHT -> GeckoRuntimeSettings.COLOR_SCHEME_LIGHT
+        BrowserSettingsState.THEME_SYSTEM -> GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM
+        else -> GeckoRuntimeSettings.COLOR_SCHEME_DARK
+    }
+
+    fun applyThemeRuntime(themeMode: String) {
+        if (!mainProcess || !::geckoRuntime.isInitialized) return
+        runCatching {
+            geckoRuntime.settings.setPreferredColorScheme(resolveGeckoColorScheme(themeMode))
+        }
+    }
+
+    fun applyDnsRuntime(dnsProviderId: String) {
+        if (!mainProcess || !::memoryMonitor.isInitialized) return
+        memoryMonitor.applyDnsRuntime(dnsProviderId)
+    }
+
+    fun pushTranslatorConfig(autoTranslate: Boolean, targetLang: String) {
+        val port = translatePort ?: return
+        runCatching {
+            port.postMessage(
+                JSONObject().apply {
+                    put("type", "config")
+                    put("autoTranslate", autoTranslate)
+                    put("targetLang", targetLang)
+                }
+            )
+        }
+    }
+
+    fun triggerTranslatePage(targetLang: String = settings.current.translateTargetLang) {
+        val port = translatePort ?: return
+        runCatching {
+            port.postMessage(
+                JSONObject().apply {
+                    put("type", "translate_now")
+                    put("targetLang", targetLang)
+                }
+            )
+        }
+    }
+
+    fun restoreOriginalPage() {
+        val port = translatePort ?: return
+        runCatching {
+            port.postMessage(JSONObject().apply { put("type", "restore_original") })
+        }
+    }
+
+    /**
+     * Deletes ALL browser data: cookies, caches, DOM storage, history, permissions,
+     * auth sessions, all open tabs (reset to clean Home), and optionally local Vault.
+     */
+    fun clearAllBrowserData(wipeLocalVault: Boolean) {
+        if (!mainProcess) return
+        runCatching {
+            if (::tabManager.isInitialized) {
+                tabManager.clearAllTabs()
+            }
+        }
+        runCatching {
+            if (::geckoRuntime.isInitialized) {
+                geckoRuntime.storageController.clearData(StorageController.ClearFlags.ALL)
+            }
+        }
+        if (wipeLocalVault && ::vaultManager.isInitialized) {
+            vaultManager.wipeLocalVault()
+        }
+    }
+
+    private fun installFastTranslatorExtension() {
+        runCatching {
+            geckoRuntime.webExtensionController
+                .ensureBuiltIn(
+                    "resource://android/assets/extensions/littlechrome_translate/",
+                    "translate@littlechrome.local",
+                )
+                .accept(
+                    { ext ->
+                        ext?.setMessageDelegate(
+                            object : WebExtension.MessageDelegate {
+                                override fun onConnect(port: WebExtension.Port) {
+                                    translatePort = port
+                                    port.setDelegate(object : WebExtension.PortDelegate {
+                                        override fun onDisconnect(disconnectedPort: WebExtension.Port) {
+                                            if (translatePort === disconnectedPort) {
+                                                translatePort = null
+                                            }
+                                        }
+                                    })
+                                    pushTranslatorConfig(
+                                        settings.current.autoTranslateEnabled,
+                                        settings.current.translateTargetLang,
+                                    )
+                                }
+                            },
+                            "littlechrome_translate",
+                        )
+                    },
+                    { err ->
+                        Log.w("LittleChrome", "Translator extension load skipped: $err")
+                    },
+                )
+        }
     }
 
     private fun checkIsMainProcess(): Boolean {

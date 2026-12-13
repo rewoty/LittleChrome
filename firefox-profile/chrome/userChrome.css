@@ -98,6 +98,85 @@
   --lc-menu-shadow: 0 8px 24px rgba(0, 0, 0, 0.50);
 }
 
+/* --- Явный выбор темы всего браузера LittleChrome --- */
+:root[data-lc-theme="light"] {
+  --lc-frame-bg: #d3e3fd !important;
+  --lc-frame-inactive-bg: #e7eefb !important;
+  --lc-toolbar-bg: #ffffff !important;
+  --lc-tab-hover-bg: rgba(255, 255, 255, 0.62) !important;
+  --lc-tab-text: #1f1f1f !important;
+  --lc-tab-inactive-text: #444746 !important;
+  --lc-tab-divider: rgba(31, 31, 31, 0.16) !important;
+  --lc-urlbar-bg: #edf2fa !important;
+  --lc-urlbar-hover-bg: #e1e9f7 !important;
+  --lc-urlbar-focus-bg: #ffffff !important;
+  --lc-urlbar-text: #1f1f1f !important;
+  --lc-accent: #1a73e8 !important;
+  --lc-border: #dadce0 !important;
+  --lc-menu-bg: #ffffff !important;
+  color: #1f1f1f !important;
+}
+
+:root[data-lc-theme="dark"] {
+  --lc-frame-bg: #202124 !important;
+  --lc-frame-inactive-bg: #17181b !important;
+  --lc-toolbar-bg: #35363a !important;
+  --lc-tab-text: #e8eaed !important;
+  --lc-tab-inactive-text: #bdc1c6 !important;
+  --lc-urlbar-bg: #202124 !important;
+  --lc-urlbar-hover-bg: #292a2d !important;
+  --lc-urlbar-focus-bg: #202124 !important;
+  --lc-urlbar-text: #e8eaed !important;
+  --lc-accent: #8ab4f8 !important;
+  --lc-border: #3c4043 !important;
+  --lc-menu-bg: #292a2d !important;
+}
+
+:root[data-lc-theme="amoled"] {
+  --lc-frame-bg: #000000 !important;
+  --lc-frame-inactive-bg: #000000 !important;
+  --lc-toolbar-bg: #0e0f12 !important;
+  --lc-tab-text: #f1f3f4 !important;
+  --lc-tab-inactive-text: #9aa0a6 !important;
+  --lc-urlbar-bg: #16181c !important;
+  --lc-urlbar-hover-bg: #1e2127 !important;
+  --lc-urlbar-focus-bg: #000000 !important;
+  --lc-urlbar-text: #f1f3f4 !important;
+  --lc-accent: #a8c7fa !important;
+  --lc-border: #25272b !important;
+  --lc-menu-bg: #0e0f12 !important;
+}
+
+:root[data-lc-theme="midnight"] {
+  --lc-frame-bg: #0f172a !important;
+  --lc-frame-inactive-bg: #0b1120 !important;
+  --lc-toolbar-bg: #1e293b !important;
+  --lc-tab-text: #e2e8f0 !important;
+  --lc-tab-inactive-text: #94a3b8 !important;
+  --lc-urlbar-bg: #0f172a !important;
+  --lc-urlbar-hover-bg: #172338 !important;
+  --lc-urlbar-focus-bg: #0f172a !important;
+  --lc-urlbar-text: #e2e8f0 !important;
+  --lc-accent: #7dd3fc !important;
+  --lc-border: #334155 !important;
+  --lc-menu-bg: #1e293b !important;
+}
+
+:root[data-lc-theme="emerald"] {
+  --lc-frame-bg: #0d1f1a !important;
+  --lc-frame-inactive-bg: #081512 !important;
+  --lc-toolbar-bg: #163029 !important;
+  --lc-tab-text: #e6f4ef !important;
+  --lc-tab-inactive-text: #93b8ac !important;
+  --lc-urlbar-bg: #0d1f1a !important;
+  --lc-urlbar-hover-bg: #122a23 !important;
+  --lc-urlbar-focus-bg: #0d1f1a !important;
+  --lc-urlbar-text: #e6f4ef !important;
+  --lc-accent: #6ee7b7 !important;
+  --lc-border: #2b4f44 !important;
+  --lc-menu-bg: #142c25 !important;
+}
+
 /* ============================================================================
  * 0. Убрать подчёркивание букв (accesskey), Firefox Account и ИИ-элементы
  * ============================================================================ */

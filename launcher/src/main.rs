@@ -6,11 +6,10 @@ mod win_brand;
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
@@ -283,10 +282,12 @@ fn find_vault_server_binary(project_root: &Path) -> Option<PathBuf> {
 }
 
 fn is_port_open(addr: &str) -> bool {
-    if let Ok(sock) = addr.parse() {
-        TcpStream::connect_timeout(&sock, Duration::from_millis(250)).is_ok()
-    } else {
-        false
+    let Ok(sock) = addr.parse::<SocketAddr>() else {
+        return false;
+    };
+    match TcpListener::bind(sock) {
+        Ok(_listener) => false,
+        Err(err) => err.kind() == std::io::ErrorKind::AddrInUse,
     }
 }
 
@@ -410,8 +411,13 @@ fn main() {
         }
     };
 
-    // Дожидаемся готовности vault-server, если запускали новый экземпляр
-    if vault_child.is_some() && !wait_for_port(&opts.server_bind, Duration::from_secs(8)) {
+    // Дожидаемся готовности vault-server ТОЛЬКО если сразу открываем веб-интерфейс хранилища;
+    // в обычном запуске Firefox стартует мгновенно параллельно с инициализацией vault-server!
+    let opens_vault_tab = opts.urls.is_empty() && (first_run || opts.open_vault);
+    if opens_vault_tab
+        && vault_child.is_some()
+        && !wait_for_port(&opts.server_bind, Duration::from_secs(8))
+    {
         logger.log(&format!(
             "[предупреждение] vault-server не начал отвечать на {} в течение 8 секунд",
             opts.server_bind
@@ -506,9 +512,9 @@ fn main() {
     });
 
     // 5. Фоновое переименование заголовка, иконка «Минимализм» и AppUserModelID/RelaunchCommand
-    //    (чтобы закрепление на панели задач всегда указывало на littlechrome.exe, а не на сырой firefox.exe!)
-    let running = Arc::new(AtomicBool::new(true));
-    let brand_flag = Arc::clone(&running);
+    //    (Condvar обеспечивает мгновенное пробуждение < 0.1мс при выходе вместо 5с блокировки sleep!)
+    let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let brand_stop = Arc::clone(&stop_signal);
     let ico_path = project_root.join("assets/littlechrome.ico");
     let exe_path = std::env::current_exe().unwrap_or_else(|_| project_root.join("bin/littlechrome.exe"));
     let brand_thread = std::thread::spawn(move || {
@@ -524,30 +530,56 @@ fn main() {
         #[cfg(not(target_os = "windows"))]
         let identity: Option<win_brand::TaskbarIdentity> = None;
 
+        let (lock, cvar) = &*brand_stop;
         let mut seen = std::collections::HashMap::new();
-        while brand_flag.load(Ordering::Relaxed) {
+        let mut trimmed_self = false;
+        loop {
+            {
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    break;
+                }
+            }
             win_brand::rebrand_browser_windows(icons.as_ref(), identity.as_ref(), &mut seen);
-            std::thread::sleep(Duration::from_millis(800));
+            let all_branded = !seen.is_empty() && seen.values().all(|&c| c >= 2);
+            if all_branded && !trimmed_self {
+                trimmed_self = true;
+                win_brand::trim_current_process_ws();
+            }
+            let sleep_ms = if all_branded { 5000 } else { 800 };
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, Duration::from_millis(sleep_ms), |stopped| !*stopped)
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard {
+                break;
+            }
         }
     });
 
     // Ждём завершения браузера: в продакшн-режиме (где DevToolsServer закрывается после init)
-    // отслеживаем активные процессы через Win32 Job Object, иначе — по RDP-порту + Job Object.
+    // отслеживаем активные процессы через Win32 Job Object (50мс опрос ради чистого выхода < 0.7с).
     let _ = ff_child.wait();
     let _ = ext_thread.join();
 
     if close_rdp_after_init && browser_job.is_attached() {
         while browser_job.active_processes() > 0 {
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(50));
         }
     } else {
         let rdp_addr = format!("127.0.0.1:{rdp_port}");
         while is_port_open(&rdp_addr) || browser_job.active_processes() > 0 {
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
-    running.store(false, Ordering::Relaxed);
+    {
+        let (lock, cvar) = &*stop_signal;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+        }
+        cvar.notify_all();
+    }
     let _ = brand_thread.join();
 
     if !opts.keep_server {
@@ -563,6 +595,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_port_open_fast_bind_probe() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        assert!(is_port_open(&addr));
+        drop(listener);
+        assert!(!is_port_open(&addr));
+    }
 
     #[test]
     #[cfg(target_os = "windows")]

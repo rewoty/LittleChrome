@@ -88,8 +88,26 @@
     return { usernameEl, passwordEl, pwInputs };
   }
 
+  let dropdownPositionListenersBound = false;
+  const onDropdownReposition = () => positionDropdown(activeInput);
+
+  function bindDropdownPositionListeners() {
+    if (dropdownPositionListenersBound) return;
+    dropdownPositionListenersBound = true;
+    window.addEventListener("scroll", onDropdownReposition, true);
+    window.addEventListener("resize", onDropdownReposition);
+  }
+
+  function unbindDropdownPositionListeners() {
+    if (!dropdownPositionListenersBound) return;
+    dropdownPositionListenersBound = false;
+    window.removeEventListener("scroll", onDropdownReposition, true);
+    window.removeEventListener("resize", onDropdownReposition);
+  }
+
   // ==================== DROPDOWN АВТОЗАПОЛНЕНИЯ (CHROME STYLE, CLOSED SHADOW DOM) ====================
   function removeDropdown() {
+    unbindDropdownPositionListeners();
     if (dropdownHost) {
       dropdownHost.remove();
       dropdownHost = null;
@@ -250,6 +268,7 @@
 
     dropdownShadow.append(style, box);
     document.documentElement.appendChild(dropdownHost);
+    bindDropdownPositionListeners();
   }
 
   function fillCredentials(targetInput, item) {
@@ -528,9 +547,6 @@
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") removeDropdown();
   });
-
-  window.addEventListener("scroll", () => positionDropdown(activeInput), true);
-  window.addEventListener("resize", () => positionDropdown(activeInput));
 
   // Приём команд автозаполнения и отложенного сохранения пароля из background/popup
   browser.runtime.onMessage.addListener((msg) => {

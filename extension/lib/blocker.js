@@ -108,6 +108,15 @@ const LiteBlocker = (() => {
     return false;
   }
 
+  function buildBlockedUrlPatterns() {
+    const patterns = [];
+    for (const host of BLOCKED_HOST_SET) {
+      patterns.push(`*://*.${host}/*`);
+    }
+    patterns.push("*://*.spotify.com/ads/*", "*://*.spotify.com/ad-logic/*");
+    return patterns;
+  }
+
   function onBeforeRequest(details) {
     if (!enabled) return {};
     // Никогда не блокируем основные навигации верхнего уровня и локальный vault-server
@@ -116,7 +125,11 @@ const LiteBlocker = (() => {
       const u = new URL(details.url);
       const host = u.hostname.toLowerCase();
       if (host === "127.0.0.1" || host === "localhost") return {};
-      if (matchesBlockedHost(host)) {
+      if (
+        matchesBlockedHost(host) ||
+        (host.endsWith("spotify.com") &&
+          (u.pathname.includes("/ads/") || u.pathname.includes("/ad-logic/")))
+      ) {
         blockedTotal++;
         return { cancel: true };
       }
@@ -133,7 +146,7 @@ const LiteBlocker = (() => {
       browser.webRequest.onBeforeRequest.addListener(
         onBeforeRequest,
         {
-          urls: ["<all_urls>"],
+          urls: buildBlockedUrlPatterns(),
           types: ["script", "sub_frame", "xmlhttprequest", "beacon", "image", "media", "ping"],
         },
         ["blocking"]

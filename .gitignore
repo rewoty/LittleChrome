@@ -28,6 +28,8 @@ android/*.iml
 android/app/*.iml
 android/captures/
 android/.cxx/
+android/app/src/main/jniLibs/
+android-core/target/
 *.apk
 *.aab
 *.ap_

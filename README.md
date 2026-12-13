@@ -1,69 +1,35 @@
 # LittleChrome
 
-Сверхлёгкий браузер на движке **Mozilla Gecko** с интерфейсом в стиле **Google Chrome**, без ИИ-функций, без аккаунта Mozilla и телеметрии, со встроенным **Zero-Knowledge E2E-менеджером паролей** и агрессивной оптимизацией ОЗУ.
+Сверхлёгкий браузер на движке **Mozilla Gecko** + кроссплатформенное нативное **Rust-ядро (`littlechrome-engine` + `android-core`)** с интерфейсом в стиле **Google Chrome**, без ИИ-функций, без Яндекса, без аккаунта Mozilla и телеметрии, со встроенным **Zero-Knowledge E2E-менеджером паролей** и глубокой оптимизацией ОЗУ.
 
-Доступен для **Windows (Rust + Gecko)** и **Android (Kotlin + Jetpack Compose + GeckoView)**.
-
----
-
-## 1. Windows Desktop (`engine/`, `launcher/`, `vault-server/`, `firefox-profile/`, `extension/`)
-
-- **Нативный Rust-движок экономии ОЗУ (`engine/` — `littlechrome-engine`)**:
-  - Адаптивный 3-уровневый губернатор памяти (`ProcessMemoryPriority`, `EcoQoS` для фоновых процессов, защита от thrashing, отложенный GC-catchup).
-  - Точный расчёт `PrivateWorkingSetSize` через Win32 `PROCESS_MEMORY_COUNTERS_EX2` (совпадает с Диспетчером задач).
-  - Проверенный результат на максимизированном окне (`1536×816`): **~92 МБ** на `open.spotify.com` и **~44 МБ** на домашней странице при **145 FPS**.
-- **Настраиваемая автоочистка памяти (`about:preferences#memory`)**:
-  - Включение/выключение и выбор интервала (1–180 мин), кнопка очистки с индикатором загрузки на панели инструментов, автоусыпление неактивных вкладок, отображение ОЗУ вкладки при наведении.
-- **Chrome-интерфейс и 165 Гц перетаскивание вкладок**:
-  - Чистая домашняя страница (логотип **LittleChrome** + строка поиска, без виджетов).
-  - Кастомизация цвета адресной строки, иконка Minimalism, вход в Google Аккаунт.
-- **Zero-Knowledge E2E-менеджер паролей (`vault-server/` + `extension/`)**:
-  - `PBKDF2-SHA256` (310 000 итераций) + `HKDF-SHA256` + `AES-256-GCM` на клиенте, `Argon2id` на сервере (`SQLite`).
-  - Автозаполнение на сайтах, генератор паролей, импорт/экспорт CSV.
-- **Независимый GUI-лаунчер (`launcher/`)**:
-  - Запуск без окна терминала (`windows_subsystem = "windows"`), единый `AppUserModelID = LittleChrome.Browser`.
-
-### Сборка и запуск на Windows
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\setup.ps1
-```
-
-После сборки запускайте `LittleChrome.lnk` или `bin\littlechrome.exe`.
+Доступен для **Windows (Rust + Gecko)** и **Android (Kotlin + Jetpack Compose + GeckoView 162 + Rust JNI `liblittlechrome_core.so`)**.
 
 ---
 
-## 2. Android (`android/`)
+## Новое в v1.1.0 (Windows + Android)
 
-Полноценный Android-браузер на **Mozilla GeckoView 162** (`geckoview-omni-arm64-v8a` — тот же Gecko + WebRender + Widevine DRM для Spotify/видео):
+- **DNS-over-HTTPS (DoH)**: выбор **Cloudflare (1.1.1.1)**, **Google (8.8.8.8)**, **OpenDNS (208.67.222.222)** или системного DNS без перезапуска.
+- **Поиск без Яндекса + Tor**: Яндекс полностью удалён; добавлен поиск **Tor (Ahmia)**. В режиме **Инкогнито** разрешён выбор только между **DuckDuckGo** и **Tor**.
+- **Усиленный режим Инкогнито**: полностью запрещено сохранение файлов куки (`cookieBehavior.pbmode = 2` / `ACCEPT_NONE`) и автоматически блокируются **все** разрешения вкладок.
+- **Автоматический перевод страниц на скорости Google Translate**: пакетный перевод видимой области экрана первым приоритетом (`~150–300 мс`) с LRU-кэшем и мгновенным возвратом «Оригинал» — без тяжёлых 80 МБ WASM-моделей.
+- **Темы всего браузера**: Тёмная (Chrome), Светлая, AMOLED Чёрная, Полночь, Изумрудная, Системная + кастомизация цвета адресной строки.
+- **Кнопка «Удалить все данные браузера»**: полная очистка истории, куки, кэша, хранилищ сайтов, разрешений и открытых вкладок.
+- **Кроссплатформенное Rust-ядро (`engine/` + `android-core/`)**:
+  - Compile-time O(1) FNV-1a хеш-таблица блокировщика трекеров/рекламы (`~80 нс/URL`, zero-alloc).
+  - Zero-alloc парсер `/proc/smaps_rollup`, нативный `AndroidMemoryGovernor` и сброс кучи `mallopt(M_PURGE)` на Android (`liblittlechrome_core.so`, arm64-v8a).
+  - На Android удалён тяжёлый `material-icons-extended` (заменён на 12 встроенных векторов `LittleChromeIcons`) и включено R8-сжатие.
 
-- **Интерфейс в стиле Google Chrome (Material 3)**:
-  - Чистая домашняя страница (логотип Minimalism + строка поиска, без виджетов).
-  - Тёмная/светлая/системная тема и **кастомизация цвета адресной строки**.
-  - Переключатель **«Версия для ПК»**, вкладки инкогнито, быстрый вход в Аккаунт Google.
-- **Gecko Memory Saver для Android**:
-  - Живой индикатор ОЗУ `🍃 XX` на панели с анимацией очистки при нажатии.
-  - Автоусыпление фоновых вкладок с сохранением состояния (`GeckoSession.SessionState`).
-  - Настраиваемая **автоматическая очистка памяти** (вкл/выкл и интервал `1–180 мин`), очистка кэшей Gecko и сигнал `TRIM_MEMORY_RUNNING_CRITICAL`.
-  - Низкопотребляющий конфиг Gecko (`littlechrome-gecko.yaml` через `configFilePath`): ограничены `bfcache`, кэши изображений и JS-heap, отключены ИИ и телеметрия.
-- **Блокировщик трекеров и рекламы**:
-  - `ContentBlocking` Strict Enhanced Tracking Protection + встроенный фильтр трекеров/рекламы/Spotify-Canvas без поломки DRM.
-- **Встроенный E2E-менеджер паролей (совместим с ПК-версией)**:
-  - Идентичная криптография (`PBKDF2-SHA256` + `HKDF-SHA256` + `AES-256-GCM`).
-  - Работает полностью **офлайн** на телефоне или синхронизируется по Wi-Fi с ПК-сервером `vault-server` (`http://<IP-ПК>:8765`).
-  - Нативная интеграция с `GeckoRuntime.setAutocompleteStorageDelegate` (автозаполнение и предложение сохранить пароль на сайтах).
+---
 
-### Получение готового APK
+## Замеры производительности Windows Desktop (максимизированное окно `1536×816`, после 3 кругов оптимизации)
 
-Сборка `.apk` выполняется автоматически в **GitHub Actions** (workflow `Build Android APK (LittleChrome GeckoView)`):
+- **`about:home`**: **`45.81 МБ`** steady-state (было `71.59 МБ`, **−36%**) · `139.2 FPS` (`0` пропусков) · чистый выход **`712 мс`**.
+- **`open.spotify.com`**: **`79.36 МБ`** steady-state (было `108.61 МБ`, **−27%**) → **`81.72–86.63 МБ`** sustained (было `92.31 МБ`) · `137.5 FPS` (`0` пропусков) · чистый выход **`865 мс`**.
+- **Rust-процессы**: `littlechrome.exe` = **`516.5 КБ`** (`0.12–0.16 МБ` ОЗУ), `vault-server.exe` = **`2.03 МБ`** (`0.23–0.51 МБ` ОЗУ).
 
-1. Откройте вкладку **Actions** в репозитории GitHub.
-2. Выберите последний успешный запуск **Build Android APK (LittleChrome GeckoView)**.
-3. Скачайте артефакт **`LittleChrome-Android-APK`** (`LittleChrome-android-arm64.apk`) и установите на Android-устройство.
+---
 
-Локальная сборка (при наличии JDK 17 и Android SDK 37):
+## Сборка и релизы
 
-```bash
-cd android
-gradle testArm64DebugUnitTest assembleArm64Release
-```
+- **Windows Desktop**: `powershell -ExecutionPolicy Bypass -File .\setup.ps1`, запуск через `LittleChrome.lnk` или `bin\littlechrome.exe`.
+- **Android APK**: скачивайте готовый `LittleChrome-android-arm64.apk` (с встроенным Rust `liblittlechrome_core.so`) в разделе **Releases** репозитория GitHub.

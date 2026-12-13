@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v1.1.0)"
         required: true
-        default: "v1.0.0"
+        default: "v1.1.0"
         type: string
       existing_run_id:
         description: "Optional existing Android CI run ID to reuse its built APK artifact"
@@ -38,6 +38,32 @@ jobs:
           mkdir -p dist-release
           gh run download "${{ inputs.existing_run_id }}" -n LittleChrome-Android-APK -D dist-release
           ls -lh dist-release/
+
+      - name: Set up Rust (aarch64-linux-android)
+        if: ${{ inputs.existing_run_id == '' }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Build native Rust core (liblittlechrome_core.so)
+        if: ${{ inputs.existing_run_id == '' }}
+        run: |
+          NDK_DIR="$(ls -d "${ANDROID_HOME}"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$NDK_DIR" ]; then
+            SDK_MGR="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDK_MGR" --licenses >/dev/null 2>&1 || true
+            "$SDK_MGR" "ndk;27.2.12479018"
+            NDK_DIR="${ANDROID_HOME}/ndk/27.2.12479018"
+          fi
+          TOOLCHAIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android26-clang"
+          export CC_aarch64_linux_android="${TOOLCHAIN}/aarch64-linux-android26-clang"
+          export AR_aarch64_linux_android="${TOOLCHAIN}/llvm-ar"
+          cargo test --manifest-path engine/Cargo.toml
+          cargo build --manifest-path android-core/Cargo.toml --target aarch64-linux-android --release
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp android-core/target/aarch64-linux-android/release/liblittlechrome_core.so android/app/src/main/jniLibs/arm64-v8a/
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/liblittlechrome_core.so
 
       - name: Set up JDK 17 (fresh tag build)
         if: ${{ inputs.existing_run_id == '' }}
@@ -83,17 +109,19 @@ jobs:
           cat <<EOF > release_notes.md
           ## LittleChrome для Android (${TAG})
 
-          Полноценный браузер на официальном движке **Mozilla GeckoView 162** (Gecko + WebRender + Widevine DRM) с интерфейсом в стиле **Google Chrome** и оптимизацией ОЗУ.
+          Полноценный браузер на **Mozilla GeckoView 162** + нативное Rust-ядро (\`liblittlechrome_core.so\`, arm64-v8a).
 
-          ### Что внутри
-          - **Gecko Memory Saver**: живой индикатор ОЗУ \`🍃\`, настраиваемая автоочистка памяти (1–180 мин), автоусыпление фоновых вкладок с сохранением состояния, низкопотребляющий конфиг Gecko.
-          - **Чистый Chrome-интерфейс**: минималистичная домашняя страница (логотип LittleChrome + строка поиска, без виджетов), кастомизация цвета адресной строки, тёмная/светлая тема, режим «Версия для ПК».
-          - **Приватность**: Strict Enhanced Tracking Protection + встроенный блокировщик рекламы, трекеров и Spotify Canvas (без поломки Widevine DRM), без ИИ и телеметрии.
-          - **E2E-менеджер паролей**: совместим с Windows-версией LittleChrome (\`PBKDF2-SHA256\` + \`HKDF-SHA256\` + \`AES-256-GCM\`), локальное хранение + опциональная синхронизация по Wi-Fi с ПК \`vault-server\`, нативное автозаполнение GeckoView.
+          ### Новое в ${TAG}
+          - **Нативное Rust-ядро (\`liblittlechrome_core.so\`)**: сверхбыстрый фильтр трекеров/рекламы (< 250 нс), прямой профилировщик памяти \`/proc/smaps_rollup\` без Binder IPC, возврат страниц кучи ядру Android (\`mallopt M_PURGE\`) и оптимизированный Gecko-профиль.
+          - **DNS-over-HTTPS**: выбор **Cloudflare (1.1.1.1)**, **Google (8.8.8.8)**, **OpenDNS (208.67.222.222)** или Системный DNS на лету.
+          - **Поиск и усиленный Инкогнито**: Яндекс удалён, добавлен **Tor (Ahmia)**; в режиме инкогнито разрешены только **DuckDuckGo** и **Tor**, полностью отключены куки и все разрешения вкладок.
+          - **Быстрый автоперевод страниц**: пакетный перевод видимой области на скорости Google Translate (без 80 МБ WASM-моделей) + кнопка «Перевести страницу» и мгновенный возврат «Оригинал».
+          - **Темы всего браузера**: Тёмная, Светлая, AMOLED Чёрная, Полночь, Изумрудная, Системная.
+          - **Кнопка «Удалить все данные браузера»**: полная очистка истории, куки, кэша, хранилищ, разрешений и вкладок (с опцией очистки локального Vault).
 
           ### Установка
-          1. Скачайте \`LittleChrome-android-arm64.apk\` ниже (для современных 64-битных Android-смартфонов, Android 8.0+).
-          2. Откройте файл на телефоне и разрешите установку из неизвестных источников.
+          1. Если стояла предыдущая версия с другим debug-ключом, удалите её перед установкой.
+          2. Скачайте \`LittleChrome-android-arm64.apk\` и установите на Android 8.0+ (arm64-v8a).
 
           **SHA-256:** \`${SHA256}\`
           EOF

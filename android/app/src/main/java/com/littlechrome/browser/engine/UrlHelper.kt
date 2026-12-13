@@ -23,16 +23,22 @@ object UrlHelper {
         "sentry.io",
         "canvaz.scdn.co",
         "adeventtracker.spotify.com",
+        "analytics.spotify.com",
+        "log.spotify.com",
         "log2.spotify.com",
-        "audio-ak-spotify-com.akamaized.net",
+        "pixel.spotify.com",
+        "crashdump.spotify.com",
+        "bloodhound.spotify.com",
         "mc.yandex.ru",
         "an.yandex.ru",
+        "ads.adfox.ru",
         "ads.yahoo.com",
         "analytics.tiktok.com",
         "connect.facebook.net",
         "pixel.facebook.com",
         "bat.bing.com",
         "hotjar.com",
+        "clarity.ms",
         "segment.io",
         "mixpanel.com",
         "amplitude.com",
@@ -41,6 +47,16 @@ object UrlHelper {
         "criteo.com",
         "outbrain.com",
         "taboola.com",
+    )
+
+    private val INCOGNITO_EXTRA_SUFFIXES = listOf(
+        "app-measurement.com",
+        "crashlytics.com",
+        "demdex.net",
+        "firebaseinstallations.googleapis.com",
+        "firebaselogging-pa.googleapis.com",
+        "omtrdc.net",
+        "optimizely.com",
     )
 
     private val BLOCKED_PATH_FRAGMENTS = listOf(
@@ -56,7 +72,14 @@ object UrlHelper {
         return url == HOME_URL || url == "about:blank" || url == "about:home" || url == "about:newtab"
     }
 
-    fun normalizeInputToUrl(rawInput: String, searchEngine: String): String {
+    fun normalizeInputToUrl(
+        rawInput: String,
+        searchEngine: String,
+        isPrivate: Boolean = false,
+    ): String {
+        // Prefer zero-allocation Rust native engine when loaded on Android device
+        LittleChromeNative.normalizeUrl(rawInput, searchEngine, isPrivate)?.let { return it }
+
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return HOME_URL
 
@@ -73,10 +96,15 @@ object UrlHelper {
             }
         }
 
+        val effectiveEngine = if (isPrivate) {
+            BrowserSettingsState.sanitizePrivateSearch(searchEngine)
+        } else {
+            BrowserSettingsState.sanitizeNormalSearch(searchEngine)
+        }
         val encoded = URLEncoder.encode(trimmed, StandardCharsets.UTF_8.name())
-        return when (searchEngine) {
+        return when (effectiveEngine) {
             BrowserSettingsState.SEARCH_DUCKDUCKGO -> "https://duckduckgo.com/?q=$encoded"
-            BrowserSettingsState.SEARCH_YANDEX -> "https://yandex.ru/search/?text=$encoded"
+            BrowserSettingsState.SEARCH_TOR -> "https://ahmia.fi/search/?q=$encoded"
             else -> "https://www.google.com/search?q=$encoded"
         }
     }
@@ -111,7 +139,10 @@ object UrlHelper {
         return host.ifEmpty { url ?: "Вкладка" }
     }
 
-    fun isBlockedTrackerUrl(url: String): Boolean {
+    fun isBlockedTrackerUrl(url: String, isPrivate: Boolean = false): Boolean {
+        // Fast path via native Rust binary-search domain matcher (< 250 ns)
+        LittleChromeNative.isBlockedUrl(url, isPrivate)?.let { return it }
+
         val lower = url.lowercase()
         val uri = try {
             URI(lower)
@@ -119,9 +150,18 @@ object UrlHelper {
             return false
         }
         val host = uri.host ?: return false
+        if (host == "127.0.0.1" || host == "localhost") return false
+
         for (suffix in BLOCKED_HOST_SUFFIXES) {
             if (host == suffix || host.endsWith(".$suffix")) {
                 return true
+            }
+        }
+        if (isPrivate) {
+            for (suffix in INCOGNITO_EXTRA_SUFFIXES) {
+                if (host == suffix || host.endsWith(".$suffix")) {
+                    return true
+                }
             }
         }
         val path = uri.rawPath ?: ""
@@ -129,7 +169,7 @@ object UrlHelper {
             return true
         }
         for (frag in BLOCKED_PATH_FRAGMENTS) {
-            if (path.contains(frag) && !host.contains("google.com")) {
+            if (path.contains(frag) && !host.endsWith("google.com") && !host.endsWith("googleapis.com")) {
                 return true
             }
         }

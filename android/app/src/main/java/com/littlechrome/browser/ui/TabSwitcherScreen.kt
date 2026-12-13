@@ -22,11 +22,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Eco
-import androidx.compose.material.icons.rounded.Public
-import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -83,7 +79,7 @@ fun TabSwitcherScreen(
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 shape = RoundedCornerShape(18.dp),
             ) {
-                Icon(Icons.Rounded.Shield, contentDescription = null, modifier = Modifier.size(16.dp))
+                Icon(LittleChromeIcons.Shield, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
                 Text("Инкогнито", fontSize = 12.sp)
             }
@@ -114,7 +110,7 @@ fun TabSwitcherScreen(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    imageVector = Icons.Rounded.Eco,
+                    imageVector = LittleChromeIcons.Eco,
                     contentDescription = null,
                     tint = colors.secondary,
                     modifier = Modifier.size(16.dp),
@@ -137,7 +133,7 @@ fun TabSwitcherScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
-                            Icons.Rounded.Bedtime,
+                            LittleChromeIcons.Bedtime,
                             contentDescription = null,
                             tint = colors.secondary,
                             modifier = Modifier.size(14.dp),
@@ -184,7 +180,7 @@ fun TabSwitcherScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
-                                imageVector = if (tab.isPrivate) Icons.Rounded.Shield else Icons.Rounded.Public,
+                                imageVector = if (tab.isPrivate) LittleChromeIcons.Shield else LittleChromeIcons.Public,
                                 contentDescription = null,
                                 tint = if (tab.isPrivate) colors.primary else colors.onSurfaceVariant,
                                 modifier = Modifier.size(16.dp),
@@ -253,7 +249,7 @@ fun TabSwitcherScreen(
                                     modifier = Modifier.size(26.dp),
                                 ) {
                                     Icon(
-                                        Icons.Rounded.Bedtime,
+                                        LittleChromeIcons.Bedtime,
                                         contentDescription = "Усыпить",
                                         tint = colors.secondary,
                                         modifier = Modifier.size(16.dp),

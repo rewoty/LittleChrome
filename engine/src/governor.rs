@@ -11,7 +11,7 @@
 //!   `QUOTA_LIMITS_HARDWS_MAX_ENABLE`!), Post-Purge Late Commit-Drop Catchup,
 //!   leaky-bucket `settle_ticks` и Thrash Circuit-Breaker (`45s -> 90s -> 180s -> 300s`).
 
-use crate::classifier::{enumerate_processes, ProcessRole};
+use crate::classifier::{enumerate_processes_cached, CachedPidMeta, ProcessRole};
 use crate::metrics::{read_process_memory, ProcessMemoryMetrics};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -28,40 +28,65 @@ pub const MEMORY_PRIORITY_BELOW_NORMAL: u32 = 4;
 pub const MEMORY_PRIORITY_NORMAL: u32 = 5;
 
 const MB: u64 = 1024 * 1024;
-pub const TIER1_THRESHOLD_BYTES: u64 = 1536 * 1024; // 1.5 MB
+pub const TIER1_THRESHOLD_BYTES: u64 = 384 * 1024; // 384 KB
 pub const TIER1_MAX_FAULTS_PER_SEC: f64 = 120.0;
-pub const TIER1_COOLDOWN_SECS: u64 = 9;
+pub const TIER1_COOLDOWN_SECS: u64 = 6;
 pub const TIER1_SPIKE_MIN_SECS: u64 = 3;
-pub const TIER1_SPIKE_GROWTH_BYTES: u64 = 6 * MB;
+pub const TIER1_SPIKE_GROWTH_BYTES: u64 = 4 * MB;
 pub const TIER1_SPIKE_MAX_FAULTS_PER_SEC: f64 = 60.0;
 
-pub const TIER2_GPU_THRESHOLD_BYTES: u64 = 10 * MB;
-pub const TIER2_GPU_MAX_FAULTS_PER_SEC: f64 = 250.0;
+pub const TIER2_GPU_THRESHOLD_BYTES: u64 = 8 * MB;
+pub const TIER2_GPU_SETTLE_DELTA_BYTES: u64 = 4 * MB;
+pub const TIER2_GPU_MAX_FAULTS_PER_SEC: f64 = 300.0;
 pub const TIER2_GPU_COOLDOWN_SECS: u64 = 45;
 pub const TIER2_SPIKE_MIN_SECS: u64 = 6;
-pub const TIER2_SPIKE_GROWTH_BYTES: u64 = 40 * MB;
-pub const TIER2_SPIKE_MIN_PRIV_WS_BYTES: u64 = 40 * MB;
-pub const TIER2_SPIKE_MAX_FAULTS_PER_SEC: f64 = 120.0;
+pub const TIER2_SPIKE_GROWTH_BYTES: u64 = 24 * MB;
+pub const TIER2_SPIKE_MIN_PRIV_WS_BYTES: u64 = 28 * MB;
+pub const TIER2_SPIKE_MAX_FAULTS_PER_SEC: f64 = 300.0;
+pub const TIER2_GPU_EMERGENCY_BYTES: u64 = 75 * MB;
 
-pub const TIER3_ACTIVE_TAB_THRESHOLD_BYTES: u64 = 105 * MB;
-pub const TIER3_PARENT_THRESHOLD_BYTES: u64 = 45 * MB;
-pub const TIER3_SETTLE_DELTA_BYTES: u64 = 10 * MB;
-pub const TIER3_MAX_FAULTS_PER_SEC: f64 = 400.0;
-pub const TIER3_INITIAL_COOLDOWN_SECS: u64 = 45;
-pub const TIER3_THRASH_FAULTS_PER_SEC: f64 = 1500.0;
+pub const EMERGENCY_MIN_SECS: u64 = 12;
+pub const EMERGENCY_MAX_FAULTS_PER_SEC: f64 = 700.0;
+pub const EMERGENCY_MAX_DELTA_BYTES: u64 = 16 * MB;
+
+pub const TIER3_ACTIVE_TAB_THRESHOLD_BYTES: u64 = 40 * MB;
+pub const TIER3_IDLE_TAB_THRESHOLD_BYTES: u64 = 18 * MB;
+pub const TIER3_IDLE_MAX_FAULTS_PER_SEC: f64 = 25.0;
+pub const TIER3_IDLE_MAX_DELTA_BYTES: u64 = 2 * MB;
+pub const TIER3_PARENT_THRESHOLD_BYTES: u64 = 24 * MB;
+pub const TIER3_SETTLE_DELTA_BYTES: u64 = 8 * MB;
+pub const TIER3_MAX_FAULTS_PER_SEC: f64 = 480.0;
+pub const TIER3_INITIAL_COOLDOWN_SECS: u64 = 30;
+pub const TIER3_THRASH_MIN_SECS: u64 = 6;
+pub const TIER3_THRASH_FAULTS_PER_SEC: f64 = 1800.0;
 pub const TIER3_THRASH_REBOUND_RATIO: f64 = 0.85;
-pub const TIER3_SPIKE_MIN_SECS: u64 = 9;
-pub const TIER3_SPIKE_GROWTH_BYTES: u64 = 80 * MB;
-pub const TIER3_SPIKE_MAX_DELTA_BYTES: u64 = 12 * MB;
-pub const TIER3_SPIKE_MAX_FAULTS_PER_SEC: f64 = 400.0;
+pub const TIER3_SPIKE_MIN_SECS: u64 = 12;
+pub const TIER3_SPIKE_GROWTH_BYTES: u64 = 75 * MB;
+pub const TIER3_SPIKE_ABOVE_BEFORE_BYTES: u64 = 30 * MB;
+pub const TIER3_SPIKE_MAX_DELTA_BYTES: u64 = 10 * MB;
+pub const TIER3_SPIKE_MAX_FAULTS_PER_SEC: f64 = 480.0;
+pub const TIER3_TAB_EMERGENCY_BYTES: u64 = 140 * MB;
+pub const TIER3_PARENT_EMERGENCY_BYTES: u64 = 65 * MB;
 
 pub const LATE_GC_MIN_SECS: u64 = 3;
-pub const LATE_GC_MAX_SECS: u64 = 10;
-pub const LATE_GC_DISARM_SECS: u64 = 12;
-pub const LATE_GC_COMMIT_DROP_BYTES: u64 = 8 * MB;
-pub const LATE_GC_MAX_FAULTS_PER_SEC: f64 = 300.0;
+pub const LATE_GC_MAX_SECS: u64 = 15;
+pub const LATE_GC_DISARM_SECS: u64 = 18;
+pub const LATE_GC_COMMIT_DROP_BYTES: u64 = 16 * MB;
+pub const LATE_GC_MAX_FAULTS_PER_SEC: f64 = 250.0;
+pub const LATE_GC_PARENT_ARM_MIN_BYTES: u64 = 45 * MB;
 
+pub const POST_LOAD_RECENT_TRIM_SECS: u64 = 10;
+pub const POST_LOAD_TAB_THRESHOLD_BYTES: u64 = 16 * MB;
+pub const POST_LOAD_PARENT_THRESHOLD_BYTES: u64 = 20 * MB;
+pub const POST_LOAD_GPU_THRESHOLD_BYTES: u64 = 8 * MB;
 pub const FOCUS_REGAIN_GRACE_SECS: u64 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurgeMode {
+    All,
+    Background,
+    PostLoad,
+}
 
 fn default_focused() -> bool {
     true
@@ -119,7 +144,8 @@ pub struct EngineMemorySnapshot {
     pub private_ws_bytes: u64,
     pub working_set_bytes: u64,
     pub commit_bytes: u64,
-    pub processes: Vec<ProcMemInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub processes: Option<Vec<ProcMemInfo>>,
 }
 
 impl EngineMemorySnapshot {
@@ -178,6 +204,13 @@ pub(crate) enum LateCatchupDecision {
     Disarm,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThrashCheckDecision {
+    Wait,
+    Backoff,
+    ResetNormal,
+}
+
 #[derive(Debug, Clone)]
 struct PidHistory {
     last_fault_count: u32,
@@ -226,13 +259,116 @@ struct GovernorState {
 }
 
 /// Вычисляет следующую ступень экспоненциального отката cooldown для Tier 3:
-/// `45s -> 90s -> 180s -> 300s`.
+/// `30s -> 60s -> 120s -> 240s`.
 pub(crate) fn next_thrash_cooldown_secs(current: u64) -> u64 {
     match current {
-        0..=44 => 45,
-        45..=89 => 90,
-        90..=179 => 180,
-        _ => 300,
+        0..=29 => 30,
+        30..=59 => 60,
+        60..=119 => 120,
+        _ => 240,
+    }
+}
+
+/// Оценка Thrash Circuit-Breaker для Tier 3 после недавнего trim:
+/// - в первые 0..5с после `K32EmptyWorkingSet` мягкие re-faults — это норма, поэтому
+///   проверка `faults_per_sec > 1800` активна ТОЛЬКО при `since_trim >= 6`;
+/// - при `since_trim >= 10` проверяется отскок `> 85%` от `ws_before`.
+pub(crate) fn evaluate_thrash_check(
+    since_trim_secs: u64,
+    faults_per_sec: f64,
+    ws_before: u64,
+    cur_priv_ws: u64,
+) -> ThrashCheckDecision {
+    if since_trim_secs >= TIER3_THRASH_MIN_SECS && faults_per_sec > TIER3_THRASH_FAULTS_PER_SEC {
+        return ThrashCheckDecision::Backoff;
+    }
+    if since_trim_secs >= 10 {
+        let rebound_limit = (ws_before as f64 * TIER3_THRASH_REBOUND_RATIO) as u64;
+        if cur_priv_ws > rebound_limit {
+            return ThrashCheckDecision::Backoff;
+        }
+        return ThrashCheckDecision::ResetNormal;
+    }
+    ThrashCheckDecision::Wait
+}
+
+/// Возвращает целевой порог Private WS для заданного уровня trim.
+pub(crate) fn tier_threshold_bytes(tier: TrimTier) -> u64 {
+    match tier {
+        TrimTier::Tier1Background => TIER1_THRESHOLD_BYTES,
+        TrimTier::Tier2Gpu => TIER2_GPU_THRESHOLD_BYTES,
+        TrimTier::Tier3ActiveTab => TIER3_ACTIVE_TAB_THRESHOLD_BYTES,
+        TrimTier::Tier3Parent => TIER3_PARENT_THRESHOLD_BYTES,
+        TrimTier::Protected => u64::MAX,
+    }
+}
+
+/// Порог Private WS для режима `PurgeMode::PostLoad` (компактнее для свежезагруженного about:home / SPA).
+pub(crate) fn post_load_threshold_bytes(tier: TrimTier) -> u64 {
+    match tier {
+        TrimTier::Tier1Background => TIER1_THRESHOLD_BYTES,
+        TrimTier::Tier2Gpu => POST_LOAD_GPU_THRESHOLD_BYTES,
+        TrimTier::Tier3ActiveTab => POST_LOAD_TAB_THRESHOLD_BYTES,
+        TrimTier::Tier3Parent => POST_LOAD_PARENT_THRESHOLD_BYTES,
+        TrimTier::Protected => u64::MAX,
+    }
+}
+
+/// Эффективный порог Tier 3 с учётом спокойной простаивающей вкладки (`about:home`):
+/// если у `Tier3ActiveTab` `faults < 25/s && delta_ws < 2 МБ`, порог снижается с 40 МБ до 18 МБ.
+pub(crate) fn effective_tier3_threshold(
+    tier: TrimTier,
+    delta_ws_bytes: u64,
+    faults_per_sec: f64,
+) -> u64 {
+    match tier {
+        TrimTier::Tier3ActiveTab
+            if faults_per_sec < TIER3_IDLE_MAX_FAULTS_PER_SEC
+                && delta_ws_bytes < TIER3_IDLE_MAX_DELTA_BYTES =>
+        {
+            TIER3_IDLE_TAB_THRESHOLD_BYTES
+        }
+        TrimTier::Tier3ActiveTab => TIER3_ACTIVE_TAB_THRESHOLD_BYTES,
+        TrimTier::Tier3Parent => TIER3_PARENT_THRESHOLD_BYTES,
+        _ => tier_threshold_bytes(tier),
+    }
+}
+
+/// Возвращает аварийный порог Private WS (для обхода cooldown при всплеске гидрации).
+pub(crate) fn tier_emergency_bytes(tier: TrimTier) -> u64 {
+    match tier {
+        TrimTier::Tier2Gpu => TIER2_GPU_EMERGENCY_BYTES,
+        TrimTier::Tier3ActiveTab => TIER3_TAB_EMERGENCY_BYTES,
+        TrimTier::Tier3Parent => TIER3_PARENT_EMERGENCY_BYTES,
+        TrimTier::Tier1Background | TrimTier::Protected => u64::MAX,
+    }
+}
+
+/// Определяет, нужно ли взводить одноразовый `late_gc_catchup` для процесса после trim.
+/// Взводим ТОЛЬКО для `Tab` и `Gpu` (и для `Parent`, только если он > 45 МБ).
+pub(crate) fn should_arm_late_gc(role: ProcessRole, priv_ws_bytes: u64) -> bool {
+    match role {
+        ProcessRole::Tab | ProcessRole::Gpu => true,
+        ProcessRole::Parent => priv_ws_bytes > LATE_GC_PARENT_ARM_MIN_BYTES,
+        _ => false,
+    }
+}
+
+/// Leaky-bucket обновление `settle_ticks` для Tier 2 GPU (`+1` в покое, `-1` при шуме, `0` ниже порога).
+pub(crate) fn update_tier2_settle_ticks(
+    cur_ticks: u32,
+    private_ws_bytes: u64,
+    delta_ws_bytes: u64,
+    faults_per_sec: f64,
+) -> u32 {
+    if private_ws_bytes <= TIER2_GPU_THRESHOLD_BYTES {
+        0
+    } else if delta_ws_bytes < TIER2_GPU_SETTLE_DELTA_BYTES
+        && faults_per_sec < TIER2_GPU_MAX_FAULTS_PER_SEC
+    {
+        cur_ticks.saturating_add(1)
+    } else {
+        cur_ticks.saturating_sub(1)
     }
 }
 
@@ -257,13 +393,16 @@ pub(crate) fn update_tier3_settle_ticks(
     }
 }
 
-/// Проверяет срабатывание одноразового Post-Purge Late Commit-Drop Catchup
-/// (когда асинхронный GC/CC в дочернем процессе завершился через 3–10с после purge и уронил commit > 8 МБ).
+/// Проверяет срабатывание одноразового Post-Purge / Post-Tier3 Late Commit-Drop Catchup
+/// (когда асинхронный GC/CC завершился через 3–15с после trim, уронил commit > 16 МБ,
+/// а текущий Private WS всё ещё выше порога своего уровня).
 pub(crate) fn evaluate_late_gc_catchup(
     armed: bool,
     since_trim_secs: Option<u64>,
     commit_at_trim: Option<u64>,
     cur_commit_bytes: u64,
+    cur_priv_ws: u64,
+    threshold_bytes: u64,
     faults_per_sec: f64,
 ) -> LateCatchupDecision {
     if !armed {
@@ -277,7 +416,8 @@ pub(crate) fn evaluate_late_gc_catchup(
     }
     if (LATE_GC_MIN_SECS..=LATE_GC_MAX_SECS).contains(&since) {
         if let Some(prev_commit) = commit_at_trim {
-            if prev_commit.saturating_sub(cur_commit_bytes) > LATE_GC_COMMIT_DROP_BYTES
+            if cur_priv_ws > threshold_bytes
+                && prev_commit.saturating_sub(cur_commit_bytes) > LATE_GC_COMMIT_DROP_BYTES
                 && faults_per_sec < LATE_GC_MAX_FAULTS_PER_SEC
             {
                 return LateCatchupDecision::Trigger;
@@ -294,7 +434,7 @@ pub(crate) fn is_in_focus_grace(last_focus_gain_at: Option<Instant>, now: Instan
     })
 }
 
-/// Решение о мягком trim для Tier 1 (обычный 9с cooldown ИЛИ рост-спайк bypass >= 3с и +6 МБ).
+/// Решение о мягком trim для Tier 1 (обычный 6с cooldown ИЛИ рост-спайк bypass >= 3с и +4 МБ).
 pub(crate) fn should_trim_tier1(
     cur_priv_ws: u64,
     faults_per_sec: f64,
@@ -313,10 +453,15 @@ pub(crate) fn should_trim_tier1(
     spike_bypass
 }
 
-/// Решение о мягком trim для Tier 2 GPU (45с cooldown ИЛИ пост-гидрационный спайк >= 6с и +40 МБ).
+/// Решение о мягком trim для Tier 2 GPU:
+/// - обычный режим: > 8 МБ, 45с cooldown, 2 стабильных тика (leaky-bucket), faults < 300/с;
+/// - спайк-обход: >= 6с, +24 МБ после trim, > 28 МБ, faults < 300/с;
+/// - аварийный обход: > 75 МБ, delta < 16 МБ, faults < 700/с, >= 12с с прошлого trim.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn should_trim_tier2(
     focus_grace: bool,
     cur_priv_ws: u64,
+    delta_ws_bytes: u64,
     faults_per_sec: f64,
     settle_ticks: u32,
     since_trim_secs: Option<u64>,
@@ -327,7 +472,7 @@ pub(crate) fn should_trim_tier2(
     }
     let normal_ok = cur_priv_ws > TIER2_GPU_THRESHOLD_BYTES
         && faults_per_sec < TIER2_GPU_MAX_FAULTS_PER_SEC
-        && settle_ticks >= 1
+        && settle_ticks >= 2
         && since_trim_secs.map_or(true, |s| s >= TIER2_GPU_COOLDOWN_SECS);
     if normal_ok {
         return true;
@@ -336,21 +481,34 @@ pub(crate) fn should_trim_tier2(
         && ws_after_trim.map_or(false, |w| cur_priv_ws > w.saturating_add(TIER2_SPIKE_GROWTH_BYTES))
         && cur_priv_ws > TIER2_SPIKE_MIN_PRIV_WS_BYTES
         && faults_per_sec < TIER2_SPIKE_MAX_FAULTS_PER_SEC;
-    spike_bypass
+    if spike_bypass {
+        return true;
+    }
+    let emergency_ok = cur_priv_ws > TIER2_GPU_EMERGENCY_BYTES
+        && delta_ws_bytes < EMERGENCY_MAX_DELTA_BYTES
+        && faults_per_sec < EMERGENCY_MAX_FAULTS_PER_SEC
+        && since_trim_secs.map_or(true, |s| s >= EMERGENCY_MIN_SECS);
+    emergency_ok
 }
 
-/// Решение о мягком trim для Tier 3 (сохраняет Thrash Circuit-Breaker 45..300с для обычных отскоков,
-/// но обходит cooldown для свежего пост-гидрационного скачка > +80 МБ через >= 9с).
+/// Решение о мягком trim для Tier 3:
+/// - сохраняет Thrash Circuit-Breaker (45 -> 90 -> 180 -> 300с) для обычных отскоков;
+/// - `spike_bypass` обязан превышать `ws_before_trim + 30 МБ` ИЛИ `emergency_bytes`, чтобы
+///   обычный отскок после trim никогда не обходил Thrash Circuit-Breaker;
+/// - `emergency_ok` (> 140 МБ для Tab / > 65 МБ для Parent, delta < 16 МБ, faults < 700/с, >= 12с)
+///   гарантированно сбивает всплески гидрации (например 500 МБ на Spotify).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn should_trim_tier3(
     focus_grace: bool,
     cur_priv_ws: u64,
     threshold_bytes: u64,
+    emergency_bytes: u64,
     delta_ws_bytes: u64,
     faults_per_sec: f64,
     settle_ticks: u32,
     since_trim_secs: Option<u64>,
     eff_cooldown_secs: u64,
+    ws_before_trim: Option<u64>,
     ws_after_trim: Option<u64>,
 ) -> bool {
     if focus_grace {
@@ -362,12 +520,24 @@ pub(crate) fn should_trim_tier3(
     if normal_ok {
         return true;
     }
+    let exceeds_before_or_emergency = cur_priv_ws > emergency_bytes
+        || ws_before_trim.map_or(true, |wb| {
+            cur_priv_ws > wb.saturating_add(TIER3_SPIKE_ABOVE_BEFORE_BYTES)
+        });
     let spike_bypass = since_trim_secs.map_or(false, |s| s >= TIER3_SPIKE_MIN_SECS)
         && ws_after_trim.map_or(false, |w| cur_priv_ws > w.saturating_add(TIER3_SPIKE_GROWTH_BYTES))
+        && exceeds_before_or_emergency
         && delta_ws_bytes < TIER3_SPIKE_MAX_DELTA_BYTES
         && faults_per_sec < TIER3_SPIKE_MAX_FAULTS_PER_SEC
         && settle_ticks >= 1;
-    spike_bypass
+    if spike_bypass {
+        return true;
+    }
+    let emergency_ok = cur_priv_ws > emergency_bytes
+        && delta_ws_bytes < EMERGENCY_MAX_DELTA_BYTES
+        && faults_per_sec < EMERGENCY_MAX_FAULTS_PER_SEC
+        && since_trim_secs.map_or(true, |s| s >= EMERGENCY_MIN_SECS);
+    emergency_ok
 }
 
 /// Определяет политику памяти, EcoQoS и уровень адаптивного trim по роли и контексту браузера.
@@ -422,9 +592,9 @@ pub(crate) fn resolve_policy(
         },
         ProcessRole::Parent => ProcessPolicy {
             mem_priority: if ctx.focused {
-                MEMORY_PRIORITY_NORMAL
-            } else {
                 MEMORY_PRIORITY_BELOW_NORMAL
+            } else {
+                MEMORY_PRIORITY_MEDIUM
             },
             eco_qos: false,
             tier: TrimTier::Tier3Parent,
@@ -440,6 +610,7 @@ pub(crate) fn resolve_policy(
 #[derive(Clone)]
 pub struct MemoryGovernor {
     state: Arc<Mutex<GovernorState>>,
+    pid_cache: Arc<Mutex<HashMap<u32, CachedPidMeta>>>,
 }
 
 impl Default for MemoryGovernor {
@@ -456,6 +627,16 @@ impl MemoryGovernor {
                 last_focus_gain_at: None,
                 history: HashMap::new(),
             })),
+            pid_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn enumerate_cached(&self, ctx: &BrowserContext) -> Vec<crate::classifier::ClassifiedProcess> {
+        if let Ok(mut cache) = self.pid_cache.lock() {
+            enumerate_processes_cached(ctx.parent_pid, &ctx.extension_pids, &mut cache)
+        } else {
+            let mut tmp = HashMap::new();
+            enumerate_processes_cached(ctx.parent_pid, &ctx.extension_pids, &mut tmp)
         }
     }
 
@@ -506,6 +687,15 @@ impl MemoryGovernor {
 
     /// Точное чтение памяти дерева процессов Gecko (PrivateWorkingSetSize = Windows Task Manager RAM).
     pub fn scan_memory(&self) -> EngineMemorySnapshot {
+        self.scan_memory_opts(true)
+    }
+
+    /// Облегчённое чтение суммарной памяти без массива `processes` (для 5с опроса кнопки на панели).
+    pub fn scan_memory_summary(&self) -> EngineMemorySnapshot {
+        self.scan_memory_opts(false)
+    }
+
+    fn scan_memory_opts(&self, include_processes: bool) -> EngineMemorySnapshot {
         #[cfg(not(target_os = "windows"))]
         {
             return EngineMemorySnapshot {
@@ -515,26 +705,38 @@ impl MemoryGovernor {
                 private_ws_bytes: 0,
                 working_set_bytes: 0,
                 commit_bytes: 0,
-                processes: Vec::new(),
+                processes: if include_processes {
+                    Some(Vec::new())
+                } else {
+                    None
+                },
             };
         }
 
         #[cfg(target_os = "windows")]
         {
             let ctx = self.context_snapshot();
-            let classified = enumerate_processes(ctx.parent_pid, &ctx.extension_pids);
-            let faults_map: HashMap<u32, f64> = self
-                .state
-                .lock()
-                .map(|g| {
-                    g.history
-                        .iter()
-                        .map(|(&pid, h)| (pid, h.faults_per_sec))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let classified = self.enumerate_cached(&ctx);
+            let faults_map: HashMap<u32, f64> = if include_processes {
+                self.state
+                    .lock()
+                    .map(|g| {
+                        g.history
+                            .iter()
+                            .map(|(&pid, h)| (pid, h.faults_per_sec))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
 
-            let mut procs = Vec::new();
+            let mut procs = if include_processes {
+                Some(Vec::with_capacity(classified.len()))
+            } else {
+                None
+            };
+            let mut proc_count = 0usize;
             let mut total_priv_ws = 0u64;
             let mut total_ws = 0u64;
             let mut total_commit = 0u64;
@@ -544,29 +746,32 @@ impl MemoryGovernor {
                     continue;
                 }
                 if let Some(m) = read_process_memory(cp.pid) {
+                    proc_count += 1;
                     total_priv_ws = total_priv_ws.saturating_add(m.private_ws_bytes);
                     total_ws = total_ws.saturating_add(m.working_set_bytes);
                     total_commit = total_commit.saturating_add(m.commit_bytes);
-                    let fps = faults_map.get(&cp.pid).copied().unwrap_or(0.0);
-                    procs.push(ProcMemInfo {
-                        pid: cp.pid,
-                        ppid: cp.ppid,
-                        role: cp.role,
-                        sub_role: cp.sub_role,
-                        is_parent: cp.role == ProcessRole::Parent,
-                        private_ws_bytes: m.private_ws_bytes,
-                        ws_bytes: m.working_set_bytes,
-                        commit_bytes: m.commit_bytes,
-                        page_fault_count: m.page_fault_count,
-                        faults_per_sec: (fps * 10.0).round() / 10.0,
-                    });
+                    if let Some(ref mut list) = procs {
+                        let fps = faults_map.get(&cp.pid).copied().unwrap_or(0.0);
+                        list.push(ProcMemInfo {
+                            pid: cp.pid,
+                            ppid: cp.ppid,
+                            role: cp.role,
+                            sub_role: cp.sub_role,
+                            is_parent: cp.role == ProcessRole::Parent,
+                            private_ws_bytes: m.private_ws_bytes,
+                            ws_bytes: m.working_set_bytes,
+                            commit_bytes: m.commit_bytes,
+                            page_fault_count: m.page_fault_count,
+                            faults_per_sec: (fps * 10.0).round() / 10.0,
+                        });
+                    }
                 }
             }
 
             EngineMemorySnapshot {
                 ok: true,
                 engine: ENGINE_NAME,
-                process_count: procs.len(),
+                process_count: proc_count,
                 private_ws_bytes: total_priv_ws,
                 working_set_bytes: total_ws,
                 commit_bytes: total_commit,
@@ -593,7 +798,7 @@ impl MemoryGovernor {
                 return report;
             }
 
-            let classified = enumerate_processes(ctx.parent_pid, &ctx.extension_pids);
+            let classified = self.enumerate_cached(&ctx);
             let now = Instant::now();
             let alive_pids: HashSet<u32> = classified.iter().map(|c| c.pid).collect();
 
@@ -639,25 +844,27 @@ impl MemoryGovernor {
                     hist.sample_count = hist.sample_count.saturating_add(1);
                 }
 
-                // Проверка Thrash Circuit-Breaker для Tier 3 после недавнего trim
+                // Проверка Thrash Circuit-Breaker для Tier 3 после недавнего trim (высокие faults только при since_trim >= 6с!)
                 if hist.pending_thrash_check {
                     if let (Some(trim_at), Some(ws_before)) = (hist.last_trim_at, hist.ws_before_trim)
                     {
                         let since_trim = now.duration_since(trim_at).as_secs();
-                        if hist.faults_per_sec > TIER3_THRASH_FAULTS_PER_SEC {
-                            hist.cooldown_secs = next_thrash_cooldown_secs(hist.cooldown_secs);
-                            hist.pending_thrash_check = false;
-                            report.thrash_backoffs += 1;
-                        } else if since_trim >= 10 {
-                            let rebound_limit =
-                                (ws_before as f64 * TIER3_THRASH_REBOUND_RATIO) as u64;
-                            if metrics.private_ws_bytes > rebound_limit {
+                        match evaluate_thrash_check(
+                            since_trim,
+                            hist.faults_per_sec,
+                            ws_before,
+                            metrics.private_ws_bytes,
+                        ) {
+                            ThrashCheckDecision::Backoff => {
                                 hist.cooldown_secs = next_thrash_cooldown_secs(hist.cooldown_secs);
+                                hist.pending_thrash_check = false;
                                 report.thrash_backoffs += 1;
-                            } else {
-                                hist.cooldown_secs = TIER3_INITIAL_COOLDOWN_SECS;
                             }
-                            hist.pending_thrash_check = false;
+                            ThrashCheckDecision::ResetNormal => {
+                                hist.cooldown_secs = TIER3_INITIAL_COOLDOWN_SECS;
+                                hist.pending_thrash_check = false;
+                            }
+                            ThrashCheckDecision::Wait => {}
                         }
                     } else {
                         hist.pending_thrash_check = false;
@@ -667,27 +874,32 @@ impl MemoryGovernor {
                 let need_mem_prio = hist.applied_mem_priority != Some(policy.mem_priority);
                 let need_eco_qos = hist.applied_eco_qos != Some(policy.eco_qos);
 
-                // Post-Purge Late Commit-Drop Catchup (догоняющий trim после позднего GC/CC)
+                // Post-Purge / Post-Tier3 Late Commit-Drop Catchup (догоняющий trim после позднего GC/CC)
                 let mut do_trim = false;
                 let since_trim_secs = hist.last_trim_at.map(|t| now.duration_since(t).as_secs());
-                match evaluate_late_gc_catchup(
-                    hist.late_gc_catchup_armed,
-                    since_trim_secs,
-                    hist.commit_at_trim,
-                    metrics.commit_bytes,
-                    hist.faults_per_sec,
-                ) {
-                    LateCatchupDecision::Trigger => {
-                        do_trim = true;
-                        hist.late_gc_catchup_armed = false;
-                        hist.last_trim_at = Some(now);
-                        hist.commit_at_trim = Some(metrics.commit_bytes);
-                        report.trimmed_late_catchup += 1;
+                if !focus_grace {
+                    let threshold = tier_threshold_bytes(policy.tier);
+                    match evaluate_late_gc_catchup(
+                        hist.late_gc_catchup_armed,
+                        since_trim_secs,
+                        hist.commit_at_trim,
+                        metrics.commit_bytes,
+                        metrics.private_ws_bytes,
+                        threshold,
+                        hist.faults_per_sec,
+                    ) {
+                        LateCatchupDecision::Trigger => {
+                            do_trim = true;
+                            hist.late_gc_catchup_armed = false;
+                            hist.last_trim_at = Some(now);
+                            hist.commit_at_trim = Some(metrics.commit_bytes);
+                            report.trimmed_late_catchup += 1;
+                        }
+                        LateCatchupDecision::Disarm => {
+                            hist.late_gc_catchup_armed = false;
+                        }
+                        LateCatchupDecision::Wait => {}
                     }
-                    LateCatchupDecision::Disarm => {
-                        hist.late_gc_catchup_armed = false;
-                    }
-                    LateCatchupDecision::Wait => {}
                 }
 
                 // Принимаем решение о мягком trim по уровням (Tier 1 / Tier 2 / Tier 3)
@@ -707,22 +919,26 @@ impl MemoryGovernor {
                             }
                         }
                         TrimTier::Tier2Gpu => {
-                            if metrics.private_ws_bytes > TIER2_GPU_THRESHOLD_BYTES
-                                && hist.faults_per_sec < TIER2_GPU_MAX_FAULTS_PER_SEC
-                            {
-                                hist.settle_ticks = hist.settle_ticks.saturating_add(1);
-                            } else {
-                                hist.settle_ticks = 0;
-                            }
+                            hist.settle_ticks = update_tier2_settle_ticks(
+                                hist.settle_ticks,
+                                metrics.private_ws_bytes,
+                                delta_ws,
+                                hist.faults_per_sec,
+                            );
                             if should_trim_tier2(
                                 focus_grace,
                                 metrics.private_ws_bytes,
+                                delta_ws,
                                 hist.faults_per_sec,
                                 hist.settle_ticks,
                                 since_trim_secs,
                                 hist.ws_after_trim,
                             ) {
                                 do_trim = true;
+                                hist.ws_before_trim = Some(metrics.private_ws_bytes);
+                                hist.commit_at_trim = Some(metrics.commit_bytes);
+                                hist.late_gc_catchup_armed =
+                                    should_arm_late_gc(cp.role, metrics.private_ws_bytes);
                                 hist.last_trim_at = Some(now);
                                 hist.cooldown_secs = TIER2_GPU_COOLDOWN_SECS;
                                 hist.settle_ticks = 0;
@@ -730,11 +946,12 @@ impl MemoryGovernor {
                             }
                         }
                         TrimTier::Tier3ActiveTab | TrimTier::Tier3Parent => {
-                            let threshold = if policy.tier == TrimTier::Tier3ActiveTab {
-                                TIER3_ACTIVE_TAB_THRESHOLD_BYTES
-                            } else {
-                                TIER3_PARENT_THRESHOLD_BYTES
-                            };
+                            let threshold = effective_tier3_threshold(
+                                policy.tier,
+                                delta_ws,
+                                hist.faults_per_sec,
+                            );
+                            let emergency = tier_emergency_bytes(policy.tier);
                             hist.settle_ticks = update_tier3_settle_ticks(
                                 hist.settle_ticks,
                                 metrics.private_ws_bytes,
@@ -751,15 +968,20 @@ impl MemoryGovernor {
                                 focus_grace,
                                 metrics.private_ws_bytes,
                                 threshold,
+                                emergency,
                                 delta_ws,
                                 hist.faults_per_sec,
                                 hist.settle_ticks,
                                 since_trim_secs,
                                 eff_cooldown,
+                                hist.ws_before_trim,
                                 hist.ws_after_trim,
                             ) {
                                 do_trim = true;
                                 hist.ws_before_trim = Some(metrics.private_ws_bytes);
+                                hist.commit_at_trim = Some(metrics.commit_bytes);
+                                hist.late_gc_catchup_armed =
+                                    should_arm_late_gc(cp.role, metrics.private_ws_bytes);
                                 hist.last_trim_at = Some(now);
                                 if hist.cooldown_secs == 0 {
                                     hist.cooldown_secs = TIER3_INITIAL_COOLDOWN_SECS;
@@ -835,6 +1057,9 @@ impl MemoryGovernor {
                                 h.last_private_ws = m_after.private_ws_bytes;
                                 h.last_fault_count = m_after.page_fault_count;
                                 h.last_sample_at = Instant::now();
+                                if h.late_gc_catchup_armed {
+                                    h.commit_at_trim = Some(m_after.commit_bytes);
+                                }
                             }
                         }
                     }
@@ -848,12 +1073,25 @@ impl MemoryGovernor {
         }
     }
 
-    /// Явная очистка памяти (для кнопки Memory Saver, post-load shed и автоочистки).
-    /// После trim взводит `late_gc_catchup_armed` для дочерних процессов на случай позднего падения commit.
+    /// Явная очистка памяти (совместимая обёртка над `purge_with_mode`).
     pub fn purge(&self, include_all: bool, exclude_pids: &[u32]) -> EnginePurgeResult {
+        let mode = if include_all {
+            PurgeMode::All
+        } else {
+            PurgeMode::Background
+        };
+        self.purge_with_mode(mode, exclude_pids)
+    }
+
+    /// Явная очистка памяти с поддержкой режимов `All`, `Background` и `PostLoad`:
+    /// - В режиме `PostLoad` сжимает только процессы выше своего порога, пропуская Tier 2/3,
+    ///   которые сжимались < 15с назад (кроме превышения аварийного порога).
+    /// - Записывает `ws_before_trim` и `pending_thrash_check` для Tier 3, а `late_gc_catchup`
+    ///   взводит только для `Tab` / `Gpu` (и `Parent > 45 МБ`).
+    pub fn purge_with_mode(&self, mode: PurgeMode, exclude_pids: &[u32]) -> EnginePurgeResult {
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (include_all, exclude_pids);
+            let _ = (mode, exclude_pids);
             return EnginePurgeResult {
                 ok: false,
                 engine: ENGINE_NAME,
@@ -871,9 +1109,27 @@ impl MemoryGovernor {
         #[cfg(target_os = "windows")]
         {
             let ctx = self.context_snapshot();
-            let classified = enumerate_processes(ctx.parent_pid, &ctx.extension_pids);
+            let classified = self.enumerate_cached(&ctx);
             let excluded: HashSet<u32> = exclude_pids.iter().copied().collect();
             let now = Instant::now();
+
+            // Снимок времён последнего trim для координации режима `PostLoad` с 3с тиком губернатора
+            let recent_trim_map: HashMap<u32, u64> = if mode == PurgeMode::PostLoad {
+                self.state
+                    .lock()
+                    .map(|g| {
+                        g.history
+                            .iter()
+                            .filter_map(|(&pid, h)| {
+                                h.last_trim_at
+                                    .map(|t| (pid, now.duration_since(t).as_secs()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
 
             let mut before_priv_ws = 0u64;
             let mut after_priv_ws = 0u64;
@@ -881,8 +1137,15 @@ impl MemoryGovernor {
             let mut after_ws = 0u64;
             let mut trimmed = 0usize;
             let mut prioritized = 0usize;
-            let mut catchup_records: Vec<(u32, ProcessMemoryMetrics, ProcessPolicy, bool, bool)> =
-                Vec::new();
+            let mut catchup_records: Vec<(
+                u32,
+                ProcessRole,
+                ProcessMemoryMetrics,
+                ProcessMemoryMetrics,
+                ProcessPolicy,
+                bool,
+                bool,
+            )> = Vec::new();
 
             for cp in classified {
                 let policy = resolve_policy(cp.pid, cp.role, &ctx);
@@ -907,8 +1170,35 @@ impl MemoryGovernor {
                 before_priv_ws = before_priv_ws.saturating_add(m_before.private_ws_bytes);
                 before_ws = before_ws.saturating_add(m_before.working_set_bytes);
 
-                // В режиме "background" не трогаем Parent и GMP (Widevine DRM)
-                if !include_all && matches!(cp.role, ProcessRole::Parent | ProcessRole::Gmp) {
+                let skip_trim = match mode {
+                    PurgeMode::All => matches!(cp.role, ProcessRole::Gmp),
+                    PurgeMode::Background => {
+                        matches!(cp.role, ProcessRole::Parent | ProcessRole::Gmp)
+                    }
+                    PurgeMode::PostLoad => {
+                        if policy.tier == TrimTier::Protected {
+                            true
+                        } else {
+                            let threshold = post_load_threshold_bytes(policy.tier);
+                            let emergency = tier_emergency_bytes(policy.tier);
+                            let above_threshold = m_before.private_ws_bytes > threshold;
+                            let is_tier2_or_3 = matches!(
+                                policy.tier,
+                                TrimTier::Tier2Gpu
+                                    | TrimTier::Tier3ActiveTab
+                                    | TrimTier::Tier3Parent
+                            );
+                            let recently_trimmed = is_tier2_or_3
+                                && recent_trim_map
+                                    .get(&cp.pid)
+                                    .map_or(false, |&s| s < POST_LOAD_RECENT_TRIM_SECS)
+                                && m_before.private_ws_bytes <= emergency;
+                            !above_threshold || recently_trimmed
+                        }
+                    }
+                };
+
+                if skip_trim {
                     after_priv_ws = after_priv_ws.saturating_add(m_before.private_ws_bytes);
                     after_ws = after_ws.saturating_add(m_before.working_set_bytes);
                     continue;
@@ -934,21 +1224,40 @@ impl MemoryGovernor {
                 after_ws = after_ws.saturating_add(m_after.working_set_bytes);
 
                 if ok_trim && !matches!(cp.role, ProcessRole::Gmp) {
-                    catchup_records.push((cp.pid, m_after, policy, ok_prio, ok_eco));
+                    catchup_records.push((
+                        cp.pid,
+                        cp.role,
+                        m_before,
+                        m_after,
+                        policy,
+                        ok_prio,
+                        ok_eco,
+                    ));
                 }
             }
 
             if !catchup_records.is_empty() {
                 if let Ok(mut guard) = self.state.lock() {
-                    for (pid, m_after, policy, ok_prio, ok_eco) in catchup_records {
+                    for (pid, role, m_before, m_after, policy, ok_prio, ok_eco) in catchup_records {
                         let hist = guard
                             .history
                             .entry(pid)
                             .or_insert_with(|| PidHistory::new(now, m_after));
                         hist.last_trim_at = Some(now);
+                        hist.ws_before_trim = Some(m_before.private_ws_bytes);
                         hist.ws_after_trim = Some(m_after.private_ws_bytes);
                         hist.commit_at_trim = Some(m_after.commit_bytes);
-                        hist.late_gc_catchup_armed = true;
+                        hist.late_gc_catchup_armed =
+                            should_arm_late_gc(role, m_after.private_ws_bytes);
+                        let is_tier3 = matches!(
+                            policy.tier,
+                            TrimTier::Tier3ActiveTab | TrimTier::Tier3Parent
+                        );
+                        hist.pending_thrash_check = is_tier3 && mode != PurgeMode::PostLoad;
+                        if is_tier3 && hist.cooldown_secs == 0 {
+                            hist.cooldown_secs = TIER3_INITIAL_COOLDOWN_SECS;
+                        }
+                        hist.settle_ticks = 0;
                         hist.last_private_ws = m_after.private_ws_bytes;
                         hist.last_fault_count = m_after.page_fault_count;
                         hist.last_sample_at = now;
@@ -962,7 +1271,7 @@ impl MemoryGovernor {
                 }
             }
 
-            win_os::trim_current_process_now();
+            let _ = win_os::trim_current_process_now();
 
             EnginePurgeResult {
                 ok: true,
@@ -980,11 +1289,25 @@ impl MemoryGovernor {
     }
 }
 
+/// Мягко сжимает Working Set текущего процесса (`K32EmptyWorkingSet` / `SetProcessWorkingSetSizeEx(..., flags=0)`)
+/// и выставляет `MEMORY_PRIORITY_VERY_LOW` + EcoQoS. Никогда не ставит жёсткие квоты памяти.
+pub fn trim_current_process_working_set() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_os::trim_current_process_now()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win_os {
     use super::{MEMORY_PRIORITY_VERY_LOW, TIER1_THRESHOLD_BYTES};
     use crate::metrics::read_process_memory_by_handle;
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const PROCESS_SET_QUOTA: u32 = 0x0100;
     const PROCESS_SET_INFORMATION: u32 = 0x0200;
@@ -996,6 +1319,8 @@ mod win_os {
 
     const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
     const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+    static SELF_LOW_PRIO_APPLIED: AtomicBool = AtomicBool::new(false);
 
     #[repr(C)]
     struct MemoryPriorityInformation {
@@ -1015,7 +1340,12 @@ mod win_os {
         fn GetCurrentProcess() -> *mut c_void;
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn K32EmptyWorkingSet(h_proc: *mut c_void) -> i32;
-        fn SetProcessWorkingSetSize(h_proc: *mut c_void, min_size: usize, max_size: usize) -> i32;
+        fn SetProcessWorkingSetSizeEx(
+            h_proc: *mut c_void,
+            min_size: usize,
+            max_size: usize,
+            flags: u32,
+        ) -> i32;
         fn SetProcessInformation(
             h_proc: *mut c_void,
             info_class: i32,
@@ -1054,12 +1384,19 @@ mod win_os {
         ) != 0
     }
 
-    /// Мягкий сброс неактивных страниц Working Set (БЕЗ QUOTA_LIMITS_HARDWS_MAX_ENABLE!).
+    /// Мягкий сброс неактивных страниц Working Set (БЕЗ QUOTA_LIMITS_HARDWS_MAX_ENABLE — `flags = 0`!).
     unsafe fn empty_ws_soft(h: *mut c_void) -> bool {
         if K32EmptyWorkingSet(h) != 0 {
             true
         } else {
-            SetProcessWorkingSetSize(h, usize::MAX, usize::MAX) != 0
+            SetProcessWorkingSetSizeEx(h, usize::MAX, usize::MAX, 0) != 0
+        }
+    }
+
+    unsafe fn ensure_self_low_priority(cur: *mut c_void) {
+        if !SELF_LOW_PRIO_APPLIED.swap(true, Ordering::Relaxed) {
+            let _ = set_mem_priority(cur, MEMORY_PRIORITY_VERY_LOW);
+            let _ = set_eco_qos(cur, true);
         }
     }
 
@@ -1098,8 +1435,7 @@ mod win_os {
     pub(crate) fn keep_current_process_lean() {
         unsafe {
             let cur = GetCurrentProcess();
-            let _ = set_mem_priority(cur, MEMORY_PRIORITY_VERY_LOW);
-            let _ = set_eco_qos(cur, true);
+            ensure_self_low_priority(cur);
             if let Some(m) = read_process_memory_by_handle(cur) {
                 if m.private_ws_bytes > TIER1_THRESHOLD_BYTES {
                     let _ = empty_ws_soft(cur);
@@ -1108,12 +1444,11 @@ mod win_os {
         }
     }
 
-    pub(crate) fn trim_current_process_now() {
+    pub(crate) fn trim_current_process_now() -> bool {
         unsafe {
             let cur = GetCurrentProcess();
-            let _ = set_mem_priority(cur, MEMORY_PRIORITY_VERY_LOW);
-            let _ = set_eco_qos(cur, true);
-            let _ = empty_ws_soft(cur);
+            ensure_self_low_priority(cur);
+            empty_ws_soft(cur)
         }
     }
 }
@@ -1130,179 +1465,281 @@ mod tests {
         assert_eq!(MEMORY_PRIORITY_BELOW_NORMAL, 4);
         assert_eq!(MEMORY_PRIORITY_NORMAL, 5);
 
-        assert_eq!(TIER1_THRESHOLD_BYTES, 1536 * 1024);
-        assert_eq!(TIER1_COOLDOWN_SECS, 9);
-        assert_eq!(TIER2_GPU_THRESHOLD_BYTES, 10 * MB);
+        assert_eq!(TIER1_THRESHOLD_BYTES, 384 * 1024);
+        assert_eq!(TIER1_COOLDOWN_SECS, 6);
+        assert_eq!(TIER2_GPU_THRESHOLD_BYTES, 8 * MB);
         assert_eq!(TIER2_GPU_COOLDOWN_SECS, 45);
-        assert_eq!(TIER3_ACTIVE_TAB_THRESHOLD_BYTES, 105 * MB);
-        assert_eq!(TIER3_PARENT_THRESHOLD_BYTES, 45 * MB);
+        assert_eq!(TIER2_GPU_EMERGENCY_BYTES, 75 * MB);
+        assert_eq!(TIER3_ACTIVE_TAB_THRESHOLD_BYTES, 40 * MB);
+        assert_eq!(TIER3_IDLE_TAB_THRESHOLD_BYTES, 18 * MB);
+        assert_eq!(TIER3_PARENT_THRESHOLD_BYTES, 24 * MB);
+        assert_eq!(TIER3_TAB_EMERGENCY_BYTES, 140 * MB);
+        assert_eq!(TIER3_PARENT_EMERGENCY_BYTES, 65 * MB);
+        assert_eq!(LATE_GC_COMMIT_DROP_BYTES, 16 * MB);
+        assert_eq!(POST_LOAD_RECENT_TRIM_SECS, 10);
+        assert_eq!(post_load_threshold_bytes(TrimTier::Tier3ActiveTab), 16 * MB);
+        assert_eq!(post_load_threshold_bytes(TrimTier::Tier3Parent), 20 * MB);
+        assert_eq!(post_load_threshold_bytes(TrimTier::Tier2Gpu), 8 * MB);
     }
 
     #[test]
-    fn test_growth_spike_cooldown_bypass_all_tiers() {
-        // Tier 1: normal cooldown 9s; bypass at >= 3s if growth > 6 MB and faults < 60/s
-        assert!(!should_trim_tier1(5 * MB, 20.0, Some(5), Some(1 * MB))); // growth 4 MB <= 6 MB, still in 9s cooldown
-        assert!(should_trim_tier1(5 * MB, 20.0, Some(9), Some(1 * MB))); // 9s elapsed -> normal trim
-        assert!(should_trim_tier1(8 * MB, 30.0, Some(3), Some(1 * MB))); // +7 MB > 6 MB at 3s -> bypass!
-        assert!(!should_trim_tier1(8 * MB, 75.0, Some(3), Some(1 * MB))); // faults >= 60 -> no bypass
-        assert!(!should_trim_tier1(8 * MB, 30.0, Some(2), Some(1 * MB))); // < 3s -> no bypass
+    fn test_growth_spike_cooldown_bypass_and_emergency_all_tiers() {
+        // Tier 1: normal cooldown 6s, threshold 384 KB; bypass at >= 3s if growth > 4 MB and faults < 60/s
+        assert!(should_trim_tier1(850 * 1024, 15.0, None, None));
+        assert!(!should_trim_tier1(4 * MB, 20.0, Some(4), Some(1 * MB)));
+        assert!(should_trim_tier1(4 * MB, 20.0, Some(6), Some(1 * MB)));
+        assert!(should_trim_tier1(6 * MB, 30.0, Some(3), Some(1 * MB)));
+        assert!(!should_trim_tier1(6 * MB, 75.0, Some(3), Some(1 * MB)));
+        assert!(!should_trim_tier1(6 * MB, 30.0, Some(2), Some(1 * MB)));
 
-        // Tier 2 (GPU): normal cooldown 45s; bypass at >= 6s if growth > 40 MB, priv > 40 MB, faults < 120/s, !focus_grace
-        assert!(!should_trim_tier2(false, 25 * MB, 40.0, 1, Some(10), Some(10 * MB))); // +15 MB, still in 45s cooldown
-        assert!(should_trim_tier2(false, 25 * MB, 40.0, 1, Some(45), Some(10 * MB))); // 45s elapsed -> normal trim
-        assert!(should_trim_tier2(false, 52 * MB, 80.0, 0, Some(6), Some(10 * MB))); // +42 MB > 40 MB at 6s -> bypass!
-        assert!(!should_trim_tier2(true, 52 * MB, 80.0, 1, Some(6), Some(10 * MB))); // focus_grace blocks GPU bypass
-        assert!(!should_trim_tier2(false, 52 * MB, 130.0, 1, Some(6), Some(10 * MB))); // faults >= 120 blocks bypass
+        // Tier 2 (GPU): leaky-bucket settle ticks
+        let g1 = update_tier2_settle_ticks(0, 20 * MB, 2 * MB, 120.0);
+        assert_eq!(g1, 1);
+        let g2 = update_tier2_settle_ticks(g1, 20 * MB, 2 * MB, 240.0);
+        assert_eq!(g2, 2);
+        let g3 = update_tier2_settle_ticks(g2, 20 * MB, 2 * MB, 450.0);
+        assert_eq!(g3, 1);
+        assert_eq!(update_tier2_settle_ticks(g3, 8 * MB, 1 * MB, 10.0), 0);
 
-        // Tier 3 (Tab / Parent): normal Thrash Circuit-Breaker (e.g. 90s/180s) stays intact for normal rebounds (<= 80 MB),
-        // while a fresh post-hydration burst (> +80 MB, >= 9s, delta < 12 MB, faults < 400, settle >= 1, !focus_grace) bypasses!
+        // Tier 2 (GPU): normal cooldown 45s + settle_ticks >= 2; spike bypass; emergency bypass (> 75 MB, >= 12s, faults < 700)
+        assert!(!should_trim_tier2(false, 20 * MB, 2 * MB, 100.0, 1, Some(45), Some(8 * MB)));
+        assert!(!should_trim_tier2(false, 20 * MB, 2 * MB, 100.0, 2, Some(10), Some(8 * MB)));
+        assert!(should_trim_tier2(false, 20 * MB, 2 * MB, 250.0, 2, Some(45), Some(8 * MB)));
+        assert!(should_trim_tier2(false, 35 * MB, 2 * MB, 250.0, 0, Some(6), Some(8 * MB)));
+        assert!(!should_trim_tier2(true, 90 * MB, 2 * MB, 100.0, 2, Some(15), Some(8 * MB)));
+        assert!(should_trim_tier2(false, 80 * MB, 10 * MB, 550.0, 0, Some(12), Some(60 * MB)));
+        assert!(!should_trim_tier2(false, 80 * MB, 10 * MB, 720.0, 0, Some(12), Some(60 * MB)));
+        assert!(!should_trim_tier2(false, 80 * MB, 10 * MB, 550.0, 0, Some(11), Some(60 * MB)));
+
+        // Tier 3 (Tab): post-trim rebound MUST NOT defeat Thrash Circuit-Breaker!
         let tab_thresh = TIER3_ACTIVE_TAB_THRESHOLD_BYTES;
-        // Normal rebound: 60 MB -> 115 MB (+55 MB <= 80 MB) during 90s backed-off cooldown -> MUST stay blocked!
+        let tab_emerg = TIER3_TAB_EMERGENCY_BYTES;
         assert!(!should_trim_tier3(
             false,
-            115 * MB,
+            105 * MB,
             tab_thresh,
+            tab_emerg,
             3 * MB,
             120.0,
             2,
             Some(30),
             90,
-            Some(60 * MB),
+            Some(100 * MB),
+            Some(20 * MB),
         ));
-        // Same rebound once 90s cooldown expires -> allowed
         assert!(should_trim_tier3(
             false,
-            115 * MB,
+            105 * MB,
             tab_thresh,
+            tab_emerg,
             3 * MB,
             120.0,
             2,
             Some(90),
             90,
-            Some(60 * MB),
+            Some(100 * MB),
+            Some(20 * MB),
         ));
-        // Fresh post-hydration burst: 60 MB -> 150 MB (+90 MB > 80 MB) at 9s -> BYPASSES 180s cooldown!
         assert!(should_trim_tier3(
             false,
-            150 * MB,
+            110 * MB,
             tab_thresh,
-            11 * MB,
+            tab_emerg,
+            6 * MB,
             250.0,
             1,
-            Some(9),
+            Some(12),
             180,
             Some(60 * MB),
+            Some(25 * MB),
         ));
-        // Blocked by focus_grace, or delta >= 12 MB, or since < 9s, or settle_ticks == 0
+        // Hydration emergency spike (> 140 MB, delta < 16 MB, faults < 700, >= 12s) bypasses 300s cooldown
+        assert!(should_trim_tier3(
+            false,
+            180 * MB,
+            tab_thresh,
+            tab_emerg,
+            12 * MB,
+            620.0,
+            0,
+            Some(12),
+            300,
+            Some(170 * MB),
+            Some(130 * MB),
+        ));
         assert!(!should_trim_tier3(
             true,
-            150 * MB,
+            180 * MB,
             tab_thresh,
-            5 * MB,
-            100.0,
-            1,
-            Some(9),
-            180,
-            Some(60 * MB),
+            tab_emerg,
+            8 * MB,
+            200.0,
+            2,
+            Some(15),
+            300,
+            Some(170 * MB),
+            Some(130 * MB),
         ));
         assert!(!should_trim_tier3(
             false,
-            150 * MB,
+            180 * MB,
             tab_thresh,
-            14 * MB,
-            100.0,
-            1,
-            Some(9),
-            180,
-            Some(60 * MB),
-        ));
-        assert!(!should_trim_tier3(
-            false,
-            150 * MB,
-            tab_thresh,
-            5 * MB,
-            100.0,
-            1,
-            Some(8),
-            180,
-            Some(60 * MB),
-        ));
-        assert!(!should_trim_tier3(
-            false,
-            150 * MB,
-            tab_thresh,
-            5 * MB,
-            100.0,
+            tab_emerg,
+            18 * MB,
+            200.0,
             0,
-            Some(9),
-            180,
-            Some(60 * MB),
+            Some(15),
+            300,
+            Some(170 * MB),
+            Some(130 * MB),
+        ));
+        assert!(!should_trim_tier3(
+            false,
+            180 * MB,
+            tab_thresh,
+            tab_emerg,
+            8 * MB,
+            750.0,
+            0,
+            Some(15),
+            300,
+            Some(170 * MB),
+            Some(130 * MB),
+        ));
+        assert!(!should_trim_tier3(
+            false,
+            180 * MB,
+            tab_thresh,
+            tab_emerg,
+            8 * MB,
+            200.0,
+            0,
+            Some(11),
+            300,
+            Some(170 * MB),
+            Some(130 * MB),
         ));
     }
 
     #[test]
-    fn test_thrash_cooldown_exponential_backoff() {
-        assert_eq!(next_thrash_cooldown_secs(0), 45);
-        assert_eq!(next_thrash_cooldown_secs(45), 90);
-        assert_eq!(next_thrash_cooldown_secs(90), 180);
-        assert_eq!(next_thrash_cooldown_secs(180), 300);
-        assert_eq!(next_thrash_cooldown_secs(300), 300);
+    fn test_thrash_cooldown_exponential_backoff_and_grace_guard() {
+        assert_eq!(next_thrash_cooldown_secs(0), 30);
+        assert_eq!(next_thrash_cooldown_secs(30), 60);
+        assert_eq!(next_thrash_cooldown_secs(60), 120);
+        assert_eq!(next_thrash_cooldown_secs(120), 240);
+        assert_eq!(next_thrash_cooldown_secs(240), 240);
+
+        // Normal 0..5s post-K32EmptyWorkingSet reload bursts MUST NOT false-trigger Thrash Backoff!
+        assert_eq!(
+            evaluate_thrash_check(3, 3200.0, 80 * MB, 45 * MB),
+            ThrashCheckDecision::Wait
+        );
+        assert_eq!(
+            evaluate_thrash_check(5, 2500.0, 80 * MB, 45 * MB),
+            ThrashCheckDecision::Wait
+        );
+        // At >= 6s, sustained faults > 1800/s DO trigger Backoff
+        assert_eq!(
+            evaluate_thrash_check(6, 1850.0, 80 * MB, 45 * MB),
+            ThrashCheckDecision::Backoff
+        );
+        // At >= 6s, moderate faults <= 1800/s wait until 10s rebound check
+        assert_eq!(
+            evaluate_thrash_check(6, 1200.0, 80 * MB, 45 * MB),
+            ThrashCheckDecision::Wait
+        );
+        // At >= 10s, rebound > 85% triggers Backoff; staying low resets to normal cooldown
+        assert_eq!(
+            evaluate_thrash_check(10, 200.0, 100 * MB, 90 * MB),
+            ThrashCheckDecision::Backoff
+        );
+        assert_eq!(
+            evaluate_thrash_check(10, 200.0, 100 * MB, 55 * MB),
+            ThrashCheckDecision::ResetNormal
+        );
+    }
+
+    #[test]
+    fn test_idle_active_tab_threshold_tightens_for_about_home() {
+        // Calm idle tab (faults < 25/s && delta < 2 MB) -> 18 MB threshold!
+        assert_eq!(
+            effective_tier3_threshold(TrimTier::Tier3ActiveTab, 1 * MB, 5.0),
+            18 * MB
+        );
+        // Active scrolling/playing tab -> stays at 40 MB threshold
+        assert_eq!(
+            effective_tier3_threshold(TrimTier::Tier3ActiveTab, 1 * MB, 40.0),
+            40 * MB
+        );
+        assert_eq!(
+            effective_tier3_threshold(TrimTier::Tier3ActiveTab, 3 * MB, 5.0),
+            40 * MB
+        );
+        // Parent stays at 24 MB
+        assert_eq!(
+            effective_tier3_threshold(TrimTier::Tier3Parent, 0, 2.0),
+            24 * MB
+        );
     }
 
     #[test]
     fn test_tier3_leaky_bucket_settle_ticks() {
         let threshold = TIER3_ACTIVE_TAB_THRESHOLD_BYTES;
-        // Stable above threshold increments settle ticks
         let t1 = update_tier3_settle_ticks(0, threshold + 5 * MB, threshold, 2 * MB, 120.0);
         assert_eq!(t1, 1);
-        let t2 = update_tier3_settle_ticks(t1, threshold + 5 * MB, threshold, 3 * MB, 200.0);
+        let t2 = update_tier3_settle_ticks(t1, threshold + 5 * MB, threshold, 3 * MB, 400.0);
         assert_eq!(t2, 2);
-
-        // Transient fault spike above threshold decrements by 1 (leaky bucket), NOT hard reset to 0
         let t3 = update_tier3_settle_ticks(t2, threshold + 5 * MB, threshold, 2 * MB, 650.0);
         assert_eq!(t3, 1);
-
-        // Transient WS delta spike above threshold also decrements by 1
         let t4 = update_tier3_settle_ticks(t3, threshold + 20 * MB, threshold, 15 * MB, 100.0);
         assert_eq!(t4, 0);
-
-        // Dropping at or below threshold hard-resets to 0
         let t5 = update_tier3_settle_ticks(2, threshold, threshold, 1 * MB, 10.0);
         assert_eq!(t5, 0);
     }
 
     #[test]
     fn test_late_gc_catchup_logic() {
-        // Before 3s window -> wait
+        let tab_thresh = TIER3_ACTIVE_TAB_THRESHOLD_BYTES;
+        assert!(should_arm_late_gc(ProcessRole::Tab, 30 * MB));
+        assert!(should_arm_late_gc(ProcessRole::Gpu, 10 * MB));
+        assert!(!should_arm_late_gc(ProcessRole::Parent, 30 * MB));
+        assert!(should_arm_late_gc(ProcessRole::Parent, 50 * MB));
+        assert!(!should_arm_late_gc(ProcessRole::Utility, 10 * MB));
+
         assert_eq!(
-            evaluate_late_gc_catchup(true, Some(2), Some(200 * MB), 150 * MB, 50.0),
+            evaluate_late_gc_catchup(true, Some(2), Some(200 * MB), 150 * MB, 60 * MB, tab_thresh, 50.0),
             LateCatchupDecision::Wait
         );
-        // Inside 3..=10s window, commit dropped > 8 MB, faults < 300/s -> trigger
         assert_eq!(
-            evaluate_late_gc_catchup(true, Some(5), Some(200 * MB), 185 * MB, 120.0),
+            evaluate_late_gc_catchup(true, Some(12), Some(200 * MB), 180 * MB, 60 * MB, tab_thresh, 120.0),
             LateCatchupDecision::Trigger
         );
-        // Inside 3..=10s window, commit drop too small (<= 8 MB) -> wait
         assert_eq!(
-            evaluate_late_gc_catchup(true, Some(6), Some(200 * MB), 194 * MB, 50.0),
+            evaluate_late_gc_catchup(true, Some(12), Some(200 * MB), 180 * MB, 30 * MB, tab_thresh, 120.0),
             LateCatchupDecision::Wait
         );
-        // Inside 3..=10s window, faults too high (>= 300/s) -> wait
         assert_eq!(
-            evaluate_late_gc_catchup(true, Some(6), Some(200 * MB), 160 * MB, 350.0),
+            evaluate_late_gc_catchup(true, Some(6), Some(200 * MB), 188 * MB, 60 * MB, tab_thresh, 50.0),
             LateCatchupDecision::Wait
         );
-        // After 12s -> disarm
         assert_eq!(
-            evaluate_late_gc_catchup(true, Some(13), Some(200 * MB), 199 * MB, 10.0),
+            evaluate_late_gc_catchup(true, Some(6), Some(200 * MB), 160 * MB, 60 * MB, tab_thresh, 260.0),
+            LateCatchupDecision::Wait
+        );
+        assert_eq!(
+            evaluate_late_gc_catchup(true, Some(19), Some(200 * MB), 199 * MB, 60 * MB, tab_thresh, 10.0),
             LateCatchupDecision::Disarm
         );
-        // Disarmed -> wait
         assert_eq!(
-            evaluate_late_gc_catchup(false, Some(5), Some(200 * MB), 100 * MB, 10.0),
+            evaluate_late_gc_catchup(false, Some(5), Some(200 * MB), 100 * MB, 60 * MB, tab_thresh, 10.0),
             LateCatchupDecision::Wait
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_trim_current_process_working_set_succeeds() {
+        assert!(trim_current_process_working_set());
     }
 
     #[test]
@@ -1374,13 +1811,13 @@ mod tests {
         assert_eq!(audible_f.mem_priority, MEMORY_PRIORITY_MEDIUM);
         assert!(!audible_f.eco_qos);
 
-        // Focused Parent -> NORMAL (5) + EcoQoS OFF
+        // Focused Parent -> BELOW_NORMAL (4) + EcoQoS OFF
         let parent_f = resolve_policy(100, ProcessRole::Parent, &focused_ctx);
-        assert_eq!(parent_f.mem_priority, MEMORY_PRIORITY_NORMAL);
+        assert_eq!(parent_f.mem_priority, MEMORY_PRIORITY_BELOW_NORMAL);
         assert!(!parent_f.eco_qos);
         assert_eq!(parent_f.tier, TrimTier::Tier3Parent);
 
-        // Unfocused context: ActiveTab -> LOW (2) + EcoQoS OFF, Parent -> BELOW_NORMAL (4) + EcoQoS OFF
+        // Unfocused context: ActiveTab -> LOW (2) + EcoQoS OFF, Parent -> MEDIUM (3) + EcoQoS OFF
         let unfocused_ctx = BrowserContext {
             focused: false,
             ..focused_ctx.clone()
@@ -1394,7 +1831,7 @@ mod tests {
         assert!(!audible_u.eco_qos);
 
         let parent_u = resolve_policy(100, ProcessRole::Parent, &unfocused_ctx);
-        assert_eq!(parent_u.mem_priority, MEMORY_PRIORITY_BELOW_NORMAL);
+        assert_eq!(parent_u.mem_priority, MEMORY_PRIORITY_MEDIUM);
         assert!(!parent_u.eco_qos);
 
         // GPU -> BELOW_NORMAL (4) + EcoQoS OFF + Tier2Gpu

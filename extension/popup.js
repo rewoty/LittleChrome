@@ -265,12 +265,47 @@
     window.close();
   });
 
-  // Кастомизация цвета адресной строки через локальный vault-server
+  // Быстрый переводчик страниц (Google-speed)
+  (() => {
+    const tToggle = $("translate-toggle");
+    const tLang = $("translate-lang");
+    const tBtn = $("btn-translate-now");
+    if (!tToggle || !tLang) return;
+
+    browser.runtime.sendMessage({ type: "GET_TRANSLATE_CONFIG" }).then((cfg) => {
+      if (!cfg) return;
+      tToggle.checked = cfg.autoTranslate !== false;
+      if (cfg.targetLang) tLang.value = cfg.targetLang;
+    }).catch(() => {});
+
+    const saveTranslate = () => {
+      browser.runtime.sendMessage({
+        type: "SET_TRANSLATE_CONFIG",
+        autoTranslate: Boolean(tToggle.checked),
+        targetLang: tLang.value || "ru",
+      }).catch(() => {});
+    };
+
+    tToggle.addEventListener("change", saveTranslate);
+    tLang.addEventListener("change", saveTranslate);
+    if (tBtn) {
+      tBtn.addEventListener("click", async () => {
+        await browser.runtime.sendMessage({
+          type: "TRANSLATE_ACTIVE_TAB",
+          targetLang: tLang.value || "ru",
+        }).catch(() => {});
+        window.close();
+      });
+    }
+  })();
+
+  // Тема всего браузера и кастомизация цвета адресной строки через локальный vault-server
   (() => {
     const THEME_API = "http://127.0.0.1:8765/api/system/theme";
     const themeBox = $("theme-box");
     const pickBg = $("pick-bg");
     const pickBorder = $("pick-border");
+    const browserThemeSel = $("select-browser-theme");
     const resetBtn = $("btn-reset-theme");
     const savedHint = $("theme-saved");
     if (!themeBox || !pickBg || !pickBorder) return;
@@ -284,16 +319,12 @@
     };
 
     let hintTimer = null;
-    const applyTheme = async (bg, border) => {
+    const postThemePatch = async (patch) => {
       try {
         const resp = await fetch(THEME_API, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            urlbar_bg: bg || "",
-            urlbar_border: border || "",
-            urlbar_text: bg ? contrastTextForHex(bg) : "",
-          }),
+          body: JSON.stringify(patch),
         });
         if (resp.ok && savedHint) {
           savedHint.textContent = "Применено ✓";
@@ -307,6 +338,13 @@
       }
     };
 
+    const applyTheme = (bg, border) =>
+      postThemePatch({
+        urlbar_bg: bg || "",
+        urlbar_border: border || "",
+        urlbar_text: bg ? contrastTextForHex(bg) : "",
+      });
+
     themeBox.addEventListener("toggle", async () => {
       if (!themeBox.open) return;
       try {
@@ -315,8 +353,15 @@
         const t = await resp.json();
         if (t.urlbar_bg) pickBg.value = t.urlbar_bg;
         if (t.urlbar_border) pickBorder.value = t.urlbar_border;
+        if (browserThemeSel) browserThemeSel.value = t.browser_theme || "system";
       } catch {}
     });
+
+    if (browserThemeSel) {
+      browserThemeSel.addEventListener("change", () => {
+        postThemePatch({ browser_theme: browserThemeSel.value || "system" });
+      });
+    }
 
     themeBox.querySelectorAll(".swatch").forEach((sw) => {
       sw.addEventListener("click", () => {
@@ -330,7 +375,12 @@
 
     pickBg.addEventListener("input", () => applyTheme(pickBg.value, pickBorder.value));
     pickBorder.addEventListener("input", () => applyTheme(pickBg.value, pickBorder.value));
-    if (resetBtn) resetBtn.addEventListener("click", () => applyTheme("", ""));
+    if (resetBtn) {
+      resetBtn.addEventListener("click", () => {
+        if (browserThemeSel) browserThemeSel.value = "system";
+        postThemePatch({ urlbar_bg: "", urlbar_border: "", urlbar_text: "", browser_theme: "system" });
+      });
+    }
   })();
 
   init();

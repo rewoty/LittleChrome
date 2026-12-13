@@ -19,7 +19,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -45,20 +47,28 @@ import com.littlechrome.browser.engine.BrowserSettingsState
 
 /**
  * Clean minimal LittleChrome Home Page: logo + title + search pill ONLY (zero widgets).
+ * In Incognito mode, shows a strict DuckDuckGo / Tor selector + zero-cookie/zero-permission badge.
  */
 @Composable
 fun HomeScreen(
     searchEngine: String,
+    privateSearchEngine: String,
     isPrivate: Boolean,
+    onSelectPrivateSearch: (String) -> Unit,
     onSearchSubmit: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var query by remember { mutableStateOf("") }
     val focusManager = LocalFocusManager.current
     val colors = MaterialTheme.colorScheme
-    val placeholder = when (searchEngine) {
+    val activeEngine = if (isPrivate) {
+        BrowserSettingsState.sanitizePrivateSearch(privateSearchEngine)
+    } else {
+        BrowserSettingsState.sanitizeNormalSearch(searchEngine)
+    }
+    val placeholder = when (activeEngine) {
         BrowserSettingsState.SEARCH_DUCKDUCKGO -> "Найдите в DuckDuckGo или введите адрес"
-        BrowserSettingsState.SEARCH_YANDEX -> "Найдите в Яндексе или введите адрес"
+        BrowserSettingsState.SEARCH_TOR -> "Найдите в Tor (Ahmia) или введите адрес"
         else -> "Найдите в Google или введите адрес"
     }
 
@@ -93,7 +103,28 @@ fun HomeScreen(
                 letterSpacing = (-0.4).sp,
             )
 
-            Spacer(modifier = Modifier.height(28.dp))
+            if (isPrivate) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = null,
+                        tint = colors.secondary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "Куки и все разрешения вкладок отключены",
+                        color = colors.onSurfaceVariant,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
 
             Row(
                 modifier = Modifier
@@ -142,6 +173,23 @@ fun HomeScreen(
                             }
                         ),
                         modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+
+            // In Incognito mode, strictly allow switching only between DuckDuckGo and Tor
+            if (isPrivate) {
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FilterChip(
+                        selected = activeEngine == BrowserSettingsState.SEARCH_DUCKDUCKGO,
+                        onClick = { onSelectPrivateSearch(BrowserSettingsState.SEARCH_DUCKDUCKGO) },
+                        label = { Text("DuckDuckGo") },
+                    )
+                    FilterChip(
+                        selected = activeEngine == BrowserSettingsState.SEARCH_TOR,
+                        onClick = { onSelectPrivateSearch(BrowserSettingsState.SEARCH_TOR) },
+                        label = { Text("Tor") },
                     )
                 }
             }

@@ -160,15 +160,27 @@
       }
     };
 
-    if (doc.readyState === "loading") {
+    if (isBrowserChrome) {
+      // Синхронно переименовываем заголовок окна на 0 мс (мгновенный брендинг LittleChrome),
+      // а тяжёлый проход rebrandSubtree откладываем на 150 мс ради холодного старта < 2000 мс.
+      if (doc.title && /firefox/i.test(doc.title)) {
+        doc.title = replaceBrandText(doc.title);
+      }
+      if (win) {
+        win.setTimeout(runFull, 150);
+      }
+    } else if (doc.readyState === "loading") {
       doc.addEventListener("DOMContentLoaded", runFull, { once: true });
     } else {
       runFull();
     }
 
-    // Инъекция нативных настроек «Автоматическая очистка памяти LittleChrome» в about:preferences
+    // Инъекция нативных настроек LittleChrome в about:preferences + фильтрация поиска в инкогнито
     if (uri.startsWith("about:preferences") || uri.startsWith("about:settings")) {
-      const mountPrefs = () => injectAutoCleanPrefsUI(doc);
+      const mountPrefs = () => {
+        injectAutoCleanPrefsUI(doc);
+        filterPrivateSearchDropdown(doc);
+      };
       if (doc.readyState === "loading") {
         doc.addEventListener("DOMContentLoaded", mountPrefs, { once: true });
       } else {
@@ -179,12 +191,13 @@
         win.setTimeout(mountPrefs, 1100);
       }
     }
+    if (uri.startsWith("about:home") || uri.startsWith("about:newtab") || uri.startsWith("about:preferences")) {
+      applyBrowserThemeToDoc(doc, getActiveBrowserTheme());
+    }
 
-    if (win) {
+    if (win && !isBrowserChrome) {
       win.setTimeout(runFull, 250);
-      if (!isBrowserChrome) {
-        win.setTimeout(runFull, 900);
-      }
+      win.setTimeout(runFull, 900);
     }
 
     // Для главного окна browser.xhtml НИКОГДА не прогоняем полный TreeWalker по всему DOM
@@ -465,11 +478,271 @@
     }
   }
 
-  // ==================== КАСТОМИЗАЦИЯ ЦВЕТА АДРЕСНОЙ СТРОКИ (LIVE PUSH) ====================
-  let currentTheme = { version: 0, urlbar_bg: "", urlbar_border: "", urlbar_text: "" };
+  // ==================== ТЕМА ВСЕГО БРАУЗЕРА + ЦВЕТ АДРЕСНОЙ СТРОКИ (LIVE PUSH) ====================
+  const PREF_BROWSER_THEME = "littlechrome.theme.mode";
+  const PREF_DNS_PROVIDER = "littlechrome.dns.provider";
+  const DNS_PROVIDERS = {
+    system: { label: "Системный DNS", mode: 0, uri: "", bootstrap: "" },
+    cloudflare: { label: "Cloudflare (1.1.1.1)", mode: 2, uri: "https://mozilla.cloudflare-dns.com/dns-query", bootstrap: "1.1.1.1" },
+    google: { label: "Google (8.8.8.8)", mode: 2, uri: "https://dns.google/dns-query", bootstrap: "8.8.8.8" },
+    opendns: { label: "OpenDNS (208.67.222.222)", mode: 2, uri: "https://doh.opendns.com/dns-query", bootstrap: "208.67.222.222" },
+  };
+
+  let currentTheme = { version: 0, urlbar_bg: "", urlbar_border: "", urlbar_text: "", browser_theme: "" };
+
+  function getActiveBrowserTheme() {
+    if (currentTheme && currentTheme.browser_theme) return currentTheme.browser_theme;
+    try {
+      return Services.prefs.getStringPref(PREF_BROWSER_THEME, "system") || "system";
+    } catch {
+      return "system";
+    }
+  }
+
+  function applyBrowserThemeToDoc(doc, mode) {
+    if (!doc || !doc.documentElement) return;
+    if (!mode || mode === "system") {
+      doc.documentElement.removeAttribute("data-lc-theme");
+    } else {
+      doc.documentElement.setAttribute("data-lc-theme", mode);
+    }
+  }
+
+  function applyBrowserThemePrefs(mode) {
+    const clean = ["system", "dark", "light", "amoled", "midnight", "emerald"].includes(mode) ? mode : "system";
+    try {
+      Services.prefs.setStringPref(PREF_BROWSER_THEME, clean);
+      const contentOverride = clean === "light" ? 1 : clean === "system" ? 2 : 0;
+      Services.prefs.setIntPref("layout.css.prefers-color-scheme.content-override", contentOverride);
+      if (clean === "light") {
+        Services.prefs.setIntPref("ui.systemUsesDarkTheme", 0);
+      } else if (clean !== "system") {
+        Services.prefs.setIntPref("ui.systemUsesDarkTheme", 1);
+      } else {
+        try { Services.prefs.clearUserPref("ui.systemUsesDarkTheme"); } catch {}
+      }
+    } catch {}
+  }
+
+  function applyDnsProvider(id) {
+    const key = DNS_PROVIDERS[id] ? id : "cloudflare";
+    const cfg = DNS_PROVIDERS[key];
+    try {
+      Services.prefs.setStringPref(PREF_DNS_PROVIDER, key);
+      Services.prefs.setIntPref("network.trr.mode", cfg.mode);
+      Services.prefs.setStringPref("network.trr.uri", cfg.uri);
+      Services.prefs.setStringPref("network.trr.custom_uri", cfg.uri);
+      Services.prefs.setStringPref("network.trr.bootstrapAddr", cfg.bootstrap);
+    } catch {}
+    return key;
+  }
+
+  function getActiveDnsProvider() {
+    try {
+      const saved = Services.prefs.getStringPref(PREF_DNS_PROVIDER, "");
+      if (saved && DNS_PROVIDERS[saved]) return saved;
+      const mode = Services.prefs.getIntPref("network.trr.mode", 2);
+      if (mode === 0) return "system";
+      const uri = Services.prefs.getStringPref("network.trr.uri", "").toLowerCase();
+      if (uri.includes("dns.google")) return "google";
+      if (uri.includes("opendns")) return "opendns";
+      if (uri.includes("cloudflare")) return "cloudflare";
+    } catch {}
+    return "cloudflare";
+  }
+
+  // ==================== ПОИСКОВЫЕ СИСТЕМЫ: УБРАТЬ ЯНДЕКС, ДОБАВИТЬ TOR, ИНКОГНИТО ТОЛЬКО DDG/TOR ====================
+  const PREF_SEARCH_ENGINES_VERSION = "littlechrome.searchEnginesVersion";
+  const SEARCH_ENGINES_VERSION = 2;
+
+  async function configureLittleChromeSearchEngines(force = false) {
+    try {
+      if (!force) {
+        try {
+          if (Services.prefs.getIntPref(PREF_SEARCH_ENGINES_VERSION, 0) >= SEARCH_ENGINES_VERSION) {
+            return;
+          }
+        } catch {}
+      }
+      Services.prefs.setBoolPref("browser.search.separatePrivateDefault", true);
+      Services.prefs.setBoolPref("browser.search.separatePrivateDefault.ui.enabled", true);
+      Services.prefs.setIntPref("network.cookie.cookieBehavior.pbmode", 2);
+      Services.prefs.setBoolPref("browser.privatebrowsing.forceMediaMemoryCache", true);
+
+      if (!Services.search) return;
+      if (typeof Services.search.init === "function") {
+        await Services.search.init();
+      }
+      const engines = await Services.search.getEngines();
+
+      for (const eng of engines) {
+        const name = String(eng.name || "").toLowerCase();
+        const id = String(eng.identifier || eng.id || "").toLowerCase();
+        if (name.includes("yandex") || name.includes("яндекс") || id.includes("yandex")) {
+          try { eng.hidden = true; } catch {}
+          try { await Services.search.removeEngine(eng); } catch {}
+        }
+      }
+
+      let freshEngines = await Services.search.getEngines();
+      let torEngine = freshEngines.find((e) => String(e.name || "").toLowerCase() === "tor");
+      if (!torEngine) {
+        try {
+          if (typeof Services.search.addUserEngine === "function") {
+            torEngine = await Services.search.addUserEngine({
+              name: "Tor",
+              url: "https://ahmia.fi/search/?q={searchTerms}",
+              alias: "@tor",
+            });
+          } else if (typeof Services.search.addEngineWithDetails === "function") {
+            torEngine = await Services.search.addEngineWithDetails("Tor", {
+              template: "https://ahmia.fi/search/?q={searchTerms}",
+              alias: "@tor",
+            });
+          }
+        } catch {}
+      }
+
+      freshEngines = await Services.search.getEngines();
+      const ddg = freshEngines.find((e) => String(e.name || "").toLowerCase().includes("duckduckgo"));
+      const google = freshEngines.find((e) => String(e.name || "").toLowerCase() === "google");
+      torEngine = freshEngines.find((e) => String(e.name || "").toLowerCase() === "tor");
+
+      try {
+        const curDef = await Services.search.getDefault();
+        const defName = String(curDef?.name || "").toLowerCase();
+        if (!curDef || defName.includes("yandex") || defName.includes("яндекс")) {
+          if (google) await Services.search.setDefault(google, Ci.nsISearchService?.CHANGE_REASON_USER || 0);
+        }
+      } catch {}
+
+      try {
+        const curPriv = await Services.search.getDefaultPrivate();
+        const privName = String(curPriv?.name || "").toLowerCase();
+        const allowedPrivate = privName.includes("duckduckgo") || privName === "tor";
+        if (!allowedPrivate && (ddg || torEngine)) {
+          await Services.search.setDefaultPrivate(ddg || torEngine, Ci.nsISearchService?.CHANGE_REASON_USER || 0);
+        }
+      } catch {}
+
+      try {
+        Services.prefs.setIntPref(PREF_SEARCH_ENGINES_VERSION, SEARCH_ENGINES_VERSION);
+      } catch {}
+    } catch {}
+  }
+
+  function filterPrivateSearchDropdown(doc) {
+    try {
+      const privList = doc.getElementById("defaultPrivateEngine");
+      if (privList && privList.menupopup) {
+        for (const item of Array.from(privList.menupopup.children)) {
+          const lbl = String(item.getAttribute("label") || item.label || "").toLowerCase();
+          const ok = lbl.includes("duckduckgo") || lbl === "tor";
+          item.hidden = !ok;
+        }
+      }
+      const normList = doc.getElementById("defaultEngine");
+      if (normList && normList.menupopup) {
+        for (const item of Array.from(normList.menupopup.children)) {
+          const lbl = String(item.getAttribute("label") || item.label || "").toLowerCase();
+          if (lbl.includes("yandex") || lbl.includes("яндекс")) item.hidden = true;
+        }
+      }
+    } catch {}
+  }
+
+  // ==================== ИНКОГНИТО: ЗАПРЕТ ВСЕХ РАЗРЕШЕНИЙ ВКЛАДОК + ЗАПРЕТ КУКИ ====================
+  const INCOGNITO_BLOCKED_PROMPT_IDS = new Set([
+    "geolocation", "geo", "web-notifications", "desktop-notification",
+    "webRTC-shareDevices", "screen", "persistent-storage", "midi",
+    "xr", "canvas-permissions-prompt", "clipboard", "pointerLock",
+    "autoplay-media", "eme-notification-icon", "storage-access",
+    "localhost", "local-network", "speaker", "virtual-reality",
+  ]);
+
+  function enforceIncognitoWindowHardening(win) {
+    try {
+      const pbu = win.PrivateBrowsingUtils || ChromeUtils.importESModule("resource://gre/modules/PrivateBrowsingUtils.sys.mjs").PrivateBrowsingUtils;
+      if (!pbu || !pbu.isWindowPrivate(win)) return;
+
+      try { Services.prefs.setIntPref("network.cookie.cookieBehavior.pbmode", 2); } catch {}
+
+      if (win.PopupNotifications && !win.PopupNotifications.__lcIncognitoWrapped) {
+        win.PopupNotifications.__lcIncognitoWrapped = true;
+        const origShow = win.PopupNotifications.show.bind(win.PopupNotifications);
+        win.PopupNotifications.show = function (browser, id, message, anchorID, mainAction, secondaryActions, options) {
+          const idStr = String(id || "").toLowerCase();
+          const isPermPrompt =
+            INCOGNITO_BLOCKED_PROMPT_IDS.has(id) ||
+            /geo|notif|webrtc|camera|mic|storage|midi|xr|canvas|clip|autoplay|eme|perm/i.test(idStr);
+          if (isPermPrompt) {
+            try {
+              if (Array.isArray(secondaryActions) && secondaryActions[0] && typeof secondaryActions[0].callback === "function") {
+                secondaryActions[0].callback({ checkboxChecked: true });
+              } else if (options && typeof options.eventCallback === "function") {
+                options.eventCallback("dismissed");
+              }
+            } catch {}
+            return null;
+          }
+          return origShow(browser, id, message, anchorID, mainAction, secondaryActions, options);
+        };
+      }
+    } catch {}
+  }
+
+  // ==================== ПОЛНОЕ УДАЛЕНИЕ ВСЕХ ДАННЫХ БРАУЗЕРА ====================
+  async function clearAllBrowserDataDesktop() {
+    try {
+      const flags =
+        Ci.nsIClearDataService.CLEAR_ALL_COOKIES |
+        Ci.nsIClearDataService.CLEAR_ALL_CACHES |
+        Ci.nsIClearDataService.CLEAR_HISTORY |
+        Ci.nsIClearDataService.CLEAR_DOWNLOADS |
+        Ci.nsIClearDataService.CLEAR_DOM_STORAGES |
+        Ci.nsIClearDataService.CLEAR_AUTH_CACHE |
+        Ci.nsIClearDataService.CLEAR_PERMISSIONS |
+        Ci.nsIClearDataService.CLEAR_SESSION_HISTORY |
+        Ci.nsIClearDataService.CLEAR_FORGET_ABOUT_SITE_DATA;
+      await new Promise((resolve) => {
+        try {
+          Services.clearData.deleteData(Ci.nsIClearDataService.CLEAR_ALL || flags, () => resolve());
+        } catch {
+          resolve();
+        }
+      });
+    } catch {}
+
+    try {
+      for (const bwin of Services.wm.getEnumerator("navigator:browser")) {
+        if (!bwin.gBrowser) continue;
+        const fresh = bwin.gBrowser.addTrustedTab("about:home");
+        bwin.gBrowser.selectedTab = fresh;
+        for (const t of Array.from(bwin.gBrowser.tabs)) {
+          if (t !== fresh) {
+            try { bwin.gBrowser.removeTab(t, { animate: false }); } catch {}
+          }
+        }
+      }
+    } catch {}
+
+    try {
+      await minimizeMemoryNow(true);
+    } catch {}
+  }
 
   function applyUrlbarThemeToWindow(win, theme) {
     if (!win || !win.document || !win.document.documentElement) return;
+    const mode = (theme && theme.browser_theme) || getActiveBrowserTheme();
+    applyBrowserThemeToDoc(win.document, mode);
+    try {
+      if (win.gBrowser) {
+        for (const t of win.gBrowser.tabs) {
+          const cdoc = t.linkedBrowser?.contentDocument;
+          if (cdoc) applyBrowserThemeToDoc(cdoc, mode);
+        }
+      }
+    } catch {}
     const style = win.document.documentElement.style;
     if (theme && theme.urlbar_bg) {
       style.setProperty("--lc-custom-urlbar-bg", theme.urlbar_bg);
@@ -495,6 +768,9 @@
 
   function applyUrlbarThemeEverywhere(theme) {
     currentTheme = theme || currentTheme;
+    if (currentTheme && currentTheme.browser_theme) {
+      applyBrowserThemePrefs(currentTheme.browser_theme);
+    }
     for (const win of Services.wm.getEnumerator("navigator:browser")) {
       applyUrlbarThemeToWindow(win, currentTheme);
     }
@@ -609,6 +885,9 @@
   let cachedRustMem = null;
   let cachedRustMemAt = 0;
   let pendingRustMemPromise = null;
+  let cachedRustSummary = null;
+  let cachedRustSummaryAt = 0;
+  let pendingRustSummaryPromise = null;
 
   async function fetchRustEngineMemory(force = false) {
     const now = Date.now();
@@ -635,6 +914,34 @@
         }
       });
     pendingRustMemPromise = req;
+    return req;
+  }
+
+  async function fetchRustEngineMemorySummary(force = false) {
+    const now = Date.now();
+    if (!force && cachedRustSummary && now - cachedRustSummaryAt < 1500) {
+      return cachedRustSummary;
+    }
+    if (!force && pendingRustSummaryPromise) {
+      return pendingRustSummaryPromise;
+    }
+    const req = fetch("http://127.0.0.1:8765/api/engine/memory?summary=1", { cache: "no-store" })
+      .then((resp) => (resp.ok ? resp.json() : null))
+      .then((data) => {
+        if (data && data.ok) {
+          cachedRustSummary = data;
+          cachedRustSummaryAt = Date.now();
+          return data;
+        }
+        return null;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (pendingRustSummaryPromise === req) {
+          pendingRustSummaryPromise = null;
+        }
+      });
+    pendingRustSummaryPromise = req;
     return req;
   }
 
@@ -915,7 +1222,156 @@
 
       footerRow.append(cleanNowBtn, statusEl);
       card.append(title, desc, toggleRow, intervalRow, engineLine, footerRow);
-      box.append(pageHeader, card);
+
+      // --- Карточка 2: DNS-сервер (Cloudflare / Google / OpenDNS / Системный) ---
+      const dnsCard = doc.createElementNS(htmlNs, "div");
+      dnsCard.className = "lc-pref-card";
+      dnsCard.style.marginTop = "16px";
+      const dnsTitle = doc.createElementNS(htmlNs, "h2");
+      dnsTitle.className = "lc-pref-title";
+      dnsTitle.textContent = "DNS-сервер (DNS-over-HTTPS)";
+      const dnsRow = doc.createElementNS(htmlNs, "div");
+      dnsRow.className = "lc-pref-interval-row";
+      const dnsLabel = doc.createElementNS(htmlNs, "label");
+      dnsLabel.textContent = "Сервер DNS:";
+      const dnsSelect = doc.createElementNS(htmlNs, "select");
+      for (const [id, info] of Object.entries(DNS_PROVIDERS)) {
+        const opt = doc.createElementNS(htmlNs, "option");
+        opt.value = id;
+        opt.textContent = info.label;
+        dnsSelect.appendChild(opt);
+      }
+      dnsSelect.value = getActiveDnsProvider();
+      const dnsStatus = doc.createElementNS(htmlNs, "span");
+      dnsStatus.className = "lc-pref-status";
+      dnsSelect.addEventListener("change", () => {
+        const applied = applyDnsProvider(dnsSelect.value);
+        dnsStatus.textContent = `Применено: ${DNS_PROVIDERS[applied].label}`;
+      });
+      dnsRow.append(dnsLabel, dnsSelect, dnsStatus);
+      dnsCard.append(dnsTitle, dnsRow);
+
+      // --- Карточка 3: Поисковые системы (без Яндекса + Tor; инкогнито только DuckDuckGo / Tor) ---
+      const searchCard = doc.createElementNS(htmlNs, "div");
+      searchCard.className = "lc-pref-card";
+      searchCard.style.marginTop = "16px";
+      const searchTitle = doc.createElementNS(htmlNs, "h2");
+      searchTitle.className = "lc-pref-title";
+      searchTitle.textContent = "Поиск (обычный и инкогнито)";
+      const searchDesc = doc.createElementNS(htmlNs, "p");
+      searchDesc.className = "lc-pref-desc";
+      searchDesc.textContent = "Яндекс полностью удалён, добавлен Tor (Ahmia). В режиме инкогнито доступны только DuckDuckGo и Tor.";
+      const privSearchRow = doc.createElementNS(htmlNs, "div");
+      privSearchRow.className = "lc-pref-interval-row";
+      const privSearchLabel = doc.createElementNS(htmlNs, "label");
+      privSearchLabel.textContent = "Поиск в инкогнито:";
+      const privSearchSel = doc.createElementNS(htmlNs, "select");
+      for (const [val, lbl] of [["duckduckgo", "DuckDuckGo"], ["tor", "Tor (Ahmia)"]]) {
+        const opt = doc.createElementNS(htmlNs, "option");
+        opt.value = val;
+        opt.textContent = lbl;
+        privSearchSel.appendChild(opt);
+      }
+      const privSearchStatus = doc.createElementNS(htmlNs, "span");
+      privSearchStatus.className = "lc-pref-status";
+      (async () => {
+        try {
+          const curPriv = await Services.search.getDefaultPrivate();
+          privSearchSel.value = String(curPriv?.name || "").toLowerCase() === "tor" ? "tor" : "duckduckgo";
+        } catch {}
+      })();
+      privSearchSel.addEventListener("change", async () => {
+        try {
+          await configureLittleChromeSearchEngines(true);
+          const all = await Services.search.getEngines();
+          const target = privSearchSel.value === "tor"
+            ? all.find((e) => String(e.name || "").toLowerCase() === "tor")
+            : all.find((e) => String(e.name || "").toLowerCase().includes("duckduckgo"));
+          if (target) {
+            await Services.search.setDefaultPrivate(target, Ci.nsISearchService?.CHANGE_REASON_USER || 0);
+            privSearchStatus.textContent = `В инкогнито: ${target.name}`;
+          }
+        } catch {}
+      });
+      privSearchRow.append(privSearchLabel, privSearchSel, privSearchStatus);
+      searchCard.append(searchTitle, searchDesc, privSearchRow);
+
+      // --- Карточка 4: Тема всего браузера ---
+      const themeCard = doc.createElementNS(htmlNs, "div");
+      themeCard.className = "lc-pref-card";
+      themeCard.style.marginTop = "16px";
+      const themeTitle = doc.createElementNS(htmlNs, "h2");
+      themeTitle.className = "lc-pref-title";
+      themeTitle.textContent = "Тема всего браузера";
+      const themeRow = doc.createElementNS(htmlNs, "div");
+      themeRow.className = "lc-pref-interval-row";
+      const themeLabel = doc.createElementNS(htmlNs, "label");
+      themeLabel.textContent = "Оформление:";
+      const themeSelect = doc.createElementNS(htmlNs, "select");
+      for (const [val, lbl] of [
+        ["system", "Системная"],
+        ["dark", "Тёмная (Chrome)"],
+        ["light", "Светлая"],
+        ["amoled", "AMOLED Чёрная"],
+        ["midnight", "Полночь (Синяя)"],
+        ["emerald", "Изумрудная"],
+      ]) {
+        const opt = doc.createElementNS(htmlNs, "option");
+        opt.value = val;
+        opt.textContent = lbl;
+        themeSelect.appendChild(opt);
+      }
+      themeSelect.value = getActiveBrowserTheme();
+      themeSelect.addEventListener("change", async () => {
+        const mode = themeSelect.value || "system";
+        applyBrowserThemePrefs(mode);
+        applyUrlbarThemeEverywhere({ ...currentTheme, browser_theme: mode });
+        applyBrowserThemeToDoc(doc, mode);
+        try {
+          await fetch("http://127.0.0.1:8765/api/system/theme", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ browser_theme: mode }),
+          });
+        } catch {}
+      });
+      themeRow.append(themeLabel, themeSelect);
+      themeCard.append(themeTitle, themeRow);
+
+      // --- Карточка 5: Приватность инкогнито и Удаление всех данных ---
+      const clearCard = doc.createElementNS(htmlNs, "div");
+      clearCard.className = "lc-pref-card";
+      clearCard.style.marginTop = "16px";
+      const clearTitle = doc.createElementNS(htmlNs, "h2");
+      clearTitle.className = "lc-pref-title";
+      clearTitle.textContent = "Приватность инкогнито и удаление всех данных";
+      const clearDesc = doc.createElementNS(htmlNs, "p");
+      clearDesc.className = "lc-pref-desc";
+      clearDesc.textContent = "В режиме инкогнито отключены сохранение файлов куки и все разрешения вкладок. Кнопка ниже полностью очищает историю, куки, кэш, хранилища сайтов, разрешения и открытые вкладки.";
+      const clearBtn = doc.createElementNS(htmlNs, "button");
+      clearBtn.type = "button";
+      clearBtn.textContent = "🗑️ Удалить все данные браузера";
+      clearBtn.style.cssText = "background:#b3261e;color:#fff;border:none;border-radius:18px;padding:8px 16px;font-weight:600;cursor:pointer;";
+      const clearStatus = doc.createElementNS(htmlNs, "span");
+      clearStatus.className = "lc-pref-status";
+      clearStatus.style.marginLeft = "12px";
+      clearBtn.addEventListener("click", async () => {
+        const ok = Services.prompt.confirm(
+          pwin,
+          "Удалить все данные LittleChrome?",
+          "Будут полностью удалены история, куки, кэш, данные сайтов, разрешения и закрыты все вкладки. Продолжить?"
+        );
+        if (!ok) return;
+        clearBtn.disabled = true;
+        clearBtn.textContent = "⏳ Удаление…";
+        await clearAllBrowserDataDesktop();
+        clearBtn.disabled = false;
+        clearBtn.textContent = "🗑️ Удалить все данные браузера";
+        clearStatus.textContent = "Все данные удалены ✓";
+      });
+      clearCard.append(clearTitle, clearDesc, clearBtn, clearStatus);
+
+      box.append(pageHeader, card, dnsCard, searchCard, themeCard, clearCard);
       mainPane.appendChild(box);
 
       const refreshEngineLine = async () => {
@@ -1055,8 +1511,17 @@
   }
 
   async function minimizeMemoryNow(discardAllBackground = true) {
+    // Фиксируем честный снимок Private WS ДО triggerHeapMinimize() и выгрузки вкладок,
+    // чтобы бейдж «✓ −X МБ» показывал реальное чистое освобождение после стабилизации (без завышения).
+    const beforeRust = await fetchRustEngineMemory(true);
     const beforeInfo = await getCachedProcInfo(true);
-    const beforeBytes = getTotalBrowserBytes(beforeInfo);
+    const beforeProcBytes = getTotalBrowserBytes(beforeInfo);
+    const beforePriv =
+      beforeRust && beforeRust.private_ws_bytes > 0
+        ? beforeRust.private_ws_bytes
+        : beforeRust && beforeRust.working_set_bytes > 0
+          ? beforeRust.working_set_bytes
+          : beforeProcBytes;
     let discardedCount = 0;
 
     if (discardAllBackground) {
@@ -1078,21 +1543,21 @@
     await sleepMs(850);
 
     const midInfo = await getCachedProcInfo(true);
-    const trimStats = await requestOsWorkingSetTrim(midInfo, "all");
+    await requestOsWorkingSetTrim(midInfo, "all");
 
     await sleepMs(350);
 
+    const afterRust = await fetchRustEngineMemory(true);
     const afterInfo = await getCachedProcInfo(true);
-    const afterBytes = getTotalBrowserBytes(afterInfo);
-    const procFreed = Math.max(0, beforeBytes - afterBytes);
-    const wsFreed =
-      trimStats && Number.isFinite(trimStats.freed_priv_ws_bytes)
-        ? trimStats.freed_priv_ws_bytes
-        : trimStats && Number.isFinite(trimStats.freed_ws_bytes)
-          ? trimStats.freed_ws_bytes
-          : 0;
-    const freedBytes = Math.max(procFreed, wsFreed);
-    return { discardedCount, beforeBytes, afterBytes, freedBytes };
+    const afterProcBytes = getTotalBrowserBytes(afterInfo);
+    const afterPriv =
+      afterRust && afterRust.private_ws_bytes > 0
+        ? afterRust.private_ws_bytes
+        : afterRust && afterRust.working_set_bytes > 0
+          ? afterRust.working_set_bytes
+          : afterProcBytes;
+    const freedBytes = Math.max(0, beforePriv - afterPriv);
+    return { discardedCount, beforeBytes: beforePriv, afterBytes: afterPriv, freedBytes };
   }
 
   // Экспортируем для диагностики/бенчмарка через RDP
@@ -1773,6 +2238,7 @@
         .catch(() => {});
 
       applyUrlbarThemeToWindow(win, currentTheme);
+      enforceIncognitoWindowHardening(win);
 
       // --- 4.1 Карточка ОЗУ при наведении на вкладку ---
       let lastHoveredTab = null;
@@ -2000,8 +2466,9 @@
       async function refreshMemoryBtn(force = false) {
         if (!memBtn || !memBtn.isConnected) return;
         if (isTabDragActive(win)) return;
-        // Основной опрос — напрямую через нативный Rust-движок (/api/engine/memory) без JS-нагрузки на Gecko
-        const rustMem = await fetchRustEngineMemory(force);
+        if (!force && win.windowState === win.STATE_MINIMIZED) return;
+        // Облегчённый опрос (?summary=1 без массива processes) через нативный Rust-движок
+        const rustMem = await fetchRustEngineMemorySummary(force);
         let displayBytes = 0;
         let wsBytes = 0;
         let commitBytes = 0;
@@ -2025,11 +2492,12 @@
       }
 
       refreshMemoryBtn(true);
-      const ramTimer = win.setInterval(() => refreshMemoryBtn(false), 4000);
+      const ramTimer = win.setInterval(() => refreshMemoryBtn(false), 5000);
 
-      // Гидрационно-адаптивный неблокирующий пост-нагрузочный сброс кэшей (SPA / Spotify):
-      // первый замер через +5с, затем каждые 2.5с (до 6 проверок / ~17.5с макс), ждёт стабилизации роста PrivWS
-      // (или >= 10с при > 180 МБ), выполняет ASYNC-ONLY shed + /api/engine/purge и поддерживает spike re-arm (> +120 МБ через 10с).
+      // Гидрационно-адаптивный неблокирующий пост-нагрузочный сброс кэшей (Home & SPA / Spotify):
+      // координируется с Rust-губернатором через `mode: "post_load"` (`curPriv >= 62 МБ` для быстрого сброса about:home),
+      // а после 1-го сброса делает лёгкую проверку на +5.5с (и до +8.5с при продолжающемся росте),
+      // срабатывая повторно ТОЛЬКО при реальном пост-гидрационном росте >= 130 МБ и +55 МБ через >= 7с.
       const MB = 1024 * 1024;
       let postLoadSettleTimer = null;
       let postLoadSettleSeq = 0;
@@ -2043,7 +2511,81 @@
         let prevPriv = null;
         let checkIdx = 0;
         let shedCount = 0;
+        let observerStage = 0;
         const MAX_CHECKS = 6;
+
+        const executePostLoadShed = async (settleWaitMs, fallbackPriv) => {
+          triggerAsyncCacheShed();
+          await sleepMs(settleWaitMs);
+          if (seq !== postLoadSettleSeq || isTabDragActive(win)) return null;
+
+          let postPriv = fallbackPriv;
+          try {
+            const pResp = await fetch("http://127.0.0.1:8765/api/engine/purge", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ mode: "post_load", exclude_pids: [] }),
+            });
+            if (pResp.ok) {
+              const pData = await pResp.json();
+              if (
+                pData &&
+                Number.isFinite(pData.after_priv_ws_bytes) &&
+                pData.after_priv_ws_bytes > 0
+              ) {
+                postPriv = pData.after_priv_ws_bytes;
+              }
+            }
+          } catch {}
+
+          await sleepMs(250);
+          const afterSnap = await fetchRustEngineMemorySummary(true);
+          if (afterSnap && afterSnap.private_ws_bytes > 0) {
+            postPriv = afterSnap.private_ws_bytes;
+          }
+          lastPostShedPrivBytes = postPriv;
+          lastPostLoadShedAt = Date.now();
+          shedCount++;
+          refreshMemoryBtn(false);
+          return postPriv;
+        };
+
+        const runPostShedObserver = async () => {
+          postLoadSettleTimer = null;
+          if (seq !== postLoadSettleSeq) return;
+          if (isTabDragActive(win)) {
+            if (observerStage === 1) {
+              observerStage = 2;
+              postLoadSettleTimer = win.setTimeout(runPostShedObserver, 3000);
+            }
+            return;
+          }
+          try {
+            const snap = await fetchRustEngineMemorySummary(true);
+            if (seq !== postLoadSettleSeq || !snap || !snap.ok) return;
+            const curPriv =
+              snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap.working_set_bytes || 0;
+            const sinceLastShed = Date.now() - lastPostLoadShedAt;
+            const needsSecondShed =
+              curPriv >= 130 * MB &&
+              curPriv > lastPostShedPrivBytes + 55 * MB &&
+              sinceLastShed >= 7000;
+            if (needsSecondShed) {
+              await executePostLoadShed(950, curPriv);
+              return;
+            }
+            // Если на +5.5с память продолжает расти (многоэтапная гидрация SPA), делаем один финальный замер на +8.5с
+            const stillClimbing =
+              prevPriv !== null &&
+              curPriv > prevPriv + 12 * MB &&
+              curPriv > lastPostShedPrivBytes + 25 * MB;
+            prevPriv = curPriv;
+            if (observerStage === 1 && stillClimbing) {
+              observerStage = 2;
+              postLoadSettleTimer = win.setTimeout(runPostShedObserver, 3000);
+            }
+          } catch {}
+        };
 
         const runSettleCheck = async () => {
           postLoadSettleTimer = null;
@@ -2081,8 +2623,8 @@
             const sinceLastShed = now - lastPostLoadShedAt;
             const spikeRearmAllowed =
               lastPostLoadShedAt > 0 &&
-              sinceLastShed >= 10000 &&
-              curPriv > lastPostShedPrivBytes + 120 * MB;
+              sinceLastShed >= 18000 &&
+              curPriv > lastPostShedPrivBytes + 140 * MB;
 
             if (lastPostLoadShedAt > 0 && sinceLastShed < 30000 && !spikeRearmAllowed) {
               prevPriv = curPriv;
@@ -2096,49 +2638,17 @@
             const stabilizedAndHeavy =
               prevPriv !== null &&
               Math.abs(curPriv - prevPriv) < 18 * MB &&
-              (curPriv >= 140 * MB || gpuCommit > 180 * MB);
+              (curPriv >= 62 * MB || gpuCommit > 160 * MB);
             const overdueAndHeavy = elapsed >= 10000 && curPriv > 180 * MB;
             prevPriv = curPriv;
 
             if (stabilizedAndHeavy || overdueAndHeavy) {
               if (isTabDragActive(win)) return;
-              triggerAsyncCacheShed();
-              await sleepMs(1300);
-              if (seq !== postLoadSettleSeq || isTabDragActive(win)) return;
-
-              let postPriv = curPriv;
-              try {
-                const pResp = await fetch("http://127.0.0.1:8765/api/engine/purge", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ mode: "all", exclude_pids: [] }),
-                });
-                if (pResp.ok) {
-                  const pData = await pResp.json();
-                  if (
-                    pData &&
-                    Number.isFinite(pData.after_priv_ws_bytes) &&
-                    pData.after_priv_ws_bytes > 0
-                  ) {
-                    postPriv = pData.after_priv_ws_bytes;
-                  }
-                }
-              } catch {}
-
-              await sleepMs(250);
-              const afterSnap = await fetchRustEngineMemory(true);
-              if (afterSnap && afterSnap.private_ws_bytes > 0) {
-                postPriv = afterSnap.private_ws_bytes;
-              }
-              lastPostShedPrivBytes = postPriv;
-              lastPostLoadShedAt = Date.now();
-              shedCount++;
-              refreshMemoryBtn(false);
-              // Одноразовая контрольная проверка через 10.2с для многоэтапной SPA-гидрации (spike re-arm > +120 МБ без повторного STATE_STOP)
-              if (shedCount === 1 && seq === postLoadSettleSeq) {
+              const postPriv = await executePostLoadShed(1300, curPriv);
+              if (postPriv !== null && shedCount === 1 && seq === postLoadSettleSeq) {
                 prevPriv = postPriv;
-                checkIdx = MAX_CHECKS - 1;
-                postLoadSettleTimer = win.setTimeout(runSettleCheck, 10200);
+                observerStage = 1;
+                postLoadSettleTimer = win.setTimeout(runPostShedObserver, 5500);
               }
               return;
             }
@@ -2270,6 +2780,28 @@
 
   startThemeSyncLoop();
   rescheduleAutoClean();
+  // Откладываем инициализацию SearchService на 2.5с (и пропускаем после миграции v2), чтобы не тормозить холодный старт
+  {
+    const w = Services.wm.getMostRecentWindow("navigator:browser");
+    if (w) {
+      w.setTimeout(() => configureLittleChromeSearchEngines(false), 2500);
+    } else {
+      try {
+        const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+        globalThis.__lcSearchInitTimer = timer;
+        timer.initWithCallback(
+          () => {
+            delete globalThis.__lcSearchInitTimer;
+            configureLittleChromeSearchEngines(false);
+          },
+          2500,
+          Ci.nsITimer.TYPE_ONE_SHOT
+        );
+      } catch {
+        configureLittleChromeSearchEngines(false);
+      }
+    }
+  }
 
   // В продакшн-запуске (без явного --rdp-port) закрываем DevToolsServer через 2.5с,
   // освобождая ~18-30 МБ Commit / ~6-12 МБ PrivWS родительского процесса.

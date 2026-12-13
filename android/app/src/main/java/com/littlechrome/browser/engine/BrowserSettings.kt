@@ -12,6 +12,15 @@ data class UrlBarColorPreset(
     val hex: String,
 )
 
+data class DnsPreset(
+    val id: String,
+    val label: String,
+    val subtitle: String,
+    val trrMode: Int,
+    val dohUri: String,
+    val bootstrapAddr: String,
+)
+
 data class BrowserSettingsState(
     val themeMode: String = THEME_DARK,
     val urlBarColorHex: String = DEFAULT_URL_BAR_HEX,
@@ -20,6 +29,10 @@ data class BrowserSettingsState(
     val autoHibernateBackgroundTabs: Boolean = true,
     val trackerBlockerEnabled: Boolean = true,
     val searchEngine: String = SEARCH_GOOGLE,
+    val privateSearchEngine: String = SEARCH_DUCKDUCKGO,
+    val dnsProvider: String = DNS_CLOUDFLARE,
+    val autoTranslateEnabled: Boolean = true,
+    val translateTargetLang: String = "ru",
     val vaultServerUrl: String = "",
     val vaultEmail: String = "",
 ) {
@@ -27,12 +40,28 @@ data class BrowserSettingsState(
         const val THEME_SYSTEM = "system"
         const val THEME_DARK = "dark"
         const val THEME_LIGHT = "light"
+        const val THEME_AMOLED = "amoled"
+        const val THEME_MIDNIGHT = "midnight"
+        const val THEME_EMERALD = "emerald"
 
+        // Yandex removed; Tor added. Incognito strictly restricted to DuckDuckGo or Tor.
         const val SEARCH_GOOGLE = "google"
         const val SEARCH_DUCKDUCKGO = "duckduckgo"
-        const val SEARCH_YANDEX = "yandex"
+        const val SEARCH_TOR = "tor"
+
+        const val DNS_SYSTEM = "system"
+        const val DNS_CLOUDFLARE = "cloudflare"
+        const val DNS_GOOGLE = "google"
+        const val DNS_OPENDNS = "opendns"
 
         const val DEFAULT_URL_BAR_HEX = "#303134"
+
+        val DNS_PRESETS = listOf(
+            DnsPreset(DNS_CLOUDFLARE, "Cloudflare", "1.1.1.1 (DoH)", 2, "https://mozilla.cloudflare-dns.com/dns-query", "1.1.1.1"),
+            DnsPreset(DNS_GOOGLE, "Google", "8.8.8.8 (DoH)", 2, "https://dns.google/dns-query", "8.8.8.8"),
+            DnsPreset(DNS_OPENDNS, "OpenDNS", "208.67.222.222 (DoH)", 2, "https://doh.opendns.com/dns-query", "208.67.222.222"),
+            DnsPreset(DNS_SYSTEM, "Системный", "DNS сети", 0, "", ""),
+        )
 
         val URL_BAR_PRESETS = listOf(
             UrlBarColorPreset("default", "Стандарт", "#303134"),
@@ -44,7 +73,30 @@ data class BrowserSettingsState(
             UrlBarColorPreset("obsidian", "Обсидиан", "#17181B"),
         )
 
+        val TRANSLATE_LANGS = listOf(
+            "ru" to "Русский",
+            "en" to "English",
+            "uk" to "Українська",
+            "de" to "Deutsch",
+            "es" to "Español",
+        )
+
         val AUTO_CLEAN_INTERVALS = listOf(1, 5, 10, 15, 30, 60, 120, 180)
+
+        fun resolveDns(providerId: String): DnsPreset =
+            DNS_PRESETS.firstOrNull { it.id.equals(providerId, ignoreCase = true) }
+                ?: DNS_PRESETS.last()
+
+        fun sanitizeNormalSearch(engine: String?): String = when (engine?.trim()?.lowercase()) {
+            SEARCH_DUCKDUCKGO -> SEARCH_DUCKDUCKGO
+            SEARCH_TOR -> SEARCH_TOR
+            else -> SEARCH_GOOGLE // Legacy "yandex" auto-migrated to Google
+        }
+
+        fun sanitizePrivateSearch(engine: String?): String = when (engine?.trim()?.lowercase()) {
+            SEARCH_TOR -> SEARCH_TOR
+            else -> SEARCH_DUCKDUCKGO // Incognito strictly DuckDuckGo or Tor only
+        }
     }
 }
 
@@ -67,15 +119,27 @@ class BrowserSettings(context: Context) {
         autoCleanIntervalMinutes = prefs.getInt(KEY_AUTO_CLEAN_INTERVAL, 10).coerceIn(1, 180),
         autoHibernateBackgroundTabs = prefs.getBoolean(KEY_AUTO_HIBERNATE, true),
         trackerBlockerEnabled = prefs.getBoolean(KEY_TRACKER_BLOCKER, true),
-        searchEngine = prefs.getString(KEY_SEARCH_ENGINE, BrowserSettingsState.SEARCH_GOOGLE)
-            ?: BrowserSettingsState.SEARCH_GOOGLE,
+        searchEngine = BrowserSettingsState.sanitizeNormalSearch(
+            prefs.getString(KEY_SEARCH_ENGINE, BrowserSettingsState.SEARCH_GOOGLE)
+        ),
+        privateSearchEngine = BrowserSettingsState.sanitizePrivateSearch(
+            prefs.getString(KEY_PRIVATE_SEARCH_ENGINE, BrowserSettingsState.SEARCH_DUCKDUCKGO)
+        ),
+        dnsProvider = prefs.getString(KEY_DNS_PROVIDER, BrowserSettingsState.DNS_CLOUDFLARE)
+            ?: BrowserSettingsState.DNS_CLOUDFLARE,
+        autoTranslateEnabled = prefs.getBoolean(KEY_AUTO_TRANSLATE, true),
+        translateTargetLang = prefs.getString(KEY_TRANSLATE_LANG, "ru") ?: "ru",
         vaultServerUrl = prefs.getString(KEY_VAULT_SERVER_URL, "") ?: "",
         vaultEmail = prefs.getString(KEY_VAULT_EMAIL, "") ?: "",
     )
 
     fun update(transform: (BrowserSettingsState) -> BrowserSettingsState) {
         val next = transform(_state.value).let {
-            it.copy(autoCleanIntervalMinutes = it.autoCleanIntervalMinutes.coerceIn(1, 180))
+            it.copy(
+                autoCleanIntervalMinutes = it.autoCleanIntervalMinutes.coerceIn(1, 180),
+                searchEngine = BrowserSettingsState.sanitizeNormalSearch(it.searchEngine),
+                privateSearchEngine = BrowserSettingsState.sanitizePrivateSearch(it.privateSearchEngine),
+            )
         }
         _state.value = next
         prefs.edit()
@@ -86,6 +150,10 @@ class BrowserSettings(context: Context) {
             .putBoolean(KEY_AUTO_HIBERNATE, next.autoHibernateBackgroundTabs)
             .putBoolean(KEY_TRACKER_BLOCKER, next.trackerBlockerEnabled)
             .putString(KEY_SEARCH_ENGINE, next.searchEngine)
+            .putString(KEY_PRIVATE_SEARCH_ENGINE, next.privateSearchEngine)
+            .putString(KEY_DNS_PROVIDER, next.dnsProvider)
+            .putBoolean(KEY_AUTO_TRANSLATE, next.autoTranslateEnabled)
+            .putString(KEY_TRANSLATE_LANG, next.translateTargetLang)
             .putString(KEY_VAULT_SERVER_URL, next.vaultServerUrl.trim())
             .putString(KEY_VAULT_EMAIL, next.vaultEmail.trim().lowercase())
             .apply()
@@ -100,6 +168,10 @@ class BrowserSettings(context: Context) {
         private const val KEY_AUTO_HIBERNATE = "auto_hibernate_bg_tabs"
         private const val KEY_TRACKER_BLOCKER = "tracker_blocker_enabled"
         private const val KEY_SEARCH_ENGINE = "search_engine"
+        private const val KEY_PRIVATE_SEARCH_ENGINE = "private_search_engine"
+        private const val KEY_DNS_PROVIDER = "dns_provider"
+        private const val KEY_AUTO_TRANSLATE = "auto_translate_enabled"
+        private const val KEY_TRANSLATE_LANG = "translate_target_lang"
         private const val KEY_VAULT_SERVER_URL = "vault_server_url"
         private const val KEY_VAULT_EMAIL = "vault_email"
     }

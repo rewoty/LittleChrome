@@ -1,6 +1,7 @@
 package com.littlechrome.browser.ui
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -40,6 +41,48 @@ private val LittleChromeDarkScheme = darkColorScheme(
     outline = Color(0xFF3C4043),
 )
 
+private val LittleChromeAmoledScheme = darkColorScheme(
+    primary = Color(0xFFA8C7FA),
+    onPrimary = Color(0xFF062E6F),
+    secondary = Color(0xFF81C995),
+    onSecondary = Color(0xFF0A3818),
+    background = Color(0xFF000000),
+    onBackground = Color(0xFFF1F3F4),
+    surface = Color(0xFF0C0D0F),
+    onSurface = Color(0xFFF1F3F4),
+    surfaceVariant = Color(0xFF18191C),
+    onSurfaceVariant = Color(0xFF9AA0A6),
+    outline = Color(0xFF2A2C30),
+)
+
+private val LittleChromeMidnightScheme = darkColorScheme(
+    primary = Color(0xFF7DD3FC),
+    onPrimary = Color(0xFF082F49),
+    secondary = Color(0xFF6EE7B7),
+    onSecondary = Color(0xFF064E3B),
+    background = Color(0xFF0F172A),
+    onBackground = Color(0xFFE2E8F0),
+    surface = Color(0xFF1E293B),
+    onSurface = Color(0xFFE2E8F0),
+    surfaceVariant = Color(0xFF27354A),
+    onSurfaceVariant = Color(0xFF94A3B8),
+    outline = Color(0xFF334155),
+)
+
+private val LittleChromeEmeraldScheme = darkColorScheme(
+    primary = Color(0xFF6EE7B7),
+    onPrimary = Color(0xFF052E16),
+    secondary = Color(0xFFA7F3D0),
+    onSecondary = Color(0xFF064E3B),
+    background = Color(0xFF0D1F1A),
+    onBackground = Color(0xFFE6F4EF),
+    surface = Color(0xFF142C25),
+    onSurface = Color(0xFFE6F4EF),
+    surfaceVariant = Color(0xFF1D3B32),
+    onSurfaceVariant = Color(0xFF93B8AC),
+    outline = Color(0xFF2B4F44),
+)
+
 private val LittleChromeLightScheme = lightColorScheme(
     primary = ChromeColors.LightAccent,
     onPrimary = Color.White,
@@ -74,17 +117,28 @@ fun isColorLight(color: Color): Boolean {
 }
 
 @Composable
+fun resolveThemeIsLight(themeMode: String): Boolean = when (themeMode) {
+    BrowserSettingsState.THEME_LIGHT -> true
+    BrowserSettingsState.THEME_SYSTEM -> !isSystemInDarkTheme()
+    else -> false
+}
+
+@Composable
 fun LittleChromeTheme(
     themeMode: String,
     content: @Composable () -> Unit,
 ) {
-    val useDark = when (themeMode) {
-        BrowserSettingsState.THEME_LIGHT -> false
-        BrowserSettingsState.THEME_DARK -> true
-        else -> isSystemInDarkTheme()
+    val isSysDark = isSystemInDarkTheme()
+    val scheme: ColorScheme = when (themeMode) {
+        BrowserSettingsState.THEME_LIGHT -> LittleChromeLightScheme
+        BrowserSettingsState.THEME_AMOLED -> LittleChromeAmoledScheme
+        BrowserSettingsState.THEME_MIDNIGHT -> LittleChromeMidnightScheme
+        BrowserSettingsState.THEME_EMERALD -> LittleChromeEmeraldScheme
+        BrowserSettingsState.THEME_SYSTEM -> if (isSysDark) LittleChromeDarkScheme else LittleChromeLightScheme
+        else -> LittleChromeDarkScheme
     }
     MaterialTheme(
-        colorScheme = if (useDark) LittleChromeDarkScheme else LittleChromeLightScheme,
+        colorScheme = scheme,
         content = content,
     )
 }

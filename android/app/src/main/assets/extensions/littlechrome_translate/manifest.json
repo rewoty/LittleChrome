@@ -1,0 +1,28 @@
+{
+  "manifest_version": 2,
+  "name": "LittleChrome Fast Translator",
+  "version": "1.0.2",
+  "description": "Google-speed viewport-first automatic page translator for LittleChrome Android.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "translate@littlechrome.local"
+    }
+  },
+  "permissions": [
+    "<all_urls>",
+    "tabs",
+    "geckoViewAddons",
+    "nativeMessaging"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

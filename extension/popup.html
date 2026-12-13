@@ -46,13 +46,43 @@
     </label>
   </section>
 
-  <!-- ===== КАСТОМИЗАЦИЯ ЦВЕТА АДРЕСНОЙ СТРОКИ ===== -->
+  <!-- ===== АВТОМАТИЧЕСКИЙ ПЕРЕВОД СТРАНИЦ (GOOGLE-SPEED) ===== -->
+  <section class="blocker-bar" style="gap:6px;flex-wrap:wrap;">
+    <span class="blocker-text">🌐 Автоперевод</span>
+    <select id="translate-lang" style="background:transparent;color:inherit;border:1px solid rgba(128,128,128,.35);border-radius:8px;padding:2px 6px;font-size:11px;">
+      <option value="ru">Русский</option>
+      <option value="en">English</option>
+      <option value="uk">Українська</option>
+      <option value="de">Deutsch</option>
+      <option value="es">Español</option>
+    </select>
+    <button id="btn-translate-now" class="link-btn" type="button" style="font-size:11px;">Перевести</button>
+    <label class="switch-inline">
+      <input id="translate-toggle" type="checkbox" checked />
+      <span>Авто</span>
+    </label>
+  </section>
+
+  <!-- ===== ТЕМА БРАУЗЕРА И ЦВЕТ АДРЕСНОЙ СТРОКИ ===== -->
   <details id="theme-box" class="theme-card">
     <summary class="theme-summary">
-      <span>🎨 Цвет адресной строки</span>
+      <span>🎨 Тема браузера и адресная строка</span>
       <span id="theme-saved" class="theme-saved"></span>
     </summary>
     <div class="theme-body">
+      <div class="picker-inline" style="margin-bottom:8px;">
+        <label class="picker-item" style="width:100%;justify-content:space-between;">
+          <span>Тема всего браузера</span>
+          <select id="select-browser-theme" style="background:#202124;color:#e8eaed;border:1px solid #3c4043;border-radius:8px;padding:3px 8px;font-size:12px;">
+            <option value="system">Системная</option>
+            <option value="dark">Тёмная (Chrome)</option>
+            <option value="light">Светлая</option>
+            <option value="amoled">AMOLED Чёрная</option>
+            <option value="midnight">Полночь (Синяя)</option>
+            <option value="emerald">Изумрудная</option>
+          </select>
+        </label>
+      </div>
       <div class="swatch-row">
         <button class="swatch" data-bg="" data-border="" type="button" title="Авто">Авто</button>
         <button class="swatch" data-bg="#202124" data-border="#8ab4f8" style="background:#202124" type="button" title="Графит"></button>

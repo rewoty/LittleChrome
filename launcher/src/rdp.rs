@@ -87,7 +87,7 @@ pub fn setup_browser_via_rdp(
 
     let deadline = Instant::now() + timeout;
     let stream = loop {
-        match TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(35)) {
             Ok(s) => break s,
             Err(err) => {
                 if Instant::now() >= deadline {
@@ -96,11 +96,12 @@ pub fn setup_browser_via_rdp(
                         timeout.as_secs()
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(12));
             }
         }
     };
 
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -112,7 +113,13 @@ pub fn setup_browser_via_rdp(
     // 1. Читаем приветственный пакет от root actor Firefox
     let _greeting = read_packet(&mut reader)?;
 
-    // 2. Запрашиваем root actors для получения addonsActor
+    // 2. СНАЧАЛА выполняем parent-process bootstrap JS (мгновенно монтируем Chrome UI и #lc-memory-saver-btn!)
+    let runtime_status = match bootstrap_js {
+        Some(js) if !js.trim().is_empty() => evaluate_parent_js(&mut writer, &mut reader, js),
+        _ => Ok("skipped".to_string()),
+    };
+
+    // 3. Затем запрашиваем root actors для получения addonsActor и устанавливаем расширение
     send_packet(&mut writer, &json!({ "to": "root", "type": "getRoot" }))?;
 
     let addons_actor = loop {
@@ -125,7 +132,6 @@ pub fn setup_browser_via_rdp(
         }
     };
 
-    // 3. Устанавливаем наше расширение
     let canonical = std::fs::canonicalize(addon_dir).unwrap_or_else(|_| addon_dir.to_path_buf());
     let addon_path = normalize_addon_path(&canonical);
 
@@ -154,12 +160,6 @@ pub fn setup_browser_via_rdp(
                 .unwrap_or(err);
             return Err(format!("Ошибка установки расширения в Firefox: {detail}"));
         }
-    };
-
-    // 4. Выполняем parent-process bootstrap JS (ребрендинг + ОЗУ вкладок на hover)
-    let runtime_status = match bootstrap_js {
-        Some(js) if !js.trim().is_empty() => evaluate_parent_js(&mut writer, &mut reader, js),
-        _ => Ok("skipped".to_string()),
     };
 
     Ok(RdpSetupResult {

@@ -177,6 +177,21 @@ class VaultManager(context: Context) : Autocomplete.StorageDelegate {
         )
     }
 
+    fun wipeLocalVault() {
+        encryptionKey = null
+        authToken = null
+        currentVault = VaultData()
+        runCatching { if (vaultFile.exists()) vaultFile.delete() }
+        _state.value = VaultUiState(
+            isUnlocked = false,
+            hasLocalVault = false,
+            email = "",
+            serverUrl = "",
+            items = emptyList(),
+            statusMessage = "Локальное хранилище удалено",
+        )
+    }
+
     suspend fun saveItem(
         name: String,
         url: String,

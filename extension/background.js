@@ -207,22 +207,33 @@ function getPublicStatus() {
   };
 }
 
+const tabBadgeCache = new Map();
+
+function setTabBadgeIfChanged(tabId, text, color) {
+  const prev = tabBadgeCache.get(tabId);
+  if (prev === text) return;
+  tabBadgeCache.set(tabId, text);
+  if (text && color) {
+    browser.browserAction.setBadgeBackgroundColor({ tabId, color }).catch(() => {});
+  }
+  browser.browserAction.setBadgeText({ tabId, text }).catch(() => {});
+}
+
 function updateBadgeForTab(tabId, url) {
   if (!tabId) return;
   if (!state.encryptionKey || !state.token) {
-    browser.browserAction.setBadgeText({ tabId, text: "" }).catch(() => {});
+    setTabBadgeIfChanged(tabId, "", null);
     return;
   }
   if (!url || !/^https?:\/\//i.test(url) || VaultDomain.isVaultServerUrl(url, state.serverUrl)) {
-    browser.browserAction.setBadgeText({ tabId, text: "" }).catch(() => {});
+    setTabBadgeIfChanged(tabId, "", null);
     return;
   }
   const matches = VaultDomain.matchItems(state.vault.items, url);
   if (matches.length > 0) {
-    browser.browserAction.setBadgeBackgroundColor({ tabId, color: "#1a73e8" }).catch(() => {});
-    browser.browserAction.setBadgeText({ tabId, text: String(matches.length) }).catch(() => {});
+    setTabBadgeIfChanged(tabId, String(matches.length), "#1a73e8");
   } else {
-    browser.browserAction.setBadgeText({ tabId, text: "" }).catch(() => {});
+    setTabBadgeIfChanged(tabId, "", null);
   }
 }
 
@@ -354,6 +365,7 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
 browser.tabs.onRemoved.addListener((tabId) => {
   state.pendingSaves.delete(tabId);
+  tabBadgeCache.delete(tabId);
 });
 
 browser.runtime.onMessage.addListener((msg, sender) => {
@@ -509,10 +521,127 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     case "SET_BLOCKER_ENABLED":
       return LiteBlocker.setEnabled(msg.enabled);
 
+    case "GET_TRANSLATE_CONFIG":
+      return Promise.resolve({ ...translateConfig });
+
+    case "SET_TRANSLATE_CONFIG":
+      return (async () => {
+        if (typeof msg.autoTranslate === "boolean") translateConfig.autoTranslate = msg.autoTranslate;
+        if (typeof msg.targetLang === "string" && msg.targetLang) translateConfig.targetLang = msg.targetLang;
+        await browser.storage.local.set({ translateConfig });
+        return { ...translateConfig };
+      })();
+
+    case "TRANSLATE_BATCH":
+      return translateBatchFast(msg.texts || [], msg.targetLang || translateConfig.targetLang)
+        .then((translated) => ({ translated }));
+
+    case "TRANSLATE_ACTIVE_TAB":
+      return (async () => {
+        const tabs = await browser.tabs.query({ active: true, currentWindow: true });
+        if (tabs[0] && tabs[0].id != null) {
+          await browser.tabs.sendMessage(tabs[0].id, {
+            type: "LC_TRANSLATE_NOW",
+            targetLang: msg.targetLang || translateConfig.targetLang,
+          }).catch(() => {});
+        }
+        return { ok: true };
+      })();
+
     default:
       return undefined;
   }
 });
+
+// ==================== БЫСТРЫЙ ПЕРЕВОДЧИК СТРАНИЦ (GOOGLE-SPEED BATCH + LRU) ====================
+const TRANSLATE_CACHE_MAX = 4000;
+const translateCache = new Map();
+const translateConfig = { autoTranslate: true, targetLang: "ru" };
+
+browser.storage.local.get("translateConfig").then((res) => {
+  if (res && res.translateConfig) {
+    if (typeof res.translateConfig.autoTranslate === "boolean") {
+      translateConfig.autoTranslate = res.translateConfig.autoTranslate;
+    }
+    if (res.translateConfig.targetLang) {
+      translateConfig.targetLang = res.translateConfig.targetLang;
+    }
+  }
+}).catch(() => {});
+
+function tCacheGet(key) {
+  if (!translateCache.has(key)) return undefined;
+  const v = translateCache.get(key);
+  translateCache.delete(key);
+  translateCache.set(key, v);
+  return v;
+}
+
+function tCacheSet(key, val) {
+  if (translateCache.size >= TRANSLATE_CACHE_MAX) {
+    const oldest = translateCache.keys().next().value;
+    if (oldest !== undefined) translateCache.delete(oldest);
+  }
+  translateCache.set(key, val);
+}
+
+async function translateBatchFast(texts, targetLang) {
+  const tl = targetLang || "ru";
+  const result = new Array(texts.length);
+  const miss = [];
+  for (let i = 0; i < texts.length; i++) {
+    const hit = tCacheGet(`${tl}|${texts[i]}`);
+    if (hit !== undefined) result[i] = hit;
+    else miss.push({ idx: i, text: texts[i] });
+  }
+  if (!miss.length) return result;
+
+  const chunks = [];
+  let cur = [], curLen = 0;
+  for (const item of miss) {
+    if (cur.length >= 28 || (cur.length > 0 && curLen + item.text.length > 1800)) {
+      chunks.push(cur); cur = []; curLen = 0;
+    }
+    cur.push(item); curLen += item.text.length;
+  }
+  if (cur.length) chunks.push(cur);
+
+  let cursor = 0;
+  async function worker() {
+    while (cursor < chunks.length) {
+      const chunk = chunks[cursor++];
+      const params = new URLSearchParams();
+      params.set("client", "dict-chrome-ex");
+      params.set("sl", "auto");
+      params.set("tl", tl);
+      for (const item of chunk) params.append("q", item.text);
+      try {
+        const resp = await fetch(`https://clients5.google.com/translate_a/t?${params.toString()}`, {
+          method: "GET",
+          credentials: "omit",
+        });
+        if (!resp.ok) continue;
+        const data = await resp.json();
+        if (Array.isArray(data)) {
+          for (let j = 0; j < chunk.length; j++) {
+            const entry = data[j];
+            const tr = Array.isArray(entry) ? entry[0] : (typeof entry === "string" ? entry : null);
+            if (tr) {
+              result[chunk[j].idx] = tr;
+              tCacheSet(`${tl}|${chunk[j].text}`, tr);
+            }
+          }
+        }
+      } catch {}
+    }
+  }
+  const lanes = Math.min(4, chunks.length);
+  await Promise.all(Array.from({ length: lanes }, () => worker()));
+  for (let i = 0; i < result.length; i++) {
+    if (result[i] === undefined) result[i] = texts[i];
+  }
+  return result;
+}
 
 // Фоновая синхронизация каждые 30 секунд работает ТОЛЬКО пока хранилище разблокировано
 let vaultSyncTimer = null;

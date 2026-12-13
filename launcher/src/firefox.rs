@@ -161,9 +161,13 @@ trademarkInfo = { \" \" }\n";
         }
     }
 
-    // Убираем устаревший перехват домашней/новой вкладки из extension-settings.json и prefs.js,
-    // оставшийся от старой версии расширения, чтобы домашняя страница никогда не сбрасывалась на виджеты
-    strip_legacy_newtab_override(profile_dir);
+    // Однократная миграция v2: убираем устаревший перехват домашней/новой вкладки из extension-settings.json и prefs.js,
+    // после чего ставим маркер `.littlechrome_migrated_v2`, чтобы не парсить JSON/prefs на каждом холодном старте.
+    let migrated_marker = profile_dir.join(".littlechrome_migrated_v2");
+    if !migrated_marker.exists() {
+        strip_legacy_newtab_override(profile_dir);
+        let _ = fs::write(&migrated_marker, "2\n");
+    }
 
     Ok(first_run)
 }

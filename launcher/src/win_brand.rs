@@ -262,6 +262,43 @@ pub fn init_com_for_thread() {
 #[cfg(not(target_os = "windows"))]
 pub fn init_com_for_thread() {}
 
+#[inline]
+fn eq_ascii_utf16(wide: &[u16], expected_ascii: &str) -> bool {
+    let bytes = expected_ascii.as_bytes();
+    wide.len() == bytes.len()
+        && wide
+            .iter()
+            .zip(bytes.iter())
+            .all(|(&w, &b)| w == b as u16)
+}
+
+#[cfg(target_os = "windows")]
+pub fn trim_current_process_ws() {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32EmptyWorkingSet(h_proc: *mut c_void) -> i32;
+        fn SetProcessWorkingSetSizeEx(
+            h_proc: *mut c_void,
+            min_size: usize,
+            max_size: usize,
+            flags: u32,
+        ) -> i32;
+    }
+
+    unsafe {
+        let cur = GetCurrentProcess();
+        if K32EmptyWorkingSet(cur) == 0 {
+            let _ = SetProcessWorkingSetSizeEx(cur, usize::MAX, usize::MAX, 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn trim_current_process_ws() {}
+
 #[cfg(target_os = "windows")]
 pub fn rebrand_browser_windows(
     icons: Option<&WindowIconHandles>,
@@ -305,8 +342,8 @@ pub fn rebrand_browser_windows(
 
         let mut cls = [0u16; 64];
         let cls_len = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
-        let is_mozilla_win = cls_len > 0
-            && String::from_utf16_lossy(&cls[..cls_len as usize]) == "MozillaWindowClass";
+        let is_mozilla_win =
+            cls_len > 0 && eq_ascii_utf16(&cls[..cls_len as usize], "MozillaWindowClass");
         if !is_mozilla_win {
             return 1;
         }

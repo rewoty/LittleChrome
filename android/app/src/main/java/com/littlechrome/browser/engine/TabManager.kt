@@ -145,7 +145,10 @@ class TabManager(
 
     fun closeTab(tabId: String) {
         sessions.remove(tabId)?.let { s ->
-            runCatching { s.close() }
+            runCatching {
+                s.purgeHistory()
+                s.close()
+            }
         }
         val remaining = _state.value.tabs.filterNot { it.id == tabId }
         if (remaining.isEmpty()) {
@@ -160,9 +163,31 @@ class TabManager(
         }
     }
 
+    /** Closes all open tabs & sessions and starts fresh with 1 clean Home tab. */
+    fun clearAllTabs() {
+        for (s in sessions.values) {
+            runCatching {
+                s.purgeHistory()
+                s.close()
+            }
+        }
+        sessions.clear()
+        _state.value = TabsUiState()
+        openNewTab(url = UrlHelper.HOME_URL, switchTo = true)
+    }
+
     fun navigateActiveTab(input: String) {
         val active = _state.value.activeTab ?: return
-        val targetUrl = UrlHelper.normalizeInputToUrl(input, settings.current.searchEngine)
+        val effectiveSearch = if (active.isPrivate) {
+            settings.current.privateSearchEngine
+        } else {
+            settings.current.searchEngine
+        }
+        val targetUrl = UrlHelper.normalizeInputToUrl(
+            rawInput = input,
+            searchEngine = effectiveSearch,
+            isPrivate = active.isPrivate,
+        )
         if (UrlHelper.isHomeUrl(targetUrl)) {
             goHome()
             return
@@ -334,8 +359,8 @@ class TabManager(
         }
         val sessionSettings = GeckoSessionSettings.Builder()
             .usePrivateMode(tab.isPrivate)
-            .useTrackingProtection(settings.current.trackerBlockerEnabled)
-            .suspendMediaWhenInactive(false)
+            .useTrackingProtection(settings.current.trackerBlockerEnabled || tab.isPrivate)
+            .suspendMediaWhenInactive(tab.isPrivate)
             .userAgentMode(
                 if (tab.isDesktopMode) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
                 else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
@@ -347,13 +372,13 @@ class TabManager(
             .build()
 
         val session = GeckoSession(sessionSettings)
-        attachDelegates(tab.id, session)
+        attachDelegates(tab.id, tab.isPrivate, session)
         session.open(runtime)
         sessions[tab.id] = session
         return session
     }
 
-    private fun attachDelegates(tabId: String, session: GeckoSession) {
+    private fun attachDelegates(tabId: String, isPrivateTab: Boolean, session: GeckoSession) {
         session.navigationDelegate = object : GeckoSession.NavigationDelegate {
             override fun onLocationChange(
                 session: GeckoSession,
@@ -382,7 +407,9 @@ class TabManager(
                 session: GeckoSession,
                 request: GeckoSession.NavigationDelegate.LoadRequest,
             ): GeckoResult<AllowOrDeny> {
-                if (settings.current.trackerBlockerEnabled && UrlHelper.isBlockedTrackerUrl(request.uri)) {
+                if ((settings.current.trackerBlockerEnabled || isPrivateTab) &&
+                    UrlHelper.isBlockedTrackerUrl(request.uri, isPrivateTab)
+                ) {
                     updateTab(tabId) { it.copy(blockedTrackers = it.blockedTrackers + 1) }
                     return GeckoResult.fromValue(AllowOrDeny.DENY)
                 }
@@ -393,7 +420,9 @@ class TabManager(
                 session: GeckoSession,
                 request: GeckoSession.NavigationDelegate.LoadRequest,
             ): GeckoResult<AllowOrDeny> {
-                if (settings.current.trackerBlockerEnabled && UrlHelper.isBlockedTrackerUrl(request.uri)) {
+                if ((settings.current.trackerBlockerEnabled || isPrivateTab) &&
+                    UrlHelper.isBlockedTrackerUrl(request.uri, isPrivateTab)
+                ) {
                     updateTab(tabId) { it.copy(blockedTrackers = it.blockedTrackers + 1) }
                     return GeckoResult.fromValue(AllowOrDeny.DENY)
                 }
@@ -405,19 +434,20 @@ class TabManager(
                 uri: String,
             ): GeckoResult<GeckoSession> {
                 val parentTab = _state.value.tabs.firstOrNull { it.id == tabId }
+                val childPrivate = parentTab?.isPrivate == true
                 val newTab = BrowserTab(
                     url = uri,
                     title = UrlHelper.displayTitleFor(uri, null),
-                    isPrivate = parentTab?.isPrivate == true,
+                    isPrivate = childPrivate,
                 )
                 val newSession = GeckoSession(
                     GeckoSessionSettings.Builder()
-                        .usePrivateMode(newTab.isPrivate)
-                        .useTrackingProtection(settings.current.trackerBlockerEnabled)
-                        .suspendMediaWhenInactive(false)
+                        .usePrivateMode(childPrivate)
+                        .useTrackingProtection(settings.current.trackerBlockerEnabled || childPrivate)
+                        .suspendMediaWhenInactive(childPrivate)
                         .build()
                 )
-                attachDelegates(newTab.id, newSession)
+                attachDelegates(newTab.id, childPrivate, newSession)
                 sessions[newTab.id] = newSession
                 _state.value = _state.value.copy(
                     tabs = _state.value.tabs + newTab,
@@ -452,7 +482,10 @@ class TabManager(
                 session: GeckoSession,
                 sessionState: GeckoSession.SessionState,
             ) {
-                updateTab(tabId) { it.copy(savedState = sessionState) }
+                // Never cache private tab session state
+                if (!isPrivateTab) {
+                    updateTab(tabId) { it.copy(savedState = sessionState) }
+                }
             }
         }
 
@@ -489,11 +522,33 @@ class TabManager(
             }
         }
 
+        // STRICT INCOGNITO PERMISSIONS: deny 100% of tab permissions in Private Mode!
         session.permissionDelegate = object : GeckoSession.PermissionDelegate {
+            override fun onAndroidPermissionsRequest(
+                session: GeckoSession,
+                permissions: Array<out String>?,
+                callback: GeckoSession.PermissionDelegate.Callback,
+            ) {
+                callback.reject()
+            }
+
+            override fun onMediaPermissionRequest(
+                session: GeckoSession,
+                uri: String,
+                video: Array<out GeckoSession.PermissionDelegate.MediaSource>?,
+                audio: Array<out GeckoSession.PermissionDelegate.MediaSource>?,
+                callback: GeckoSession.PermissionDelegate.MediaCallback,
+            ) {
+                callback.reject()
+            }
+
             override fun onContentPermissionRequest(
                 session: GeckoSession,
                 perm: GeckoSession.PermissionDelegate.ContentPermission,
             ): GeckoResult<Int> {
+                if (isPrivateTab) {
+                    return GeckoResult.fromValue(GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY)
+                }
                 val decision = when (perm.permission) {
                     GeckoSession.PermissionDelegate.PERMISSION_MEDIA_KEY_SYSTEM_ACCESS,
                     GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE,
@@ -538,7 +593,8 @@ class TabManager(
                 request: GeckoSession.PromptDelegate.AutocompleteRequest<Autocomplete.LoginSaveOption>,
             ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
                 val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
-                val opt = request.options.firstOrNull()
+                // Never offer to save credentials in Incognito mode
+                val opt = if (isPrivateTab) null else request.options.firstOrNull()
                 if (opt == null) {
                     result.complete(request.dismiss())
                     return result
