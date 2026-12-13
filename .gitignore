@@ -36,7 +36,12 @@ android-core/target/
 *.dex
 *.jks
 *.keystore
+*.p12
+*.pfx
+*.pem
 dist-android/
+dist-windows/
+dist-release/
 
 # ============================================================================
 # OS / Editor Noise

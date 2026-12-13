@@ -1,0 +1,148 @@
+name: Publish Windows Release (Portable ZIP)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.1.2)"
+        required: true
+        default: "v1.1.2"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout clean repository (zero personal data)
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable (MSVC x86_64)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Cargo workspace tests
+        run: cargo test --workspace
+
+      - name: Build Windows release binaries
+        run: cargo build --workspace --release
+
+      - name: Verify LittleChrome PE metadata (Task Manager name)
+        shell: pwsh
+        run: |
+          $exe = Get-Item "target\release\littlechrome.exe"
+          $fd = $exe.VersionInfo.FileDescription
+          $pn = $exe.VersionInfo.ProductName
+          Write-Host "littlechrome.exe: $($exe.Length) bytes | FileDescription='$fd' | ProductName='$pn'"
+          if ($fd -ne "LittleChrome") {
+            throw "Expected FileDescription='LittleChrome', got '$fd'"
+          }
+
+      - name: Assemble clean portable Windows package & verify zero personal data
+        shell: pwsh
+        run: |
+          $stage = Join-Path $PWD "dist-windows\LittleChrome"
+          if (Test-Path "dist-windows") { Remove-Item "dist-windows" -Recurse -Force }
+          New-Item -ItemType Directory -Path "$stage\bin", "$stage\assets" -Force | Out-Null
+
+          # 1. Freshly compiled binaries (LittleChrome.exe at root for 1-click launch!)
+          Copy-Item "target\release\littlechrome.exe" "$stage\LittleChrome.exe" -Force
+          Copy-Item "target\release\vault-server.exe" "$stage\bin\vault-server.exe" -Force
+
+          # 2. Clean static assets, profile templates & WebExtension (NO data/ or personal profile!)
+          Copy-Item "assets\littlechrome.ico" "$stage\assets\littlechrome.ico" -Force
+          Copy-Item "firefox-profile" "$stage\firefox-profile" -Recurse -Force
+          Copy-Item "extension" "$stage\extension" -Recurse -Force
+          Copy-Item "README.md" "$stage\README.md" -Force
+
+          # 3. Strict privacy audit: fail build if ANY personal/runtime file somehow exists
+          $forbidden = Get-ChildItem $stage -Recurse -Force | Where-Object {
+            $_.Name -match '\.(db|db-shm|db-wal|sqlite|log|p12|pfx|keystore|jks|pem|lnk|old)$' -or
+            $_.FullName -match '\\data(\\|$)|vault_session|theme\.json|logins\.|cookies\.|places\.sqlite'
+          }
+          if ($forbidden) {
+            $forbidden | Select-Object FullName | Format-Table
+            throw "Privacy audit failed: forbidden personal/runtime file detected in package!"
+          }
+
+          Write-Host "Privacy audit passed: 0 personal files. Packaged files:"
+          Get-ChildItem $stage -Recurse -File | Select-Object FullName, Length | Format-Table -AutoSize
+
+          $zipPath = Join-Path $PWD "dist-windows\LittleChrome-windows-x64.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipPath -CompressionLevel Optimal
+          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Archive: $zipPath ($( (Get-Item $zipPath).Length ) bytes)"
+          Write-Host "SHA-256: $hash"
+          "WIN_SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Upload Windows portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LittleChrome-Windows-x64-Portable
+          path: dist-windows/LittleChrome-windows-x64.zip
+          retention-days: 30
+
+      - name: Attach Windows portable ZIP to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $zip = "dist-windows\LittleChrome-windows-x64.zip"
+          $winSha = $env:WIN_SHA256
+
+          $exists = $true
+          try {
+            gh release view $tag | Out-Null
+            if ($LASTEXITCODE -ne 0) { $exists = $false }
+          } catch {
+            $exists = $false
+          }
+
+          if ($exists) {
+            gh release upload $tag $zip --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+
+            $curNotes = ((gh release view $tag --json body --jq ".body") -join "`n")
+            if ($curNotes -notmatch "LittleChrome-windows-x64\.zip") {
+              $append = @"
+
+---
+
+## LittleChrome для Windows x64 ($tag)
+
+Портативная чистая сборка (без личных данных, профиля, паролей и истории).
+
+### Установка и запуск на Windows
+1. Убедитесь, что в системе установлен движок Gecko (**Firefox Developer Edition** или **Mozilla Firefox**).
+2. Скачайте и распакуйте ``LittleChrome-windows-x64.zip`` в любую папку.
+3. Запустите ``LittleChrome.exe`` двойным кликом (чистый профиль и локальное E2E-хранилище создадутся автоматически в папке ``data\`` рядом с программой).
+
+**Windows ZIP SHA-256:** ``$winSha``
+"@
+              $merged = $curNotes.TrimEnd() + "`n" + $append
+              Set-Content -Path "win_release_notes.md" -Value $merged -Encoding UTF8
+              gh release edit $tag --title "LittleChrome $tag (Windows + Android)" --notes-file "win_release_notes.md"
+            }
+          } else {
+            $notes = @"
+## LittleChrome для Windows x64 ($tag)
+
+Портативная чистая сборка (без личных данных, профиля, паролей и истории).
+
+### Установка и запуск на Windows
+1. Убедитесь, что в системе установлен движок Gecko (**Firefox Developer Edition** или **Mozilla Firefox**).
+2. Скачайте и распакуйте ``LittleChrome-windows-x64.zip`` в любую папку.
+3. Запустите ``LittleChrome.exe`` двойным кликом (чистый профиль и локальное E2E-хранилище создадутся автоматически в папке ``data\``).
+
+**Windows ZIP SHA-256:** ``$winSha``
+"@
+            Set-Content -Path "win_release_notes.md" -Value $notes -Encoding UTF8
+            gh release create $tag $zip --title "LittleChrome $tag (Windows + Android)" --notes-file "win_release_notes.md" --target main
+          }

@@ -63,6 +63,24 @@ END
         return;
     }
 
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_env == "msvc" {
+        let res_file = out_dir.join("littlechrome.res");
+        let rc_exe = find_msvc_rc_exe();
+        if let Some(rc) = rc_exe {
+            let status = Command::new(rc)
+                .arg("/nologo")
+                .arg("/fo")
+                .arg(&res_file)
+                .arg(&rc_path)
+                .status();
+            if matches!(status, Ok(st) if st.success()) && res_file.is_file() {
+                println!("cargo:rustc-link-arg={}", res_file.display());
+                return;
+            }
+        }
+    }
+
     let status = Command::new("windres")
         .arg(&rc_path)
         .arg("-O")
@@ -76,4 +94,35 @@ END
             println!("cargo:rustc-link-arg={}", res_obj.display());
         }
     }
+}
+
+fn find_msvc_rc_exe() -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("rc.exe");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    let kits_bin = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    if let Ok(entries) = std::fs::read_dir(&kits_bin) {
+        let mut versions: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        versions.sort();
+        for dir in versions.into_iter().rev() {
+            let cand = dir.join("x64").join("rc.exe");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    let fallback = kits_bin.join("x64").join("rc.exe");
+    if fallback.is_file() {
+        return Some(fallback);
+    }
+    None
 }

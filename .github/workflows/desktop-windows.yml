@@ -30,11 +30,22 @@ jobs:
       - name: Build release binaries
         run: cargo build --workspace --release
 
-      - name: Upload Windows binaries
+      - name: Package clean portable Windows ZIP
+        shell: pwsh
+        run: |
+          $stage = Join-Path $PWD "dist-windows\LittleChrome"
+          New-Item -ItemType Directory -Path "$stage\bin", "$stage\assets" -Force | Out-Null
+          Copy-Item "target\release\littlechrome.exe" "$stage\LittleChrome.exe" -Force
+          Copy-Item "target\release\vault-server.exe" "$stage\bin\vault-server.exe" -Force
+          Copy-Item "assets\littlechrome.ico" "$stage\assets\littlechrome.ico" -Force
+          Copy-Item "firefox-profile" "$stage\firefox-profile" -Recurse -Force
+          Copy-Item "extension" "$stage\extension" -Recurse -Force
+          Copy-Item "README.md" "$stage\README.md" -Force
+          Compress-Archive -Path $stage -DestinationPath "dist-windows\LittleChrome-windows-x64.zip" -CompressionLevel Optimal
+
+      - name: Upload Windows portable ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: LittleChrome-Windows-Binaries
-          path: |
-            target/release/littlechrome.exe
-            target/release/vault-server.exe
+          name: LittleChrome-Windows-x64-Portable
+          path: dist-windows/LittleChrome-windows-x64.zip
           retention-days: 30
