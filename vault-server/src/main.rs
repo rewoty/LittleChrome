@@ -96,11 +96,20 @@ pub fn build_router_with_governor(
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
 
     let initial_theme = routes::load_theme_from_disk(&theme_path);
-    let (theme_tx, _) = tokio::sync::watch::channel(initial_theme);
+    let (theme_tx, _theme_rx) = tokio::sync::watch::channel(initial_theme);
+    let (cmd_tx, _cmd_rx) = tokio::sync::watch::channel(routes::BrowserCommand::default());
+    let session_path = theme_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("data"))
+        .join("vault_session.bin");
     let state = AppState {
         db,
         theme_path,
+        session_path,
         theme_tx,
+        _theme_rx,
+        cmd_tx,
+        _cmd_rx,
         governor,
         governor_wake,
     };
@@ -116,6 +125,8 @@ pub fn build_router_with_governor(
         .route("/api/system/memory-stats", post(routes::memory_stats))
         .route("/api/system/theme", get(routes::get_theme).post(routes::set_theme))
         .route("/api/system/theme/wait", get(routes::wait_theme))
+        .route("/api/system/command", post(routes::post_system_command))
+        .route("/api/system/command/wait", get(routes::wait_system_command))
         .route("/api/system/cursor", get(routes::cursor_pos))
         .route("/api/engine/memory", get(routes::engine_memory))
         .route("/api/engine/purge", post(routes::engine_purge))
@@ -124,6 +135,13 @@ pub fn build_router_with_governor(
         .route("/api/auth/login", post(routes::login))
         .route("/api/auth/logout", post(routes::logout))
         .route("/api/auth/me", get(routes::me))
+        .route("/api/auth/has-users", get(routes::has_users))
+        .route(
+            "/api/auth/local-session",
+            get(routes::get_local_session)
+                .post(routes::save_local_session)
+                .delete(routes::delete_local_session),
+        )
         .route("/api/auth/change-password", post(routes::change_password))
         .route("/api/vault", get(routes::get_vault).put(routes::put_vault))
         .layer(cors)

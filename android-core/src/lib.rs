@@ -31,7 +31,7 @@ pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_n
     _class: JClass,
 ) -> jstring {
     let ver = format!(
-        "littlechrome-rust-core/1.1.0 (rules={})",
+        "littlechrome-rust-core/1.1.2 (rules={})",
         filter::blocked_domain_count()
     );
     new_jstring(&mut env, &ver)

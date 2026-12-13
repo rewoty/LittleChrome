@@ -81,22 +81,24 @@ pub const POST_LOAD_PARENT_THRESHOLD_BYTES: u64 = 20 * MB;
 pub const POST_LOAD_GPU_THRESHOLD_BYTES: u64 = 8 * MB;
 pub const FOCUS_REGAIN_GRACE_SECS: u64 = 3;
 
-// Жёсткий потолок суммарного Private WS браузера (защита от всплеска 500 МБ при разворачивании Spotify из трея)
-pub const TOTAL_BROWSER_CAP_BYTES: u64 = 112 * MB;
-pub const TOTAL_BROWSER_SPIKE_CAP_BYTES: u64 = 124 * MB;
-pub const TOTAL_BROWSER_HARD_SPIKE_BYTES: u64 = 136 * MB;
-pub const TOTAL_BROWSER_MINIMIZED_CAP_BYTES: u64 = 75 * MB;
-pub const TOTAL_BROWSER_FAST_POLL_BYTES: u64 = 95 * MB;
-pub const CAP_COOLDOWN_MS: u64 = 700;
-pub const CAP_RESTORE_COOLDOWN_MS: u64 = 240;
-pub const CAP_SPIKE_COOLDOWN_MS: u64 = 140;
-pub const CAP_HARD_SPIKE_COOLDOWN_MS: u64 = 70;
-pub const RESTORE_WATCH_SECS: u64 = 10;
-pub const POST_CAP_VIGILANCE_SECS: u64 = 8;
-pub const CAP_GPU_THRESHOLD_BYTES: u64 = 10 * MB;
-pub const CAP_PARENT_THRESHOLD_BYTES: u64 = 18 * MB;
-pub const CAP_TAB_THRESHOLD_BYTES: u64 = 44 * MB;
-pub const CAP_BG_THRESHOLD_BYTES: u64 = 256 * 1024;
+// Сбалансированный потолок суммарного Private WS браузера:
+// - удерживает Spotify <= 150 МБ и режет спайки при разворачивании из трея,
+// - НЕ вызывает постоянных page-fault фризов благодаря спокойным cooldown (5с в норме, 650мс при выходе из трея).
+pub const TOTAL_BROWSER_CAP_BYTES: u64 = 138 * MB;
+pub const TOTAL_BROWSER_SPIKE_CAP_BYTES: u64 = 165 * MB;
+pub const TOTAL_BROWSER_HARD_SPIKE_BYTES: u64 = 210 * MB;
+pub const TOTAL_BROWSER_MINIMIZED_CAP_BYTES: u64 = 85 * MB;
+pub const TOTAL_BROWSER_FAST_POLL_BYTES: u64 = 130 * MB;
+pub const CAP_COOLDOWN_MS: u64 = 5000;
+pub const CAP_RESTORE_COOLDOWN_MS: u64 = 650;
+pub const CAP_SPIKE_COOLDOWN_MS: u64 = 1800;
+pub const CAP_HARD_SPIKE_COOLDOWN_MS: u64 = 900;
+pub const RESTORE_WATCH_SECS: u64 = 4;
+pub const POST_CAP_VIGILANCE_SECS: u64 = 3;
+pub const CAP_GPU_THRESHOLD_BYTES: u64 = 14 * MB;
+pub const CAP_PARENT_THRESHOLD_BYTES: u64 = 24 * MB;
+pub const CAP_TAB_THRESHOLD_BYTES: u64 = 56 * MB;
+pub const CAP_BG_THRESHOLD_BYTES: u64 = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PurgeMode {
@@ -758,25 +760,28 @@ impl MemoryGovernor {
         wake_now
     }
 
-    /// Адаптивный интервал следующего тика:
-    /// - 60 мс в течение 10с после разворачивания из трея, 8с после срабатывания потолка,
-    ///   ИЛИ при суммарном Private WS > 112 МБ (режет всплеск 500 МБ/с до 150 МБ!);
-    /// - 250 мс если суммарный Private WS > 95 МБ;
-    /// - 2000 мс в спокойном состоянии (околонулевой CPU).
+    /// Адаптивный интервал следующего тика (без микрофризов и лишних page faults):
+    /// - 220 мс в коротком 4с окне после разворачивания из трея ИЛИ при сильном спайке > 165 МБ;
+    /// - 800 мс в 3с пост-контроле или при превышении потолка 138 МБ;
+    /// - 2500 мс в спокойном состоянии (околонулевой CPU, 100% плавный UI).
     pub fn recommended_tick_interval(&self) -> Duration {
         let now = Instant::now();
         if let Ok(guard) = self.state.lock() {
             if is_in_restore_watch(guard.last_restore_at, now)
-                || is_in_post_cap_vigilance(guard.last_cap_trim_at, now)
+                || guard.last_total_priv_ws > TOTAL_BROWSER_SPIKE_CAP_BYTES
+            {
+                return Duration::from_millis(220);
+            }
+            if is_in_post_cap_vigilance(guard.last_cap_trim_at, now)
                 || guard.last_total_priv_ws > TOTAL_BROWSER_CAP_BYTES
             {
-                return Duration::from_millis(60);
+                return Duration::from_millis(800);
             }
             if guard.last_total_priv_ws > TOTAL_BROWSER_FAST_POLL_BYTES {
-                return Duration::from_millis(250);
+                return Duration::from_millis(1200);
             }
         }
-        Duration::from_secs(2)
+        Duration::from_millis(2500)
     }
 
     pub fn context_snapshot(&self) -> BrowserContext {
@@ -2084,9 +2089,9 @@ mod tests {
 
     #[test]
     fn test_total_browser_cap_and_tray_restore_watch() {
-        // Below 112 MB cap -> never cap-trims
+        // Below 138 MB cap -> never cap-trims
         assert!(!should_trim_for_total_cap(
-            108 * MB,
+            130 * MB,
             TrimTier::Tier3ActiveTab,
             90 * MB,
             None,
@@ -2100,89 +2105,89 @@ mod tests {
             None,
             true
         ));
-        // Above 112 MB cap: GPU > 10 MB, Parent > 18 MB, Tab > 44 MB trim immediately!
+        // Above 138 MB cap: GPU > 14 MB, Parent > 24 MB, Tab > 56 MB trim cleanly!
         assert!(should_trim_for_total_cap(
-            145 * MB,
+            150 * MB,
             TrimTier::Tier2Gpu,
-            14 * MB,
+            18 * MB,
             None,
             true
         ));
         assert!(should_trim_for_total_cap(
-            145 * MB,
+            150 * MB,
             TrimTier::Tier3Parent,
-            24 * MB,
+            28 * MB,
             None,
             true
         ));
         assert!(should_trim_for_total_cap(
-            145 * MB,
+            150 * MB,
             TrimTier::Tier3ActiveTab,
-            55 * MB,
+            64 * MB,
             None,
             true
         ));
-        // 70ms hard-spike (>136 MB), 140ms spike (>124 MB), 240ms restore watch, 700ms normal
+        // 900ms hard-spike (>210 MB), 1800ms spike (>165 MB), 650ms restore watch, 5000ms normal
         assert!(!should_trim_for_total_cap(
-            145 * MB,
+            220 * MB,
             TrimTier::Tier3ActiveTab,
-            70 * MB,
-            Some(50),
-            true
-        ));
-        assert!(should_trim_for_total_cap(
-            145 * MB,
-            TrimTier::Tier3ActiveTab,
-            70 * MB,
-            Some(70),
-            true
-        ));
-        assert!(!should_trim_for_total_cap(
-            130 * MB,
-            TrimTier::Tier3ActiveTab,
-            70 * MB,
-            Some(100),
-            true
-        ));
-        assert!(should_trim_for_total_cap(
-            130 * MB,
-            TrimTier::Tier3ActiveTab,
-            70 * MB,
-            Some(140),
-            true
-        ));
-        assert!(!should_trim_for_total_cap(
-            118 * MB,
-            TrimTier::Tier3ActiveTab,
-            70 * MB,
-            Some(180),
-            true
-        ));
-        assert!(should_trim_for_total_cap(
-            118 * MB,
-            TrimTier::Tier3ActiveTab,
-            70 * MB,
-            Some(240),
-            true
-        ));
-        assert!(!should_trim_for_total_cap(
-            118 * MB,
-            TrimTier::Tier3ActiveTab,
-            70 * MB,
+            80 * MB,
             Some(500),
+            true
+        ));
+        assert!(should_trim_for_total_cap(
+            220 * MB,
+            TrimTier::Tier3ActiveTab,
+            80 * MB,
+            Some(900),
+            true
+        ));
+        assert!(!should_trim_for_total_cap(
+            175 * MB,
+            TrimTier::Tier3ActiveTab,
+            80 * MB,
+            Some(1200),
+            true
+        ));
+        assert!(should_trim_for_total_cap(
+            175 * MB,
+            TrimTier::Tier3ActiveTab,
+            80 * MB,
+            Some(1800),
+            true
+        ));
+        assert!(!should_trim_for_total_cap(
+            145 * MB,
+            TrimTier::Tier3ActiveTab,
+            80 * MB,
+            Some(400),
+            true
+        ));
+        assert!(should_trim_for_total_cap(
+            145 * MB,
+            TrimTier::Tier3ActiveTab,
+            80 * MB,
+            Some(650),
+            true
+        ));
+        assert!(!should_trim_for_total_cap(
+            145 * MB,
+            TrimTier::Tier3ActiveTab,
+            80 * MB,
+            Some(3000),
             false
         ));
         assert!(should_trim_for_total_cap(
-            118 * MB,
+            145 * MB,
             TrimTier::Tier3ActiveTab,
-            70 * MB,
-            Some(700),
+            80 * MB,
+            Some(5000),
             false
         ));
 
-        // Minimized -> Restored transition wakes governor & arms 60ms adaptive watch
+        // Minimized -> Restored transition wakes governor & arms 220ms adaptive watch
         let gov = MemoryGovernor::new();
-        assert_eq!(gov.recommended_tick_interval(), Duration::from_secs(2));
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(2500));
         assert!(gov.update_context(BrowserContext {
             focused: false,
             minimized: true,
@@ -2194,6 +2199,6 @@ mod tests {
             just_restored: true,
             ..Default::default()
         }));
-        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(60));
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(220));
     }
 }

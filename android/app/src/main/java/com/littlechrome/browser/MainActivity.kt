@@ -181,6 +181,7 @@ class MainActivity : ComponentActivity() {
                         application = app,
                         runtime = app.geckoRuntime,
                         hibernateBackgroundTabs = { app.tabManager.hibernateInactiveTabs() },
+                        clearDiskCaches = !isAuto,
                     )
                     memorySnapshot = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
                     val summary = if (result.freedMb > 0) {
@@ -199,7 +200,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Live RAM badge poller + stateful Rust AndroidMemoryGovernor tick (every 4s on IO dispatcher)
+            // Live RAM badge poller + stateful Rust AndroidMemoryGovernor tick (every 3s on IO dispatcher)
             LaunchedEffect(Unit) {
                 while (isActive) {
                     val snap = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
@@ -213,13 +214,15 @@ class MainActivity : ComponentActivity() {
                         )
                         if ((action and LittleChromeNative.GOVERNOR_ACTION_DEEP_CLEAN) != 0) {
                             triggerMemoryClean(isAuto = true)
+                        } else if ((action and LittleChromeNative.GOVERNOR_ACTION_HEAP_MINIMIZE) != 0) {
+                            app.memoryMonitor.softHeapMinimize(app)
                         } else if ((action and LittleChromeNative.GOVERNOR_ACTION_RECLAIM_HEAP) != 0) {
                             withContext(Dispatchers.Default) {
                                 LittleChromeNative.reclaimNativeHeap()
                             }
                         }
                     }
-                    delay(4_000L)
+                    delay(3_000L)
                 }
             }
 
@@ -283,6 +286,9 @@ class MainActivity : ComponentActivity() {
                                 scope.launch {
                                     memorySnapshot = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
                                 }
+                            },
+                            onToggleAlwaysActive = { id ->
+                                app.tabManager.toggleAlwaysActiveTab(id)
                             },
                             onHibernateAll = {
                                 app.tabManager.hibernateInactiveTabs()

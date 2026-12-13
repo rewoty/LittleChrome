@@ -110,9 +110,13 @@ fn copy_if_changed(src: &Path, dest: &Path) -> Result<(), String> {
     })
 }
 
-/// Копирует Chrome-тему и настройки профиля в изолированную папку профиля,
+/// Копирует Chrome-тему, иконки окна по умолчанию и настройки профиля в изолированную папку профиля,
 /// не затрагивая историю, закладки и cookies пользователя.
-pub fn sync_profile(template_dir: &Path, profile_dir: &Path) -> Result<bool, String> {
+pub fn sync_profile(
+    template_dir: &Path,
+    profile_dir: &Path,
+    ico_path: Option<&Path>,
+) -> Result<bool, String> {
     let first_run = !profile_dir.join(".littlechrome_initialized").exists()
         && !profile_dir.join(".geckochrome_initialized").exists();
     let chrome_dest = profile_dir.join("chrome");
@@ -132,6 +136,18 @@ pub fn sync_profile(template_dir: &Path, profile_dir: &Path) -> Result<bool, Str
             return Err(format!("Не найден шаблонный файл профиля: {}", src.display()));
         }
         copy_if_changed(&src, &dest)?;
+    }
+
+    // Копируем иконку LittleChrome в <profile>/chrome/icons/default/ — Gecko нативно читает
+    // main-window.ico ДО первого кадра окна (убирает мелькание иконки Firefox на панели задач!)
+    if let Some(ico) = ico_path {
+        if ico.is_file() {
+            let icon_dir = chrome_dest.join("icons").join("default");
+            if fs::create_dir_all(&icon_dir).is_ok() {
+                let _ = copy_if_changed(ico, &icon_dir.join("main-window.ico"));
+                let _ = copy_if_changed(ico, &icon_dir.join("default.ico"));
+            }
+        }
     }
 
     if first_run {
@@ -170,6 +186,123 @@ trademarkInfo = { \" \" }\n";
     }
 
     Ok(first_run)
+}
+
+/// Готовит локальную брендированную копию рантайма Gecko (`LittleChrome.exe`) в пользовательской папке
+/// (не изменяя `C:\Program Files\Firefox Developer Edition\`!):
+/// - все поддиректории подключаются через NTFS Directory Junctions (0 МБ дублирования);
+/// - в `LittleChrome.exe` пропатчиваются PE-ресурсы `RT_VERSION` (`FileDescription = "LittleChrome"`)
+///   и `RT_GROUP_ICON` (`assets/littlechrome.ico`), благодаря чему Диспетчер задач показывает `LittleChrome`,
+///   а панель задач с 0-й миллисекунды показывает нашу минималистичную иконку без мелькания Firefox!
+#[cfg(target_os = "windows")]
+pub fn prepare_branded_runtime(
+    firefox_bin: &Path,
+    ico_path: &Path,
+    runtime_dir: &Path,
+) -> Result<PathBuf, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let src_dir = firefox_bin
+        .parent()
+        .ok_or_else(|| "Не удалось определить директорию Firefox".to_string())?;
+    let lc_exe = runtime_dir.join("LittleChrome.exe");
+    let stamp_path = runtime_dir.join(".lc_runtime_stamp");
+
+    // Формируем отпечаток версии (application.ini + размер firefox.exe + размер .ico + версия патчера)
+    let app_ini = fs::read_to_string(src_dir.join("application.ini")).unwrap_or_default();
+    let ff_len = fs::metadata(firefox_bin).map(|m| m.len()).unwrap_or(0);
+    let ico_len = fs::metadata(ico_path).map(|m| m.len()).unwrap_or(0);
+    let expected_stamp = format!("lc_rt_v1|{ff_len}|{ico_len}|{}\n", app_ini.trim());
+
+    if lc_exe.is_file() {
+        if let Ok(cur_stamp) = fs::read_to_string(&stamp_path) {
+            if cur_stamp == expected_stamp {
+                return Ok(lc_exe);
+            }
+        }
+    }
+
+    fs::create_dir_all(runtime_dir)
+        .map_err(|e| format!("Не удалось создать runtime_dir {}: {e}", runtime_dir.display()))?;
+
+    let entries = fs::read_dir(src_dir)
+        .map_err(|e| format!("Не удалось прочитать директорию Firefox {}: {e}", src_dir.display()))?;
+
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        let name_os = entry.file_name();
+        let name = name_os.to_string_lossy();
+
+        if src_path.is_dir() {
+            let dst_dir = runtime_dir.join(&name_os);
+            if !dst_dir.exists() {
+                let status = Command::new("cmd")
+                    .args([
+                        "/C",
+                        "mklink",
+                        "/J",
+                        &dst_dir.to_string_lossy(),
+                        &src_path.to_string_lossy(),
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+                if !matches!(status, Ok(st) if st.success()) {
+                    return Err(format!("Не удалось создать junction для {name}"));
+                }
+            }
+        } else if src_path.is_file() {
+            let dst_file = if name.eq_ignore_ascii_case("firefox.exe") {
+                lc_exe.clone()
+            } else {
+                runtime_dir.join(&name_os)
+            };
+
+            // Пропускаем неизменённые DLL/omni.ja по размеру и mtime (кроме самого LittleChrome.exe, который патчим)
+            let is_main_exe = name.eq_ignore_ascii_case("firefox.exe");
+            let need_copy = if is_main_exe || !dst_file.is_file() {
+                true
+            } else {
+                let s_meta = fs::metadata(&src_path).ok();
+                let d_meta = fs::metadata(&dst_file).ok();
+                match (s_meta, d_meta) {
+                    (Some(sm), Some(dm)) => sm.len() != dm.len(),
+                    _ => true,
+                }
+            };
+
+            if need_copy {
+                if is_main_exe {
+                    let tmp_exe = runtime_dir.join("LittleChrome.exe.tmp");
+                    fs::copy(&src_path, &tmp_exe)
+                        .map_err(|e| format!("Не удалось скопировать firefox.exe: {e}"))?;
+                    crate::win_brand::patch_exe_brand_resources(&tmp_exe, ico_path)?;
+                    if dst_file.exists() {
+                        let _ = fs::remove_file(&dst_file);
+                    }
+                    fs::rename(&tmp_exe, &dst_file)
+                        .map_err(|e| format!("Не удалось установить LittleChrome.exe: {e}"))?;
+                } else {
+                    fs::copy(&src_path, &dst_file)
+                        .map_err(|e| format!("Не удалось скопировать {name}: {e}"))?;
+                }
+            }
+        }
+    }
+
+    let _ = fs::write(&stamp_path, expected_stamp);
+    Ok(lc_exe)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn prepare_branded_runtime(
+    firefox_bin: &Path,
+    _ico_path: &Path,
+    _runtime_dir: &Path,
+) -> Result<PathBuf, String> {
+    Ok(firefox_bin.to_path_buf())
 }
 
 fn strip_legacy_newtab_override(profile_dir: &Path) {

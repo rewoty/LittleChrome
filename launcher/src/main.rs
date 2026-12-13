@@ -179,6 +179,7 @@ impl Logger {
 
 struct CliOptions {
     firefox_path: Option<String>,
+    profile_dir: Option<String>,
     server_bind: String,
     rdp_port: Option<u16>,
     no_server: bool,
@@ -190,6 +191,7 @@ struct CliOptions {
 fn parse_cli() -> CliOptions {
     let mut opts = CliOptions {
         firefox_path: None,
+        profile_dir: None,
         server_bind: std::env::var("VAULT_BIND").unwrap_or_else(|_| "127.0.0.1:8765".to_string()),
         rdp_port: None,
         no_server: false,
@@ -203,6 +205,9 @@ fn parse_cli() -> CliOptions {
         match arg.as_str() {
             "--firefox" => {
                 opts.firefox_path = args.next();
+            }
+            "--profile" => {
+                opts.profile_dir = args.next();
             }
             "--server" => {
                 if let Some(v) = args.next() {
@@ -398,16 +403,38 @@ fn main() {
         }
     }
 
-    // 2. Синхронизация изолированного профиля, Chrome-темы и brand.ftl
+    // 2. Синхронизация изолированного профиля, Chrome-темы, иконки окна и brand.ftl
     let template_dir = project_root.join("firefox-profile");
-    let profile_dir = project_root.join("data/profile");
-    let first_run = match firefox::sync_profile(&template_dir, &profile_dir) {
+    let profile_dir = opts
+        .profile_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| project_root.join("data/profile"));
+    let ico_path = project_root.join("assets/littlechrome.ico");
+    let first_run = match firefox::sync_profile(&template_dir, &profile_dir, Some(&ico_path)) {
         Ok(fr) => fr,
         Err(e) => {
             if let Some(mut vc) = vault_child {
                 let _ = vc.kill();
             }
             fatal_exit(Some(&logger), &e);
+        }
+    };
+
+    // 2.5 Подготовка локального брендированного рантайма `LittleChrome.exe`
+    //     (Диспетчер задач -> LittleChrome, иконка панели задач -> минимализм с 0 мс!)
+    let launch_bin = {
+        let rt_root = std::env::var("LOCALAPPDATA")
+            .map(|la| PathBuf::from(la).join("LittleChrome").join("runtime"))
+            .unwrap_or_else(|_| project_root.join("data/runtime"));
+        match firefox::prepare_branded_runtime(&firefox_bin, &ico_path, &rt_root) {
+            Ok(branded) => branded,
+            Err(e) => {
+                logger.log(&format!(
+                    "[предупреждение] Брендированный рантайм пропущен ({e}), запуск стандартного Gecko"
+                ));
+                firefox_bin.clone()
+            }
         }
     };
 
@@ -433,7 +460,7 @@ fn main() {
         },
     };
 
-    let mut cmd = Command::new(&firefox_bin);
+    let mut cmd = Command::new(&launch_bin);
     cmd.arg("-profile")
         .arg(&profile_dir)
         .arg("-no-remote")
@@ -454,7 +481,7 @@ fn main() {
 
     logger.log(&format!(
         "[littlechrome] Запуск Gecko ({}), RDP порт: {rdp_port}",
-        firefox_bin.display()
+        launch_bin.display()
     ));
 
     let mut ff_child = match cmd.spawn() {
@@ -515,16 +542,16 @@ fn main() {
     //    (Condvar обеспечивает мгновенное пробуждение < 0.1мс при выходе вместо 5с блокировки sleep!)
     let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
     let brand_stop = Arc::clone(&stop_signal);
-    let ico_path = project_root.join("assets/littlechrome.ico");
+    let brand_ico_path = ico_path.clone();
     let exe_path = std::env::current_exe().unwrap_or_else(|_| project_root.join("bin/littlechrome.exe"));
     let brand_thread = std::thread::spawn(move || {
         win_brand::init_com_for_thread();
-        let icons = win_brand::WindowIconHandles::load(&ico_path);
+        let icons = win_brand::WindowIconHandles::load(&brand_ico_path);
         #[cfg(target_os = "windows")]
         let identity = Some(win_brand::TaskbarIdentity {
             app_id: "LittleChrome.Browser".to_string(),
             relaunch_cmd: format!("\"{}\"", exe_path.display()),
-            relaunch_icon: format!("{},0", ico_path.display()),
+            relaunch_icon: format!("{},0", brand_ico_path.display()),
             relaunch_name: "LittleChrome".to_string(),
         });
         #[cfg(not(target_os = "windows"))]
@@ -533,6 +560,7 @@ fn main() {
         let (lock, cvar) = &*brand_stop;
         let mut seen = std::collections::HashMap::new();
         let mut trimmed_self = false;
+        let mut fast_polls: u32 = 0;
         loop {
             {
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -541,12 +569,19 @@ fn main() {
                 }
             }
             win_brand::rebrand_browser_windows(icons.as_ref(), identity.as_ref(), &mut seen);
-            let all_branded = !seen.is_empty() && seen.values().all(|&c| c >= 2);
+            let all_branded = !seen.is_empty() && seen.values().all(|&c| c >= 3);
             if all_branded && !trimmed_self {
                 trimmed_self = true;
                 win_brand::trim_current_process_ws();
             }
-            let sleep_ms = if all_branded { 5000 } else { 800 };
+            let sleep_ms = if all_branded {
+                5000
+            } else if fast_polls < 150 {
+                fast_polls += 1;
+                20
+            } else {
+                500
+            };
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let (guard, _) = cvar
                 .wait_timeout_while(guard, Duration::from_millis(sleep_ms), |stopped| !*stopped)

@@ -1,6 +1,9 @@
 package com.littlechrome.browser.vault
 
 import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import com.littlechrome.browser.engine.UrlHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,8 +19,14 @@ import org.mozilla.geckoview.GeckoResult
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.KeyStore
+import java.security.SecureRandom
 import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 data class VaultUiState(
     val isUnlocked: Boolean = false,
@@ -37,6 +46,7 @@ class VaultManager(context: Context) : Autocomplete.StorageDelegate {
 
     private val appContext = context.applicationContext
     private val vaultFile = File(appContext.filesDir, "littlechrome_vault.json")
+    private val sessionPrefs = appContext.getSharedPreferences("littlechrome_vault_session", Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
@@ -55,6 +65,77 @@ class VaultManager(context: Context) : Autocomplete.StorageDelegate {
         )
     )
     val state: StateFlow<VaultUiState> = _state.asStateFlow()
+
+    init {
+        restorePersistedSession()
+    }
+
+    private fun getOrCreateKeystoreWrapKey(): SecretKey? = runCatching {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val alias = "littlechrome_vault_session_wrap"
+        val existing = ks.getKey(alias, null) as? SecretKey
+        if (existing != null) return@runCatching existing
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val spec = KeyGenParameterSpec.Builder(
+            alias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        gen.init(spec)
+        gen.generateKey()
+    }.getOrNull()
+
+    private fun savePersistedSession(email: String, serverUrl: String, key: SecretKey, token: String?) {
+        runCatching {
+            val wrapKey = getOrCreateKeystoreWrapKey() ?: return
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, wrapKey)
+            val wrapped = cipher.doFinal(key.encoded)
+            val ivB64 = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+            val ctB64 = Base64.encodeToString(wrapped, Base64.NO_WRAP)
+            sessionPrefs.edit()
+                .putString("email", email)
+                .putString("server_url", serverUrl)
+                .putString("token", token ?: "")
+                .putString("wrap_iv", ivB64)
+                .putString("wrap_ct", ctB64)
+                .apply()
+        }
+    }
+
+    private fun clearPersistedSession() {
+        sessionPrefs.edit().clear().apply()
+    }
+
+    private fun restorePersistedSession() {
+        runCatching {
+            val email = sessionPrefs.getString("email", "").orEmpty()
+            val ivB64 = sessionPrefs.getString("wrap_iv", "").orEmpty()
+            val ctB64 = sessionPrefs.getString("wrap_ct", "").orEmpty()
+            if (email.isEmpty() || ivB64.isEmpty() || ctB64.isEmpty() || !vaultFile.exists()) return
+            val wrapKey = getOrCreateKeystoreWrapKey() ?: return
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, wrapKey, GCMParameterSpec(128, Base64.decode(ivB64, Base64.NO_WRAP)))
+            val rawKey = cipher.doFinal(Base64.decode(ctB64, Base64.NO_WRAP))
+            val key = SecretKeySpec(rawKey, "AES")
+            if (tryUnlockLocal(email, key)) {
+                authToken = sessionPrefs.getString("token", "")?.takeIf { it.isNotEmpty() }
+                val serverUrl = sessionPrefs.getString("server_url", "").orEmpty()
+                _state.value = VaultUiState(
+                    isUnlocked = true,
+                    hasLocalVault = true,
+                    email = email,
+                    serverUrl = serverUrl,
+                    items = activeItems(),
+                    statusMessage = "Сессия восстановлена",
+                    isBusy = false,
+                )
+            }
+        }
+    }
 
     private fun readStoredEmail(): String {
         if (!vaultFile.exists()) return ""
@@ -89,6 +170,7 @@ class VaultManager(context: Context) : Autocomplete.StorageDelegate {
                 )
                 if (syncResult.isSuccess) {
                     val msg = syncResult.getOrDefault("Синхронизировано")
+                    encryptionKey?.let { savePersistedSession(normEmail, cleanServer, it, authToken) }
                     _state.value = VaultUiState(
                         isUnlocked = true,
                         hasLocalVault = vaultFile.exists(),
@@ -103,6 +185,7 @@ class VaultManager(context: Context) : Autocomplete.StorageDelegate {
                     val err = syncResult.exceptionOrNull()?.message ?: "Сервер недоступен"
                     // Fall back to local encrypted cache if present
                     if (vaultFile.exists() && tryUnlockLocal(normEmail, derived.encryptionKey)) {
+                        savePersistedSession(normEmail, cleanServer, derived.encryptionKey, authToken)
                         val fallbackMsg = "Офлайн-режим ($err)"
                         _state.value = VaultUiState(
                             isUnlocked = true,
@@ -126,6 +209,7 @@ class VaultManager(context: Context) : Autocomplete.StorageDelegate {
                 currentVault = VaultData()
                 version = 1L
                 persistLocal(normEmail)
+                savePersistedSession(normEmail, "", derived.encryptionKey, null)
                 val msg = "Локальное E2E-хранилище создано"
                 _state.value = VaultUiState(
                     isUnlocked = true,
@@ -145,6 +229,7 @@ class VaultManager(context: Context) : Autocomplete.StorageDelegate {
                 return@withContext Result.failure(IllegalArgumentException(msg))
             }
 
+            savePersistedSession(normEmail, "", derived.encryptionKey, null)
             val msg = "Хранилище разблокировано"
             _state.value = VaultUiState(
                 isUnlocked = true,
@@ -167,6 +252,7 @@ class VaultManager(context: Context) : Autocomplete.StorageDelegate {
         encryptionKey = null
         authToken = null
         currentVault = VaultData()
+        clearPersistedSession()
         _state.value = VaultUiState(
             isUnlocked = false,
             hasLocalVault = vaultFile.exists(),
@@ -181,6 +267,7 @@ class VaultManager(context: Context) : Autocomplete.StorageDelegate {
         encryptionKey = null
         authToken = null
         currentVault = VaultData()
+        clearPersistedSession()
         runCatching { if (vaultFile.exists()) vaultFile.delete() }
         _state.value = VaultUiState(
             isUnlocked = false,
@@ -283,8 +370,25 @@ class VaultManager(context: Context) : Autocomplete.StorageDelegate {
     }
 
     override fun onLoginSave(login: Autocomplete.LoginEntry) {
-        if (encryptionKey == null) return
         scope.launch {
+            // Если пользователь сохраняет пароль без предварительной ручной настройки Vault —
+            // автоматически инициализируем локальное зашифрованное хранилище, чтобы пароль не пропал!
+            if (encryptionKey == null && !vaultFile.exists()) {
+                val raw = ByteArray(32).also { SecureRandom().nextBytes(it) }
+                val autoKey = SecretKeySpec(raw, "AES")
+                val autoEmail = "local@littlechrome.local"
+                encryptionKey = autoKey
+                currentVault = VaultData()
+                version = 1L
+                persistLocal(autoEmail, autoKey)
+                savePersistedSession(autoEmail, "", autoKey, null)
+                _state.value = _state.value.copy(
+                    isUnlocked = true,
+                    hasLocalVault = true,
+                    email = autoEmail,
+                )
+            }
+            if (encryptionKey == null) return@launch
             val origin = login.origin
             val host = UrlHelper.extractHost(origin)
             val existing = activeItems().firstOrNull {

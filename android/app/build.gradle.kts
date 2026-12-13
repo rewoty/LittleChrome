@@ -17,8 +17,8 @@ android {
         applicationId = "com.littlechrome.browser"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.1.1"
+        versionCode = 5
+        versionName = "1.1.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -39,6 +39,32 @@ android {
         }
     }
 
+    val releaseKeystorePath = System.getenv("LITTLECHROME_KEYSTORE_PATH")
+        ?.takeIf { it.isNotBlank() && file(it).isFile }
+    val releaseKeystorePassword = System.getenv("LITTLECHROME_KEYSTORE_PASSWORD").orEmpty()
+    val releaseKeyAlias = System.getenv("LITTLECHROME_KEY_ALIAS").orEmpty()
+    val releaseKeyPassword = System.getenv("LITTLECHROME_KEY_PASSWORD").orEmpty()
+    val hasReleaseSigning = releaseKeystorePath != null &&
+        releaseKeystorePassword.isNotBlank() &&
+        releaseKeyAlias.isNotBlank()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword.ifBlank { releaseKeystorePassword }
+                storeType = if (releaseKeystorePath.endsWith(".p12", ignoreCase = true) ||
+                    releaseKeystorePath.endsWith(".pfx", ignoreCase = true)
+                ) "PKCS12" else "JKS"
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
@@ -47,9 +73,13 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            // Signed with debug keystore by default for direct sideloading from CI;
-            // override via LITTLECHROME_KEYSTORE_* env vars for production release signing.
-            signingConfig = signingConfigs.getByName("debug")
+            // Uses the permanent release keystore (for seamless in-place APK updates without uninstalling)
+            // when LITTLECHROME_KEYSTORE_* env vars are provided (CI/Release); falls back to debug locally.
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

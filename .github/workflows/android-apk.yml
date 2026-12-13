@@ -67,12 +67,24 @@ jobs:
         with:
           gradle-version: "9.9.4"
 
+      - name: Prepare permanent Android release keystore
+        if: ${{ secrets.LITTLECHROME_KEYSTORE_BASE64 != '' }}
+        env:
+          KEYSTORE_B64: ${{ secrets.LITTLECHROME_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > /tmp/littlechrome-release.p12
+          echo "LITTLECHROME_KEYSTORE_PATH=/tmp/littlechrome-release.p12" >> "$GITHUB_ENV"
+
       - name: Run Android unit tests
         working-directory: android
         run: gradle testArm64DebugUnitTest --stacktrace
 
       - name: Build LittleChrome arm64-v8a APK
         working-directory: android
+        env:
+          LITTLECHROME_KEYSTORE_PASSWORD: ${{ secrets.LITTLECHROME_KEYSTORE_PASSWORD }}
+          LITTLECHROME_KEY_ALIAS: ${{ secrets.LITTLECHROME_KEY_ALIAS }}
+          LITTLECHROME_KEY_PASSWORD: ${{ secrets.LITTLECHROME_KEY_PASSWORD }}
         run: gradle assembleArm64Release --stacktrace
 
       - name: Package arm64 APK artifact
@@ -86,10 +98,18 @@ jobs:
       - name: Build universal multi-ABI APK (optional)
         if: ${{ inputs.build_universal == true }}
         working-directory: android
+        env:
+          LITTLECHROME_KEYSTORE_PASSWORD: ${{ secrets.LITTLECHROME_KEYSTORE_PASSWORD }}
+          LITTLECHROME_KEY_ALIAS: ${{ secrets.LITTLECHROME_KEY_ALIAS }}
+          LITTLECHROME_KEY_PASSWORD: ${{ secrets.LITTLECHROME_KEY_PASSWORD }}
         run: |
           gradle assembleUniversalRelease --stacktrace
           APK_UNI="$(find app/build/outputs/apk/universal/release -name '*.apk' | head -n 1)"
           cp "$APK_UNI" ../dist-android/LittleChrome-android-universal.apk
+
+      - name: Cleanup temporary keystore
+        if: always()
+        run: rm -f /tmp/littlechrome-release.p12
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4

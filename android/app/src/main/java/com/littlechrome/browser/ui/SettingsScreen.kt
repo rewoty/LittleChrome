@@ -32,6 +32,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -202,13 +203,69 @@ fun SettingsScreen(
 
                 Spacer(Modifier.height(8.dp))
                 SettingSwitchRow(
-                    title = "Автоусыпление фоновых вкладок",
-                    subtitle = "Выгружает неактивные вкладки при переключении (состояние сохраняется)",
+                    title = "Мягкая заморозка фоновых вкладок",
+                    subtitle = "Экономит ОЗУ без перезагрузки и потери введённых данных",
                     checked = settings.autoHibernateBackgroundTabs,
                     onCheckedChange = { enabled ->
                         onUpdateSettings { it.copy(autoHibernateBackgroundTabs = enabled) }
                     },
                 )
+
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "⚡ Всегда активные сайты (не засыпают по таймеру):",
+                    color = colors.onSurfaceVariant,
+                    fontSize = 12.sp,
+                )
+                Spacer(Modifier.height(6.dp))
+                var newAlwaysHost by remember { mutableStateOf("") }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = newAlwaysHost,
+                        onValueChange = { newAlwaysHost = it },
+                        placeholder = { Text("open.spotify.com", fontSize = 13.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = {
+                            val clean = newAlwaysHost.trim().lowercase()
+                                .removePrefix("https://").removePrefix("http://")
+                                .substringBefore("/").substringBefore(":")
+                                .removePrefix("www.")
+                            if (clean.isNotEmpty()) {
+                                onUpdateSettings { it.copy(alwaysActiveHosts = it.alwaysActiveHosts + clean) }
+                                newAlwaysHost = ""
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Text("+")
+                    }
+                }
+                if (settings.alwaysActiveHosts.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for (host in settings.alwaysActiveHosts.sorted()) {
+                            FilterChip(
+                                selected = true,
+                                onClick = {
+                                    onUpdateSettings { it.copy(alwaysActiveHosts = it.alwaysActiveHosts - host) }
+                                },
+                                label = { Text("⚡ $host  ×") },
+                            )
+                        }
+                    }
+                }
             }
 
             // 2. DNS-over-HTTPS (Cloudflare / Google / OpenDNS / System)
@@ -238,7 +295,7 @@ fun SettingsScreen(
 
             // 3. Search Engines (Normal: Google / DuckDuckGo / Tor; Incognito: ONLY DuckDuckGo / Tor)
             SettingsCard(title = "Поисковые системы") {
-                Text("Обычный режим (Яндекс удалён)", color = colors.onSurfaceVariant, fontSize = 12.sp)
+                Text("Обычный режим", color = colors.onSurfaceVariant, fontSize = 12.sp)
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val normalEngines = listOf(
@@ -419,7 +476,7 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "Движок: Mozilla GeckoView 162 + ${LittleChromeNative.engineVersion()}\nБез ИИ-функций, без Яндекса и без телеметрии.",
+                    text = "Движок: Mozilla GeckoView 162 + ${LittleChromeNative.engineVersion()}\nБез ИИ-функций и телеметрии.",
                     color = colors.onSurfaceVariant,
                     fontSize = 12.sp,
                 )

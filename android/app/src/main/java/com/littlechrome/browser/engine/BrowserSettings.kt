@@ -33,6 +33,7 @@ data class BrowserSettingsState(
     val dnsProvider: String = DNS_CLOUDFLARE,
     val autoTranslateEnabled: Boolean = true,
     val translateTargetLang: String = "ru",
+    val alwaysActiveHosts: Set<String> = emptySet(),
     val vaultServerUrl: String = "",
     val vaultEmail: String = "",
 ) {
@@ -147,6 +148,10 @@ class BrowserSettings(context: Context) {
             ?: BrowserSettingsState.DNS_CLOUDFLARE,
         autoTranslateEnabled = prefs.getBoolean(KEY_AUTO_TRANSLATE, true),
         translateTargetLang = prefs.getString(KEY_TRANSLATE_LANG, "ru") ?: "ru",
+        alwaysActiveHosts = (prefs.getStringSet(KEY_ALWAYS_ACTIVE_HOSTS, emptySet()) ?: emptySet())
+            .map { it.trim().lowercase().removePrefix("www.") }
+            .filter { it.isNotEmpty() }
+            .toSet(),
         vaultServerUrl = prefs.getString(KEY_VAULT_SERVER_URL, "") ?: "",
         vaultEmail = prefs.getString(KEY_VAULT_EMAIL, "") ?: "",
     )
@@ -172,6 +177,10 @@ class BrowserSettings(context: Context) {
             .putString(KEY_DNS_PROVIDER, next.dnsProvider)
             .putBoolean(KEY_AUTO_TRANSLATE, next.autoTranslateEnabled)
             .putString(KEY_TRANSLATE_LANG, next.translateTargetLang)
+            .putStringSet(
+                KEY_ALWAYS_ACTIVE_HOSTS,
+                next.alwaysActiveHosts.map { it.trim().lowercase().removePrefix("www.") }.filter { it.isNotEmpty() }.toSet(),
+            )
             .putString(KEY_VAULT_SERVER_URL, next.vaultServerUrl.trim())
             .putString(KEY_VAULT_EMAIL, next.vaultEmail.trim().lowercase())
             .apply()
@@ -191,6 +200,7 @@ class BrowserSettings(context: Context) {
         private const val KEY_DNS_PROVIDER = "dns_provider"
         private const val KEY_AUTO_TRANSLATE = "auto_translate_enabled"
         private const val KEY_TRANSLATE_LANG = "translate_target_lang"
+        private const val KEY_ALWAYS_ACTIVE_HOSTS = "always_active_hosts"
         private const val KEY_VAULT_SERVER_URL = "vault_server_url"
         private const val KEY_VAULT_EMAIL = "vault_email"
     }

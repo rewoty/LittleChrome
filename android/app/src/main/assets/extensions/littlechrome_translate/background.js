@@ -1,8 +1,8 @@
-// LittleChrome Fast Translator — Background Worker (Android GeckoView)
-// 4-lane parallel batched Google Translate endpoint (`clients5.google.com/translate_a/t`)
-// with bounded 3,000-entry LRU cache -> Google-Translate viewport speed, zero 80MB WASM RAM.
+// LittleChrome Full-Page Fast Translator — Background Worker (Android GeckoView)
+// 4-lane parallel POST batched Google Translate (`clients5.google.com/translate_a/t`)
+// with automatic half-split retry & bounded 5,000-entry LRU cache (zero 80MB WASM RAM).
 
-const MAX_CACHE = 3000;
+const MAX_CACHE = 5000;
 const cache = new Map();
 
 const config = {
@@ -67,73 +67,106 @@ function cacheSet(key, val) {
   cache.set(key, val);
 }
 
+function parseClients5Response(data, expectedLen) {
+  if (!Array.isArray(data)) return null;
+  if (expectedLen === 1) {
+    if (typeof data[0] === "string") return [data[0]];
+    if (Array.isArray(data[0]) && typeof data[0][0] === "string") return [data[0][0]];
+    return null;
+  }
+  const out = new Array(expectedLen).fill(null);
+  for (let j = 0; j < expectedLen; j++) {
+    const entry = data[j];
+    if (Array.isArray(entry) && typeof entry[0] === "string") {
+      out[j] = entry[0];
+    } else if (typeof entry === "string") {
+      out[j] = entry;
+    }
+  }
+  return out;
+}
+
+async function fetchTranslateChunk(chunk, tl) {
+  const params = new URLSearchParams();
+  for (const item of chunk) {
+    params.append("q", item.text);
+  }
+  const url = `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${encodeURIComponent(tl)}`;
+  try {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded; charset=utf-8" },
+      body: params.toString(),
+      credentials: "omit",
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      const parsed = parseClients5Response(data, chunk.length);
+      if (parsed) return parsed;
+    }
+  } catch (_) {}
+  return null;
+}
+
 async function translateBatch(texts, targetLang) {
   const tl = targetLang || config.targetLang || "ru";
-  const result = new Array(texts.length);
-  const missIndexes = [];
-  const missTexts = [];
+  const result = new Array(texts.length).fill(null);
+  const miss = [];
 
   for (let i = 0; i < texts.length; i++) {
     const t = texts[i];
-    const key = `${tl}|${t}`;
-    const hit = cacheGet(key);
+    const hit = cacheGet(`${tl}|${t}`);
     if (hit !== undefined) {
       result[i] = hit;
     } else {
-      missIndexes.push(i);
-      missTexts.push(t);
+      miss.push({ idx: i, text: t });
     }
   }
 
-  if (missTexts.length === 0) return result;
+  if (miss.length === 0) return result;
 
-  // Pack up to 1800 chars or 28 segments per fast HTTP/2 batch request
   const chunks = [];
   let cur = [];
   let curLen = 0;
-  for (let i = 0; i < missTexts.length; i++) {
-    const s = missTexts[i];
-    if (cur.length >= 28 || (cur.length > 0 && curLen + s.length > 1800)) {
+  for (const item of miss) {
+    if (cur.length >= 25 || (cur.length > 0 && curLen + item.text.length > 2400)) {
       chunks.push(cur);
       cur = [];
       curLen = 0;
     }
-    cur.push({ idx: missIndexes[i], text: s });
-    curLen += s.length;
+    cur.push(item);
+    curLen += item.text.length;
   }
   if (cur.length > 0) chunks.push(cur);
 
-  // Execute up to 4 batch lanes in parallel for instant viewport translation
   const CONCURRENCY = 4;
   let cursor = 0;
   async function worker() {
     while (cursor < chunks.length) {
       const chunk = chunks[cursor++];
-      const params = new URLSearchParams();
-      params.set("client", "dict-chrome-ex");
-      params.set("sl", "auto");
-      params.set("tl", tl);
-      for (const item of chunk) {
-        params.append("q", item.text);
+      let parsed = await fetchTranslateChunk(chunk, tl);
+      if (!parsed && chunk.length > 1) {
+        await new Promise((r) => setTimeout(r, 220));
+        const mid = Math.ceil(chunk.length / 2);
+        const left = await fetchTranslateChunk(chunk.slice(0, mid), tl);
+        const right = await fetchTranslateChunk(chunk.slice(mid), tl);
+        parsed = [
+          ...(left || new Array(mid).fill(null)),
+          ...(right || new Array(chunk.length - mid).fill(null)),
+        ];
+      } else if (!parsed) {
+        await new Promise((r) => setTimeout(r, 220));
+        parsed = await fetchTranslateChunk(chunk, tl);
       }
-      try {
-        const resp = await fetch(`https://clients5.google.com/translate_a/t?${params.toString()}`, {
-          method: "GET",
-          credentials: "omit",
-        });
-        if (!resp.ok) continue;
-        const data = await resp.json();
-        if (Array.isArray(data)) {
-          for (let j = 0; j < chunk.length; j++) {
-            const entry = data[j];
-            const translated = Array.isArray(entry) ? entry[0] : (typeof entry === "string" ? entry : null);
-            if (translated) {
-              result[chunk[j].idx] = translated;
-              cacheSet(`${tl}|${chunk[j].text}`, translated);
-            }
+      if (parsed) {
+        for (let j = 0; j < chunk.length; j++) {
+          const translated = parsed[j];
+          if (typeof translated === "string" && translated.length > 0) {
+            result[chunk[j].idx] = translated;
+            cacheSet(`${tl}|${chunk[j].text}`, translated);
           }
         }
-      } catch (_) {}
+      }
     }
   }
 
@@ -142,10 +175,6 @@ async function translateBatch(texts, targetLang) {
     workers.push(worker());
   }
   await Promise.all(workers);
-
-  for (let i = 0; i < result.length; i++) {
-    if (result[i] === undefined) result[i] = texts[i];
-  }
   return result;
 }
 

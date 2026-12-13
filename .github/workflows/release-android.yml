@@ -88,11 +88,24 @@ jobs:
         with:
           gradle-version: "9.9.4"
 
+      - name: Prepare permanent Android release keystore
+        if: ${{ inputs.existing_run_id == '' && secrets.LITTLECHROME_KEYSTORE_BASE64 != '' }}
+        env:
+          KEYSTORE_B64: ${{ secrets.LITTLECHROME_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > /tmp/littlechrome-release.p12
+          echo "LITTLECHROME_KEYSTORE_PATH=/tmp/littlechrome-release.p12" >> "$GITHUB_ENV"
+
       - name: Build Android APK (fresh tag build)
         if: ${{ inputs.existing_run_id == '' }}
         working-directory: android
+        env:
+          LITTLECHROME_KEYSTORE_PASSWORD: ${{ secrets.LITTLECHROME_KEYSTORE_PASSWORD }}
+          LITTLECHROME_KEY_ALIAS: ${{ secrets.LITTLECHROME_KEY_ALIAS }}
+          LITTLECHROME_KEY_PASSWORD: ${{ secrets.LITTLECHROME_KEY_PASSWORD }}
         run: |
           gradle testArm64DebugUnitTest assembleArm64Release --stacktrace
+          rm -f /tmp/littlechrome-release.p12
           mkdir -p ../dist-release
           APK_PATH="$(find app/build/outputs/apk/arm64/release -name '*.apk' | head -n 1)"
           cp "$APK_PATH" ../dist-release/LittleChrome-android-arm64.apk
@@ -112,15 +125,15 @@ jobs:
           Полноценный браузер на **Mozilla GeckoView 162** + нативное Rust-ядро (\`liblittlechrome_core.so\`, arm64-v8a).
 
           ### Новое в ${TAG}
-          - **Нативное Rust-ядро (\`liblittlechrome_core.so\`)**: сверхбыстрый фильтр трекеров/рекламы (< 250 нс), прямой профилировщик памяти \`/proc/smaps_rollup\` без Binder IPC, возврат страниц кучи ядру Android (\`mallopt M_PURGE\`) и оптимизированный Gecko-профиль.
-          - **DNS-over-HTTPS**: выбор **Cloudflare (1.1.1.1)**, **Google (8.8.8.8)**, **OpenDNS (208.67.222.222)** или Системный DNS на лету.
-          - **Поиск и усиленный Инкогнито**: Яндекс удалён, добавлен **Tor (Ahmia)**; в режиме инкогнито разрешены только **DuckDuckGo** и **Tor**, полностью отключены куки и все разрешения вкладок.
-          - **Быстрый автоперевод страниц**: пакетный перевод видимой области на скорости Google Translate (без 80 МБ WASM-моделей) + кнопка «Перевести страницу» и мгновенный возврат «Оригинал».
-          - **Темы всего браузера**: Тёмная, Светлая, AMOLED Чёрная, Полночь, Изумрудная, Системная.
-          - **Кнопка «Удалить все данные браузера»**: полная очистка истории, куки, кэша, хранилищ, разрешений и вкладок (с опцией очистки локального Vault).
+          - **Обновление поверх предыдущей версии**: постоянный релизный ключ подписи — все будущие версии устанавливаются напрямую без удаления приложения и потери данных.
+          - **Нативное Rust-ядро (\`liblittlechrome_core.so\`)**: мягкий сброс кучи Gecko и \`mallopt(M_PURGE)\` для стабильно низкого ОЗУ (включая Spotify), сверхбыстрый фильтр трекеров (< 250 нс) и ускоренная прогрузка изображений.
+          - **Всегда активные вкладки и мягкая заморозка**: выбранные вкладки/сайты не усыпляются по таймеру, а фоновые вкладки сохраняют состояние без потери введённых данных.
+          - **Надёжное сохранение паролей**: зашифрованная сессия Vault сохраняется между перезапусками браузера (Android Keystore).
+          - **Полностраничный быстрый переводчик**: POST-пакетный перевод всей страницы целиком (видимая часть мгновенно + остальная страница + Shadow DOM + кнопка в меню).
+          - **DNS-over-HTTPS и поиск**: Cloudflare (1.1.1.1), Google (8.8.8.8), OpenDNS (208.67.222.222); поиск Google / DuckDuckGo / Tor (приватный поиск Brave); в Инкогнито только DuckDuckGo и Tor, без куки и разрешений.
 
           ### Установка
-          1. Если стояла предыдущая версия с другим debug-ключом, удалите её перед установкой.
+          1. **Только при переходе с v1.1.1 (debug-подпись) на v1.1.2 (постоянная подпись)** потребуется один раз удалить старую версию. Все последующие обновления (\`v1.1.3+\`) будут ставиться прямо поверх без удаления!
           2. Скачайте \`LittleChrome-android-arm64.apk\` и установите на Android 8.0+ (arm64-v8a).
 
           **SHA-256:** \`${SHA256}\`

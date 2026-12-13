@@ -9,6 +9,7 @@ object LittleChromeNative {
     const val GOVERNOR_ACTION_NONE = 0
     const val GOVERNOR_ACTION_RECLAIM_HEAP = 1
     const val GOVERNOR_ACTION_DEEP_CLEAN = 2
+    const val GOVERNOR_ACTION_HEAP_MINIMIZE = 4
 
     @Volatile
     var isLoaded: Boolean = false

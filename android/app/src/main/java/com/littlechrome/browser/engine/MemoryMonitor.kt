@@ -42,25 +42,31 @@ class MemoryMonitor(private val context: Context) {
         val cfgFile = File(context.filesDir, "littlechrome-gecko.yaml")
         val yaml = """
             prefs:
-              # Ultra-low-RAM Gecko tuning (Round 1-3 optimized for Android)
+              # Ultra-low-RAM Gecko tuning for <=150 MB Spotify + fast image loading on Android
               browser.sessionhistory.max_total_viewers: 0
-              browser.sessionhistory.max_entries: 10
+              browser.sessionhistory.max_entries: 8
+              fission.webContentIsolationStrategy: 0
+              fission.bfcacheInParent: false
               browser.cache.memory.enable: true
-              browser.cache.memory.capacity: 2048
-              browser.cache.memory.max_entry_size: 256
-              browser.cache.disk.capacity: 49152
-              browser.cache.disk.metadata_memory_limit: 128
-              browser.cache.disk.max_entry_size: 4096
+              browser.cache.memory.capacity: 3072
+              browser.cache.memory.max_entry_size: 512
+              browser.cache.disk.capacity: 65536
+              browser.cache.disk.metadata_memory_limit: 512
+              browser.cache.disk.max_entry_size: 8192
               browser.cache.offline.enable: false
               browser.tabs.remote.tabCacheSize: 0
-              image.mem.surfacecache.max_size_kb: 4096
-              image.mem.surfacecache.min_expiration_ms: 2000
+              browser.sessionstore.max_tabs_undo: 0
+              image.mem.surfacecache.max_size_kb: 10240
+              image.mem.surfacecache.min_expiration_ms: 15000
               image.mem.surfacecache.discard_factor: 2
+              image.mem.max_decoded_image_kb: 16384
               image.mem.discardable: true
               image.mem.animated.discardable: true
-              image.mem.decode_bytes_at_a_time: 16384
-              image.mem.shared.unmap.min_expiration_ms: 5000
+              image.mem.decode_bytes_at_a_time: 262144
+              image.mem.shared.unmap.min_expiration_ms: 8000
+              image.mem.shared.unmap.force-enabled: true
               gfx.webrender.precache-shaders: false
+              gfx.webrender.max-shared-surface-size: 2048
               gfx.webrender.max-partial-present-rects: 1
               gfx.canvas.accelerated.cache-items: 512
               gfx.canvas.accelerated.cache-size: 4
@@ -69,37 +75,50 @@ class MemoryMonitor(private val context: Context) {
               javascript.options.mem.gc_per_zone: true
               javascript.options.mem.gc_incremental: true
               javascript.options.mem.gc_balanced_heap_limits: true
+              javascript.options.mem.gc_high_frequency_heap_growth_max: 112
+              javascript.options.mem.gc_high_frequency_heap_growth_min: 106
+              javascript.options.mem.gc_low_frequency_heap_growth: 106
               javascript.options.mem.gc_incremental_slice_ms: 4
-              javascript.options.mem.high_water_mark: 16
-              javascript.options.mem.gc_allocation_threshold_mb: 8
+              javascript.options.mem.high_water_mark: 10
+              javascript.options.mem.gc_allocation_threshold_mb: 6
               javascript.options.mem.gc_min_empty_chunk_count: 0
               javascript.options.mem.gc_max_empty_chunk_count: 1
-              javascript.options.mem.nursery.max_kb: 4096
-              javascript.options.ion.threshold: 4000
+              javascript.options.mem.nursery.max_kb: 2048
+              javascript.options.blinterp.threshold: 10
+              javascript.options.baselinejit.threshold: 100
+              javascript.options.ion.threshold: 12000
               javascript.options.wasm_optimizingjit: false
               javascript.options.compact_on_user_inactive: true
-              javascript.options.compact_on_user_inactive_delay: 7000
+              javascript.options.compact_on_user_inactive_delay: 4000
               javascript.options.discardSystemSource: true
               media.cache_size: 16384
               media.memory_cache_max_size: 2048
-              media.memory_caches_combined_limit_kb: 8192
+              media.memory_caches_combined_limit_kb: 4096
+              media.cache_readahead_limit: 12
+              media.cache_resume_threshold: 8
               media.rdd-process.enabled: false
               media.utility-process.enabled: false
               media.eme.enabled: true
               reader.parse-on-load.enabled: false
               browser.places.interactions.enabled: false
+              layout.css.visited_links_enabled: false
               dom.ipc.processCount: 1
+              dom.ipc.processCount.webIsolated: 1
+              dom.ipc.processCount.webLargeAllocation: 1
+              dom.ipc.keepProcessesAlive.web: 0
               dom.ipc.processPrelaunch.enabled: false
               dom.serviceWorkers.idle_timeout: 3000
               dom.workers.maxPerDomain: 2
-              network.buffer.cache.size: 16384
-              network.buffer.cache.count: 16
-              network.dnsCacheEntries: 256
+              network.buffer.cache.size: 32768
+              network.buffer.cache.count: 32
+              network.dnsCacheEntries: 1024
+              network.dnsCacheExpiration: 300
+              network.http.max-persistent-connections-per-server: 8
               network.http.rcwn.enabled: false
               network.prefetch-next: false
-              network.dns.disablePrefetch: true
+              network.dns.disablePrefetch: false
               network.predictor.enabled: false
-              network.http.speculative-parallel-limit: 0
+              network.http.speculative-parallel-limit: 6
               accessibility.force_disabled: 1
               dom.push.enabled: false
               # Strict Incognito: reject 100% of cookies in Private Mode
@@ -108,7 +127,7 @@ class MemoryMonitor(private val context: Context) {
               # DNS-over-HTTPS (Cloudflare / Google / OpenDNS / System)
               network.trr.mode: ${dns.trrMode}
               network.trr.uri: "${dns.dohUri}"
-              network.trr.custom_uri: "${dns.dohUri}"
+              network.trr.custom_uri: " "
               network.trr.bootstrapAddr: "${dns.bootstrapAddr}"
               # Zero AI, zero local 80MB WASM translator bloat, zero telemetry
               browser.translations.enable: false
@@ -142,7 +161,7 @@ class MemoryMonitor(private val context: Context) {
                 listOf(
                     GeckoPreferenceController.SetGeckoPreference.setIntPref("network.trr.mode", dns.trrMode, branch),
                     GeckoPreferenceController.SetGeckoPreference.setStringPref("network.trr.uri", dns.dohUri, branch),
-                    GeckoPreferenceController.SetGeckoPreference.setStringPref("network.trr.custom_uri", dns.dohUri, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setStringPref("network.trr.custom_uri", " ", branch),
                     GeckoPreferenceController.SetGeckoPreference.setStringPref("network.trr.bootstrapAddr", dns.bootstrapAddr, branch),
                 )
             )
@@ -235,10 +254,27 @@ class MemoryMonitor(private val context: Context) {
     }
 
     /**
+     * Soft Gecko heap-minimize across main + :tab0 + :gpu processes WITHOUT wiping disk caches,
+     * so Spotify album art remains instant while RAM is actively pushed below 150 MB.
+     */
+    @Suppress("DEPRECATION")
+    suspend fun softHeapMinimize(application: Application) {
+        withContext(Dispatchers.Main) {
+            try {
+                application.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+            } catch (_: Exception) {
+            }
+        }
+        withContext(Dispatchers.Default) {
+            LittleChromeNative.reclaimNativeHeap()
+        }
+    }
+
+    /**
      * Deep LittleChrome Memory Clean:
      * 1. Hibernates inactive background tabs.
-     * 2. Clears GeckoView network & image caches (cookies/logins untouched).
-     * 3. Signals Gecko MemoryController (`TRIM_MEMORY_RUNNING_CRITICAL` -> low-memory GC+CC).
+     * 2. Optionally clears GeckoView caches (manual clean only — auto clean preserves disk image cache!).
+     * 3. Signals Gecko MemoryController (`TRIM_MEMORY_COMPLETE` -> full `heap-minimize` GC+CC+jemalloc purge).
      * 4. Invokes Rust bionic/Scudo `mallopt(M_PURGE_ALL / M_PURGE)` + JVM GC to hand native pages back to kernel.
      */
     @Suppress("DEPRECATION")
@@ -246,17 +282,20 @@ class MemoryMonitor(private val context: Context) {
         application: Application,
         runtime: GeckoRuntime?,
         hibernateBackgroundTabs: () -> Int,
+        clearDiskCaches: Boolean = false,
     ): CleanMemoryResult {
         val before = withContext(Dispatchers.IO) { sampleMemory().displayMb }
 
         val hibernated = withContext(Dispatchers.Main) {
             val count = hibernateBackgroundTabs()
-            try {
-                runtime?.storageController?.clearData(StorageController.ClearFlags.ALL_CACHES)
-            } catch (_: Exception) {
+            if (clearDiskCaches) {
+                try {
+                    runtime?.storageController?.clearData(StorageController.ClearFlags.ALL_CACHES)
+                } catch (_: Exception) {
+                }
             }
             try {
-                application.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+                application.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
             } catch (_: Exception) {
             }
             count
@@ -267,7 +306,7 @@ class MemoryMonitor(private val context: Context) {
             LittleChromeNative.reclaimNativeHeap()
         }
 
-        delay(700L)
+        delay(550L)
 
         withContext(Dispatchers.Default) {
             LittleChromeNative.reclaimNativeHeap()

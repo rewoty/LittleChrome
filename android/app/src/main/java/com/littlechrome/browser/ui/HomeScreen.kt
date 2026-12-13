@@ -68,7 +68,7 @@ fun HomeScreen(
     }
     val placeholder = when (activeEngine) {
         BrowserSettingsState.SEARCH_DUCKDUCKGO -> "Найдите в DuckDuckGo или введите адрес"
-        BrowserSettingsState.SEARCH_TOR -> "Найдите в Tor (Ahmia) или введите адрес"
+        BrowserSettingsState.SEARCH_TOR -> "Найдите в Tor или введите адрес"
         else -> "Найдите в Google или введите адрес"
     }
 

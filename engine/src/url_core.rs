@@ -230,7 +230,7 @@ pub fn normalize_input_to_url(raw_input: &str, search_engine: &str, is_private: 
 
     let prefix = match effective_search_engine(search_engine, is_private) {
         SEARCH_DUCKDUCKGO => "https://duckduckgo.com/?q=",
-        SEARCH_TOR => "https://ahmia.fi/search/?q=",
+        SEARCH_TOR => "https://search.brave.com/search?q=",
         _ => "https://www.google.com/search?q=",
     };
     let mut out = String::with_capacity(prefix.len() + trimmed.len() + 16);
@@ -350,7 +350,7 @@ mod tests {
 
         assert_eq!(
             normalize_input_to_url("rust browser", "tor", true),
-            "https://ahmia.fi/search/?q=rust+browser"
+            "https://search.brave.com/search?q=rust+browser"
         );
         assert_eq!(
             normalize_input_to_url("rust browser", "google", true),

@@ -75,7 +75,7 @@ const VaultCrypto = (() => {
       },
       hkdfKey,
       { name: "AES-GCM", length: 256 },
-      false,
+      true,
       ["encrypt", "decrypt"]
     );
 
@@ -224,8 +224,26 @@ const VaultCrypto = (() => {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   }
 
+  async function exportKeyBase64(encryptionKey) {
+    const raw = await crypto.subtle.exportKey("raw", encryptionKey);
+    return toBase64(new Uint8Array(raw));
+  }
+
+  async function importKeyBase64(b64) {
+    const raw = fromBase64(b64);
+    return crypto.subtle.importKey(
+      "raw",
+      raw,
+      { name: "AES-GCM", length: 256 },
+      true,
+      ["encrypt", "decrypt"]
+    );
+  }
+
   return {
     deriveKeys,
+    exportKeyBase64,
+    importKeyBase64,
     encryptVault,
     decryptVault,
     mergeVaults,

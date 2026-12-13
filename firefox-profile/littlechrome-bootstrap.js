@@ -189,6 +189,7 @@
       if (win) {
         win.setTimeout(mountPrefs, 350);
         win.setTimeout(mountPrefs, 1100);
+        win.setTimeout(mountPrefs, 2000);
       }
     }
     if (uri.startsWith("about:home") || uri.startsWith("about:newtab") || uri.startsWith("about:preferences")) {
@@ -271,6 +272,11 @@
       return;
     }
 
+    // Для about:home / about:newtab не держим вечный subtree MutationObserver (исключает рост ОЗУ на домашней вкладке!)
+    if (uri.startsWith("about:home") || uri.startsWith("about:newtab")) {
+      return;
+    }
+
     let scheduled = false;
     const schedule = () => {
       if (scheduled || !win) return;
@@ -278,7 +284,7 @@
       win.setTimeout(() => {
         scheduled = false;
         runFull();
-      }, 160);
+      }, 220);
     };
 
     try {
@@ -287,7 +293,6 @@
         obs.observe(doc.documentElement, {
           childList: true,
           subtree: true,
-          characterData: true,
           attributes: true,
           attributeFilter: ["label", "value", "src", "image", "title"],
         });
@@ -354,25 +359,202 @@
     }
   }
 
+  // ==================== «ВСЕГДА АКТИВНЫЕ ВКЛАДКИ» И МЯГКАЯ ЗАМОРОЗКА БЕЗ ПЕРЕЗАГРУЗКИ ====================
+  const PREF_ALWAYS_ACTIVE_SITES = "littlechrome.memorySaver.alwaysActiveSites";
+
+  function normalizeSiteHost(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    let s = raw.trim().toLowerCase();
+    if (!s) return "";
+    try {
+      if (s.includes("://")) {
+        s = new URL(s).hostname.toLowerCase();
+      } else {
+        s = s.split("/")[0].split(":")[0];
+      }
+    } catch {}
+    return s.replace(/^www\./, "");
+  }
+
+  function getTabHost(tab) {
+    try {
+      const spec = tab?.linkedBrowser?.currentURI?.spec || "";
+      if (!spec || !/^https?:\/\//i.test(spec)) return "";
+      return normalizeSiteHost(spec);
+    } catch {
+      return "";
+    }
+  }
+
+  function getAlwaysActiveSites() {
+    try {
+      const raw = Services.prefs.getStringPref(PREF_ALWAYS_ACTIVE_SITES, "[]");
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        return Array.from(new Set(arr.map(normalizeSiteHost).filter(Boolean)));
+      }
+    } catch {}
+    return [];
+  }
+
+  function saveAlwaysActiveSites(list) {
+    const clean = Array.from(new Set((list || []).map(normalizeSiteHost).filter(Boolean)));
+    try {
+      Services.prefs.setStringPref(PREF_ALWAYS_ACTIVE_SITES, JSON.stringify(clean));
+    } catch {}
+    refreshAllTabsAlwaysActiveBadges();
+    notifyAlwaysActiveUI();
+    return clean;
+  }
+
+  function isSiteAlwaysActive(host) {
+    const h = normalizeSiteHost(host);
+    if (!h) return false;
+    return getAlwaysActiveSites().some((saved) => h === saved || h.endsWith(`.${saved}`));
+  }
+
+  function toggleAlwaysActiveSite(host) {
+    const h = normalizeSiteHost(host);
+    if (!h) return false;
+    const cur = getAlwaysActiveSites();
+    if (cur.includes(h)) {
+      saveAlwaysActiveSites(cur.filter((x) => x !== h));
+      return false;
+    }
+    saveAlwaysActiveSites([...cur, h]);
+    return true;
+  }
+
+  const alwaysActiveSyncers = new Set();
+  function notifyAlwaysActiveUI() {
+    for (const fn of Array.from(alwaysActiveSyncers)) {
+      try {
+        fn();
+      } catch {
+        alwaysActiveSyncers.delete(fn);
+      }
+    }
+  }
+
+  function isTabAlwaysActive(tab) {
+    if (!tab) return false;
+    if (tab.hasAttribute("lc-always-active-manual")) return true;
+    const host = getTabHost(tab);
+    return Boolean(host && isSiteAlwaysActive(host));
+  }
+
+  function syncTabAlwaysActiveAttr(tab) {
+    if (!tab) return;
+    if (isTabAlwaysActive(tab)) {
+      tab.setAttribute("lc-always-active", "true");
+      if (tab.hasAttribute("lc-soft-frozen")) {
+        wakeSoftFrozenTab(tab);
+      }
+    } else {
+      tab.removeAttribute("lc-always-active");
+    }
+  }
+
+  function refreshAllTabsAlwaysActiveBadges() {
+    try {
+      for (const bw of Services.wm.getEnumerator("navigator:browser")) {
+        if (!bw?.gBrowser?.tabs) continue;
+        for (const t of bw.gBrowser.tabs) {
+          syncTabAlwaysActiveAttr(t);
+        }
+      }
+    } catch {}
+  }
+
+  function enforceMinimalTabIcon(tab) {
+    if (!tab) return;
+    try {
+      const img = tab.getAttribute("image") || "";
+      const spec = tab.linkedBrowser?.currentURI?.spec || "";
+      const isSystemPage =
+        spec === "about:newtab" ||
+        spec === "about:home" ||
+        spec === "about:blank" ||
+        spec.startsWith("about:preferences") ||
+        spec.startsWith("about:settings");
+      if (isBrandIconUrl(img) || (isSystemPage && (!img || isBrandIconUrl(img)))) {
+        tab.setAttribute("image", LC_ICON_SVG);
+        const iconEl = tab.querySelector?.(".tab-icon-image");
+        if (iconEl && iconEl.getAttribute("src") !== LC_ICON_SVG) {
+          iconEl.setAttribute("src", LC_ICON_SVG);
+        }
+      }
+    } catch {}
+  }
+
   function isTabSleeping(tab) {
     return Boolean(
       !tab ||
         tab.hasAttribute("pending") ||
         tab.hasAttribute("lc-sleeping") ||
+        tab.hasAttribute("lc-soft-frozen") ||
         !tab.linkedPanel
     );
   }
 
   function isTabDiscardEligible(tab) {
     if (!tab || tab.selected || tab.pinned || tab.closing) return false;
+    if (isTabAlwaysActive(tab)) return false;
     if (isTabSleeping(tab)) return false;
     if (tab.soundPlaying || tab.hasAttribute("soundplaying")) return false;
     try {
       const uri = tab.linkedBrowser?.currentURI?.spec || "";
       if (uri.startsWith("http://127.0.0.1:8765")) return false;
-      if (uri === "about:blank" || uri === "about:newtab") return false;
+      if (uri === "about:blank" || uri === "about:newtab" || uri === "about:home") return false;
     } catch {}
     return true;
+  }
+
+  // Мягкая заморозка вкладки БЕЗ перезагрузки страницы и потери несохранённых данных:
+  // переводит docShell вкладки в неактивное состояние (0% GPU/анимаций, фоновые таймеры 5с),
+  // НЕ трогая внутренний br.renderLayers (которым владеет AsyncTabSwitcher Firefox 151!),
+  // благодаря чему сохраняются DOM, формы, лёгкое TCP/WebSocket соединение и мгновенное переключение обратно!
+  async function softFreezeTab(win, tab, procInfoOverride = null) {
+    if (!tab || !win?.gBrowser || tab.closing || isTabAlwaysActive(tab)) {
+      return false;
+    }
+    if (tab.selected) {
+      const other = Array.from(win.gBrowser.tabs).find((t) => t !== tab && !t.closing);
+      if (!other) return false;
+      win.gBrowser.selectedTab = other;
+    }
+    try {
+      const br = tab.linkedBrowser;
+      if (br) {
+        try { br.docShellIsActive = false; } catch {}
+      }
+      tab.setAttribute("lc-soft-frozen", "true");
+      tab.setAttribute("lc-sleeping", "true");
+      getSingleTabEstimatedBytes(win, tab, procInfoOverride)
+        .then((savedBytes) => {
+          if (savedBytes > 0 && tab.hasAttribute("lc-soft-frozen")) {
+            tab.__lcSavedRamBytes = savedBytes;
+          }
+        })
+        .catch(() => {});
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function wakeSoftFrozenTab(tab) {
+    if (!tab) return;
+    if (!tab.hasAttribute("lc-soft-frozen") && !tab.hasAttribute("lc-sleeping")) return;
+    try {
+      const br = tab.linkedBrowser;
+      if (br) {
+        try { br.docShellIsActive = true; } catch {}
+      }
+    } catch {}
+    tab.removeAttribute("lc-soft-frozen");
+    tab.removeAttribute("lc-sleeping");
+    delete tab.__lcSavedRamBytes;
   }
 
   async function getSingleTabEstimatedBytes(win, tab, procInfo) {
@@ -431,23 +613,26 @@
     }
   }
 
-  function triggerAsyncCacheShed() {
+  function triggerAsyncCacheShed(purgeImages = false) {
     try {
-      // Асинхронный сброс RAM-кэшей и уведомление дочерних процессов без синхронных GC/CC пауз UI-потока
-      try {
-        Services.cache2.purgeFromMemory(Ci.nsICacheStorageService.PURGE_EVERYTHING);
-      } catch {}
-      try {
-        const imgTools = Cc["@mozilla.org/image/tools;1"].getService(Ci.imgITools);
-        imgTools.getImgCacheForDocument(null).clearCache(false);
-      } catch {}
+      // При авто-сбросах (post_load / tray_restore) НЕ трогаем декодированные обложки и кэш картинок,
+      // чтобы обложки Spotify прогружались мгновенно; сбрасываем только кучу JS/Gecko (`heap-minimize`).
+      if (purgeImages) {
+        try {
+          Services.cache2.purgeFromMemory(Ci.nsICacheStorageService.PURGE_EVERYTHING);
+        } catch {}
+        try {
+          const imgTools = Cc["@mozilla.org/image/tools;1"].getService(Ci.imgITools);
+          imgTools.getImgCacheForDocument(null).clearCache(false);
+        } catch {}
+      }
       Services.obs.notifyObservers(null, "memory-pressure", "heap-minimize");
     } catch {}
   }
 
   function triggerHeapMinimize() {
     try {
-      triggerAsyncCacheShed();
+      triggerAsyncCacheShed(true);
       if (typeof Cu !== "undefined") {
         Cu.forceGC();
         Cu.forceCC();
@@ -659,9 +844,10 @@
     return "cloudflare";
   }
 
-  // ==================== ПОИСКОВЫЕ СИСТЕМЫ: УБРАТЬ ЯНДЕКС, ДОБАВИТЬ TOR, ИНКОГНИТО ТОЛЬКО DDG/TOR ====================
+  // ==================== ПОИСКОВЫЕ СИСТЕМЫ: TOR И ИНКОГНИТО ТОЛЬКО DDG/TOR ====================
   const PREF_SEARCH_ENGINES_VERSION = "littlechrome.searchEnginesVersion";
-  const SEARCH_ENGINES_VERSION = 3;
+  const SEARCH_ENGINES_VERSION = 4;
+  const TOR_SEARCH_URL = "https://search.brave.com/search?q={searchTerms}";
 
   async function configureLittleChromeSearchEngines(force = false) {
     try {
@@ -676,12 +862,13 @@
           const curVer = Services.prefs.getIntPref(PREF_SEARCH_ENGINES_VERSION, 0);
           if (curVer >= SEARCH_ENGINES_VERSION) {
             const existing = await ss.getEngines();
-            const hasTor = existing.some((e) => String(e.name || "").toLowerCase() === "tor" && !e.hidden);
+            const tor = existing.find((e) => String(e.name || "").toLowerCase() === "tor" && !e.hidden);
+            const torUrl = String(tor?.getSubmission?.("test")?.uri?.spec || "");
             const hasYandex = existing.some((e) => {
               const nm = String(e.name || "").toLowerCase();
               return !e.hidden && (nm.includes("yandex") || nm.includes("яндекс"));
             });
-            if (hasTor && !hasYandex) return true;
+            if (tor && torUrl.includes("search.brave.com") && !hasYandex) return true;
           }
         } catch {}
       }
@@ -704,17 +891,25 @@
 
       let freshEngines = await ss.getEngines();
       let torEngine = freshEngines.find((e) => String(e.name || "").toLowerCase() === "tor");
+      if (torEngine) {
+        // Мигрируем старый Tor (ahmia.fi) на релевантный приватный поиск Brave Search (официальный Tor-партнёр)
+        const oldSpec = String(torEngine.getSubmission?.("test")?.uri?.spec || "");
+        if (!oldSpec.includes("search.brave.com")) {
+          try { await ss.removeEngine(torEngine); } catch {}
+          torEngine = null;
+        }
+      }
       if (!torEngine) {
         try {
           if (typeof ss.addUserEngine === "function") {
             torEngine = await ss.addUserEngine({
               name: "Tor",
-              url: "https://ahmia.fi/search/?q={searchTerms}",
+              url: TOR_SEARCH_URL,
               alias: "@tor",
             });
           } else if (typeof ss.addEngineWithDetails === "function") {
             torEngine = await ss.addEngineWithDetails("Tor", {
-              template: "https://ahmia.fi/search/?q={searchTerms}",
+              template: TOR_SEARCH_URL,
               alias: "@tor",
             });
           }
@@ -782,52 +977,365 @@
     return lower === "tor" || lower.includes("duckduckgo");
   }
 
+  // ==================== УДАЛЕНИЕ ВИДЖЕТОВ («Закладки», «Вкладки», «Журнал», «Действия») ИЗ АДРЕСНОЙ СТРОКИ ====================
+  const PREF_HIDDEN_LOCAL_MODES = "littlechrome.urlbar.hiddenLocalModes";
+  const LOCAL_SEARCH_MODES_META = [
+    { key: "bookmarks", pref: "browser.urlbar.shortcuts.bookmarks", btnClass: "search-button-bookmarks", settingId: "searchmode-bookmarks", label: "Закладки" },
+    { key: "tabs", pref: "browser.urlbar.shortcuts.tabs", btnClass: "search-button-tabs", settingId: "searchmode-tabs", label: "Вкладки" },
+    { key: "history", pref: "browser.urlbar.shortcuts.history", btnClass: "search-button-history", settingId: "searchmode-history", label: "Журнал" },
+    { key: "actions", pref: "browser.urlbar.shortcuts.actions", btnClass: "search-button-actions", settingId: "searchmode-actions", label: "Действия" },
+  ];
+
+  function getHiddenLocalModes() {
+    try {
+      const raw = Services.prefs.getStringPref(PREF_HIDDEN_LOCAL_MODES, "[]");
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        return new Set(arr.filter((k) => LOCAL_SEARCH_MODES_META.some((m) => m.key === k)));
+      }
+    } catch {}
+    return new Set();
+  }
+
+  function saveHiddenLocalModes(set) {
+    const arr = Array.from(set).filter((k) => LOCAL_SEARCH_MODES_META.some((m) => m.key === k));
+    try {
+      Services.prefs.setStringPref(PREF_HIDDEN_LOCAL_MODES, JSON.stringify(arr));
+      for (const m of LOCAL_SEARCH_MODES_META) {
+        Services.prefs.setBoolPref(m.pref, !set.has(m.key));
+      }
+    } catch {}
+    // Мгновенно обновляем выпадающий список во всех открытых окнах и на открытых страницах настроек
+    for (const bw of Services.wm.getEnumerator("navigator:browser")) {
+      decorateUrlbarSearchSwitcher(bw);
+      try {
+        for (const t of bw.gBrowser?.tabs || []) {
+          const cdoc = t.linkedBrowser?.contentDocument;
+          if (cdoc && String(cdoc.documentURI || "").startsWith("about:preferences")) {
+            decorateLocalShortcutsInPrefs(cdoc);
+          }
+        }
+      } catch {}
+    }
+  }
+
+  function setLocalModeHidden(key, hide) {
+    const set = getHiddenLocalModes();
+    if (hide) set.add(key);
+    else set.delete(key);
+    saveHiddenLocalModes(set);
+  }
+
+  function restoreAllLocalModes() {
+    saveHiddenLocalModes(new Set());
+  }
+
+  function resolveLocalModeKeyFromBtn(btn) {
+    if (!btn || !btn.classList) return null;
+    for (const m of LOCAL_SEARCH_MODES_META) {
+      if (btn.classList.contains(m.btnClass)) return m.key;
+    }
+    const r = btn.dataset?.restrict || btn.getAttribute("data-restrict") || "";
+    if (r === "*") return "bookmarks";
+    if (r === "%") return "tabs";
+    if (r === "^") return "history";
+    if (r === ">") return "actions";
+    return null;
+  }
+
+  function decorateUrlbarSearchSwitcher(win) {
+    if (!win || win.__lcDecoratingUrlbarSwitcher) return;
+    win.__lcDecoratingUrlbarSwitcher = true;
+    try {
+      const doc = win?.document;
+      if (!doc) return;
+      const list = doc.querySelector(".searchmode-switcher-panel-list");
+      if (!list) return;
+      const hiddenSet = getHiddenLocalModes();
+      const localBtns = Array.from(list.querySelectorAll(".searchmode-switcher-local"));
+      let visibleLocalCount = 0;
+
+      for (const btn of localBtns) {
+        const key = resolveLocalModeKeyFromBtn(btn);
+        if (!key) continue;
+        if (hiddenSet.has(key)) {
+          if (!btn.hidden) btn.hidden = true;
+          if (btn.style.display !== "none") btn.style.setProperty("display", "none", "important");
+          continue;
+        }
+        visibleLocalCount++;
+        if (btn.hidden) btn.hidden = false;
+        if (btn.style.display === "none") btn.style.removeProperty("display");
+
+        if (!btn.querySelector(".lc-local-mode-del")) {
+          const delBtn = doc.createElementNS("http://www.w3.org/1999/xhtml", "span");
+          delBtn.className = "lc-local-mode-del";
+          delBtn.textContent = "×";
+          delBtn.title = "Удалить этот виджет из адресной строки";
+          const onDel = (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            ev.stopImmediatePropagation();
+            setLocalModeHidden(key, true);
+          };
+          delBtn.addEventListener("mousedown", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            ev.stopImmediatePropagation();
+          }, true);
+          delBtn.addEventListener("click", onDel, true);
+          btn.appendChild(delBtn);
+        }
+      }
+
+      // Если скрыты все 4 локальных виджета — скрываем лишний разделитель перед ними
+      if (localBtns.length > 0) {
+        const prevSep = localBtns[0]?.previousElementSibling;
+        if (prevSep && (prevSep.localName === "hr" || prevSep.localName === "toolbarseparator" || prevSep.localName === "menuseparator")) {
+          const wantHideSep = visibleLocalCount === 0;
+          if (prevSep.hidden !== wantHideSep) prevSep.hidden = wantHideSep;
+          if (wantHideSep && prevSep.style.display !== "none") prevSep.style.setProperty("display", "none", "important");
+          else if (!wantHideSep && prevSep.style.display === "none") prevSep.style.removeProperty("display");
+        }
+      }
+
+      // Компактная кнопка восстановления скрытых виджетов прямо в адресной строке
+      let restoreEl = list.querySelector(".lc-local-mode-restore");
+      if (hiddenSet.size > 0) {
+        const wantText = `↩ Вернуть скрытые виджеты (${hiddenSet.size})`;
+        if (!restoreEl) {
+          restoreEl = doc.createElementNS("http://www.w3.org/1999/xhtml", "div");
+          restoreEl.className = "lc-local-mode-restore";
+          restoreEl.textContent = wantText;
+          restoreEl.addEventListener("mousedown", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+          }, true);
+          restoreEl.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            restoreAllLocalModes();
+          }, true);
+          const footerSep = list.querySelector(".searchmode-switcher-panel-footer-separator") || list.lastElementChild;
+          if (footerSep && footerSep.parentNode === list) {
+            list.insertBefore(restoreEl, footerSep);
+          } else {
+            list.appendChild(restoreEl);
+          }
+        } else if (restoreEl.textContent !== wantText) {
+          restoreEl.textContent = wantText;
+        }
+        if (restoreEl.hidden) restoreEl.hidden = false;
+      } else if (restoreEl) {
+        restoreEl.remove();
+      }
+    } catch {} finally {
+      win.__lcDecoratingUrlbarSwitcher = false;
+    }
+  }
+
+  function decorateLocalShortcutsInPrefs(doc) {
+    if (!doc || doc.__lcDecoratingLocalPrefs) return;
+    doc.__lcDecoratingLocalPrefs = true;
+    try {
+      const hiddenSet = getHiddenLocalModes();
+      const htmlNs = "http://www.w3.org/1999/xhtml";
+      let anyRowFound = false;
+      let engineListContainer = null;
+
+      for (const m of LOCAL_SEARCH_MODES_META) {
+        const ctrl =
+          doc.getElementById(`setting-control-${m.settingId}`) ||
+          doc.getElementById(m.settingId);
+        if (!ctrl) continue;
+        const boxItem =
+          ctrl.localName === "moz-box-item"
+            ? ctrl
+            : ctrl.querySelector?.("moz-box-item") || doc.getElementById(m.settingId) || ctrl;
+        anyRowFound = true;
+        if (!engineListContainer) {
+          engineListContainer = ctrl.closest?.("moz-box-group") || ctrl.parentElement;
+        }
+
+        const wantHidden = hiddenSet.has(m.key);
+        if (wantHidden) {
+          if (!ctrl.hidden) ctrl.hidden = true;
+          if (ctrl.style.display !== "none") ctrl.style.setProperty("display", "none", "important");
+          if (boxItem && boxItem !== ctrl) {
+            if (!boxItem.hidden) boxItem.hidden = true;
+            if (boxItem.style.display !== "none") boxItem.style.setProperty("display", "none", "important");
+          }
+        } else {
+          if (ctrl.hidden) ctrl.hidden = false;
+          if (ctrl.style.display === "none") ctrl.style.removeProperty("display");
+          if (boxItem && boxItem !== ctrl) {
+            if (boxItem.hidden) boxItem.hidden = false;
+            if (boxItem.style.display === "none") boxItem.style.removeProperty("display");
+          }
+          if (boxItem && !boxItem.querySelector(".lc-del-local-shortcut")) {
+            const delBtn = doc.createElementNS(htmlNs, "moz-button");
+            delBtn.className = "lc-del-local-shortcut";
+            delBtn.setAttribute("type", "icon");
+            delBtn.setAttribute("slot", "actions");
+            delBtn.setAttribute("iconsrc", "chrome://global/skin/icons/delete.svg");
+            delBtn.setAttribute("title", `Удалить виджет «${m.label}» из адресной строки`);
+            delBtn.setAttribute("aria-label", `Удалить «${m.label}»`);
+            try { delBtn.iconSrc = "chrome://global/skin/icons/delete.svg"; } catch {}
+            delBtn.addEventListener("click", (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              setLocalModeHidden(m.key, true);
+            });
+            boxItem.appendChild(delBtn);
+          }
+        }
+      }
+
+      if (anyRowFound && engineListContainer) {
+        let bar = doc.getElementById("lc-restore-local-shortcuts-bar");
+        if (hiddenSet.size > 0) {
+          const hiddenLabels = LOCAL_SEARCH_MODES_META
+            .filter((m) => hiddenSet.has(m.key))
+            .map((m) => m.label)
+            .join(", ");
+          const wantText = `Скрытые виджеты адресной строки: ${hiddenLabels}`;
+          if (!bar) {
+            bar = doc.createElementNS(htmlNs, "div");
+            bar.id = "lc-restore-local-shortcuts-bar";
+            bar.className = "lc-restore-local-shortcuts-bar";
+            const txt = doc.createElementNS(htmlNs, "span");
+            txt.className = "lc-restore-local-shortcuts-text";
+            txt.textContent = wantText;
+            const btn = doc.createElementNS(htmlNs, "button");
+            btn.type = "button";
+            btn.className = "lc-restore-local-shortcuts-btn";
+            btn.textContent = "↩ Восстановить все";
+            btn.addEventListener("click", () => restoreAllLocalModes());
+            bar.append(txt, btn);
+            engineListContainer.insertAdjacentElement("afterend", bar);
+          } else {
+            const txtEl = bar.querySelector(".lc-restore-local-shortcuts-text");
+            if (txtEl && txtEl.textContent !== wantText) txtEl.textContent = wantText;
+          }
+          if (bar.hidden) bar.hidden = false;
+        } else if (bar) {
+          bar.remove();
+        }
+      }
+    } catch (e) {
+      globalThis.__lcLastPrefsErr = String(e);
+    } finally {
+      doc.__lcDecoratingLocalPrefs = false;
+    }
+  }
+
+  function hookUrlbarSearchSwitcherForWindow(win) {
+    try {
+      const doc = win?.document;
+      if (!doc || doc.__lcUrlbarLocalSwitcherHooked) return;
+      doc.__lcUrlbarLocalSwitcherHooked = true;
+      const attach = () => {
+        const panel = doc.querySelector(".searchmode-switcher-panel");
+        const list = doc.querySelector(".searchmode-switcher-panel-list");
+        if (panel && !panel.__lcLocalHooked) {
+          panel.__lcLocalHooked = true;
+          panel.addEventListener("popupshowing", () => {
+            decorateUrlbarSearchSwitcher(win);
+            win.setTimeout(() => decorateUrlbarSearchSwitcher(win), 0);
+            win.setTimeout(() => decorateUrlbarSearchSwitcher(win), 40);
+          });
+          panel.addEventListener("popupshown", () => decorateUrlbarSearchSwitcher(win));
+        }
+        if (list && !list.__lcLocalHooked) {
+          list.__lcLocalHooked = true;
+          let listDebounce = null;
+          const obs = new win.MutationObserver(() => {
+            if (win.__lcDecoratingUrlbarSwitcher || listDebounce) return;
+            listDebounce = win.setTimeout(() => {
+              listDebounce = null;
+              decorateUrlbarSearchSwitcher(win);
+            }, 30);
+          });
+          obs.observe(list, { childList: true, subtree: false });
+        }
+        decorateUrlbarSearchSwitcher(win);
+      };
+      attach();
+      win.setTimeout(attach, 350);
+      win.setTimeout(attach, 1200);
+    } catch {}
+  }
+
   function filterPrivateSearchDropdown(doc) {
     try {
+      let inFilter = false;
       const filterSelectEl = (el, keepFn) => {
         if (!el) return;
-        // 1. Нативный Firefox 151 <moz-select> (<moz-option> + shadowRoot <select><option>)
         for (const opt of Array.from(el.querySelectorAll("moz-option, option"))) {
           const lbl = String(opt.getAttribute("label") || opt.label || opt.textContent || "").trim();
           const hide = !keepFn(lbl);
-          opt.hidden = hide;
-          opt.style.setProperty("display", hide ? "none" : "", "important");
+          if (opt.hidden !== hide) opt.hidden = hide;
+          const wantDisp = hide ? "none" : "";
+          if (opt.style.display !== wantDisp) {
+            if (hide) opt.style.setProperty("display", "none", "important");
+            else opt.style.removeProperty("display");
+          }
         }
         if (el.shadowRoot) {
           for (const opt of Array.from(el.shadowRoot.querySelectorAll("option"))) {
             const lbl = String(opt.textContent || opt.label || "").trim();
             const hide = !keepFn(lbl);
-            opt.hidden = hide;
-            opt.disabled = hide;
-            opt.style.setProperty("display", hide ? "none" : "", "important");
+            if (opt.hidden !== hide) opt.hidden = hide;
+            if (opt.disabled !== hide) opt.disabled = hide;
+            const wantDisp = hide ? "none" : "";
+            if (opt.style.display !== wantDisp) {
+              if (hide) opt.style.setProperty("display", "none", "important");
+              else opt.style.removeProperty("display");
+            }
           }
         }
-        // 2. Классический XUL <menulist>
         if (el.menupopup) {
           for (const item of Array.from(el.menupopup.children)) {
             const lbl = String(item.getAttribute("label") || item.label || "").trim();
-            item.hidden = !keepFn(lbl);
+            const hide = !keepFn(lbl);
+            if (item.hidden !== hide) item.hidden = hide;
           }
         }
       };
 
       const applyNow = () => {
-        const privList = doc.getElementById("defaultPrivateEngine");
-        filterSelectEl(privList, (lbl) => isAllowedIncognitoEngineName(lbl));
-        const normList = doc.getElementById("defaultEngineNormal") || doc.getElementById("defaultEngine");
-        filterSelectEl(normList, (lbl) => {
-          const low = lbl.toLowerCase();
-          return !low.includes("yandex") && !low.includes("яндекс");
-        });
-        if (privList && !privList.__lcPrivateFilterObserved) {
-          privList.__lcPrivateFilterObserved = true;
-          const pwin = doc.defaultView;
-          const MO = pwin ? pwin.MutationObserver : MutationObserver;
-          const obs = new MO(() => filterSelectEl(privList, (lbl) => isAllowedIncognitoEngineName(lbl)));
-          obs.observe(privList, { childList: true, subtree: true, attributes: true, attributeFilter: ["label", "value"] });
-          if (privList.shadowRoot) {
-            obs.observe(privList.shadowRoot, { childList: true, subtree: true });
+        if (inFilter) return;
+        inFilter = true;
+        try {
+          const privList = doc.getElementById("defaultPrivateEngine");
+          filterSelectEl(privList, (lbl) => isAllowedIncognitoEngineName(lbl));
+          const normList = doc.getElementById("defaultEngineNormal") || doc.getElementById("defaultEngine");
+          filterSelectEl(normList, (lbl) => {
+            const low = lbl.toLowerCase();
+            return !low.includes("yandex") && !low.includes("яндекс");
+          });
+          decorateLocalShortcutsInPrefs(doc);
+          if (privList && !privList.__lcPrivateFilterObserved) {
+            privList.__lcPrivateFilterObserved = true;
+            const pwin = doc.defaultView;
+            const MO = pwin ? pwin.MutationObserver : MutationObserver;
+            let privTimer = null;
+            const obs = new MO(() => {
+              if (inFilter || privTimer || !pwin) return;
+              privTimer = pwin.setTimeout(() => {
+                privTimer = null;
+                inFilter = true;
+                try {
+                  filterSelectEl(privList, (lbl) => isAllowedIncognitoEngineName(lbl));
+                } finally {
+                  inFilter = false;
+                }
+              }, 80);
+            });
+            obs.observe(privList, { childList: true, subtree: true });
           }
+        } finally {
+          inFilter = false;
         }
       };
 
@@ -838,10 +1346,19 @@
         mainPane.__lcSearchPaneObserved = true;
         const pwin = doc.defaultView;
         const MO = pwin ? pwin.MutationObserver : MutationObserver;
+        let paneTimer = null;
         const paneObs = new MO(() => {
-          if (doc.getElementById("defaultPrivateEngine")) {
-            applyNow();
-          }
+          if (inFilter || doc.__lcDecoratingLocalPrefs || paneTimer || !pwin) return;
+          paneTimer = pwin.setTimeout(() => {
+            paneTimer = null;
+            if (
+              doc.getElementById("defaultPrivateEngine") ||
+              doc.getElementById("setting-control-searchmode-bookmarks") ||
+              doc.getElementById("searchmode-bookmarks")
+            ) {
+              applyNow();
+            }
+          }, 150);
         });
         paneObs.observe(mainPane, { childList: true, subtree: true });
       }
@@ -1251,15 +1768,14 @@
   const PREF_AUTOCLEAN_ENABLED = "littlechrome.autoClean.enabled";
   const PREF_AUTOCLEAN_INTERVAL_LEGACY_MIN = "littlechrome.autoClean.intervalMinutes";
   const PREF_AUTOCLEAN_INTERVAL_SECS = "littlechrome.autoClean.intervalSeconds";
+  // ВАЖНО: moz-page-nav-button.css передаёт ТОЛЬКО `-moz-context-properties: fill, fill-opacity` (НЕ stroke!).
+  // Поэтому веник нарисован сплошным заполненным контуром `fill="context-fill"`, точно как системные иконки Firefox 151!
   const BROOM_ICON_SVG =
     "data:image/svg+xml," +
     encodeURIComponent(
-      '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="context-stroke" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
-        '<path d="M19 3l-8 8"/>' +
-        '<path d="M9.5 9.5l5 5"/>' +
-        '<path d="M9.5 9.5c-2.8 1.5-5 4.2-6.5 7.5l4 4c3.3-1.5 6-3.7 7.5-6.5"/>' +
-        '<path d="M5.5 18.5l2.5-2.5"/>' +
-        '<path d="M8.5 20.5l2-2"/>' +
+      '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="context-fill">' +
+        '<path d="M19.36 2.72L20.78 4.14L14.55 10.36L13.14 8.95L19.36 2.72Z"/>' +
+        '<path fill-rule="evenodd" clip-rule="evenodd" d="M11.72 8.24L15.26 11.78C13.6 15.1 11.1 18.2 7.2 21.3L2.7 16.8C5.8 12.9 8.9 10.4 11.72 8.24ZM5.4 16.9L7.1 18.6L10.5 15.2L9.4 14.1L5.4 16.9Z"/>' +
       '</svg>'
     );
 
@@ -1440,7 +1956,8 @@
         navBtn = doc.createElementNS(htmlNs, "moz-page-nav-button");
         navBtn.id = "category-lc-memory";
         navBtn.setAttribute("view", "paneLcMemory");
-        navBtn.setAttribute("iconSrc", BROOM_ICON_SVG);
+        navBtn.setAttribute("iconsrc", BROOM_ICON_SVG);
+        try { navBtn.iconSrc = BROOM_ICON_SVG; } catch {}
         navBtn.textContent = "Очистка памяти";
 
         const homeBtn = doc.getElementById("category-home");
@@ -1450,7 +1967,8 @@
           nav.appendChild(navBtn);
         }
       } else {
-        navBtn.setAttribute("iconSrc", BROOM_ICON_SVG);
+        navBtn.setAttribute("iconsrc", BROOM_ICON_SVG);
+        try { navBtn.iconSrc = BROOM_ICON_SVG; } catch {}
       }
 
       // 2. Создаём саму страницу настроек автоочистки памяти в #mainPrefPane
@@ -1586,7 +2104,7 @@
       dnsRow.append(dnsLabel, dnsSelect, dnsStatus);
       dnsCard.append(dnsTitle, dnsRow);
 
-      // --- Карточка 3: Поисковые системы (без Яндекса + Tor; инкогнито только DuckDuckGo / Tor) ---
+      // --- Карточка 3: Поисковые системы (обычный и инкогнито) ---
       const searchCard = doc.createElementNS(htmlNs, "div");
       searchCard.className = "lc-pref-card";
       searchCard.style.marginTop = "16px";
@@ -1595,13 +2113,13 @@
       searchTitle.textContent = "Поиск (обычный и инкогнито)";
       const searchDesc = doc.createElementNS(htmlNs, "p");
       searchDesc.className = "lc-pref-desc";
-      searchDesc.textContent = "Яндекс полностью удалён, добавлен Tor (Ahmia). В режиме инкогнито доступны только DuckDuckGo и Tor.";
+      searchDesc.textContent = "В режиме инкогнито доступны только DuckDuckGo и Tor.";
       const privSearchRow = doc.createElementNS(htmlNs, "div");
       privSearchRow.className = "lc-pref-interval-row";
       const privSearchLabel = doc.createElementNS(htmlNs, "label");
       privSearchLabel.textContent = "Поиск в инкогнито:";
       const privSearchSel = doc.createElementNS(htmlNs, "select");
-      for (const [val, lbl] of [["duckduckgo", "DuckDuckGo"], ["tor", "Tor (Ahmia)"]]) {
+      for (const [val, lbl] of [["duckduckgo", "DuckDuckGo"], ["tor", "Tor"]]) {
         const opt = doc.createElementNS(htmlNs, "option");
         opt.value = val;
         opt.textContent = lbl;
@@ -1713,7 +2231,86 @@
       });
       clearCard.append(clearTitle, clearDesc, clearBtn, clearStatus);
 
-      box.append(pageHeader, card, dnsCard, searchCard, themeCard, clearCard);
+      // --- Карточка 1.5: «Всегда активные вкладки и сайты» ---
+      const alwaysCard = doc.createElementNS(htmlNs, "div");
+      alwaysCard.className = "lc-pref-card";
+      alwaysCard.style.marginTop = "16px";
+      const alwaysTitle = doc.createElementNS(htmlNs, "h2");
+      alwaysTitle.className = "lc-pref-title";
+      alwaysTitle.textContent = "⚡ Всегда активные вкладки и сайты";
+      const alwaysDesc = doc.createElementNS(htmlNs, "p");
+      alwaysDesc.className = "lc-pref-desc";
+      alwaysDesc.textContent =
+        "Указанные сайты (а также вкладки, отмеченные через правый клик → «Всегда активная вкладка») никогда не засыпают по таймеру и не выгружаются при автоочистке памяти.";
+      const alwaysAddRow = doc.createElementNS(htmlNs, "div");
+      alwaysAddRow.className = "lc-pref-interval-row";
+      const alwaysInput = doc.createElementNS(htmlNs, "input");
+      alwaysInput.id = "lc-always-active-input";
+      alwaysInput.type = "text";
+      alwaysInput.placeholder = "Например: open.spotify.com или github.com";
+      alwaysInput.style.cssText =
+        "flex:1;min-width:220px;padding:6px 10px;border-radius:6px;border:1px solid var(--in-content-box-border-color,rgba(128,128,128,.4));background:var(--in-content-page-background,transparent);color:var(--in-content-text-color,inherit);";
+      const alwaysAddBtn = doc.createElementNS(htmlNs, "button");
+      alwaysAddBtn.id = "lc-always-active-add";
+      alwaysAddBtn.type = "button";
+      alwaysAddBtn.textContent = "Добавить сайт";
+      alwaysAddBtn.style.cssText =
+        "padding:6px 14px;border-radius:6px;border:1px solid var(--in-content-box-border-color,rgba(128,128,128,.35));background:var(--in-content-button-background,rgba(128,128,128,.14));color:var(--in-content-text-color,inherit);cursor:pointer;";
+      const alwaysChips = doc.createElementNS(htmlNs, "div");
+      alwaysChips.id = "lc-always-active-list";
+      alwaysChips.className = "lc-chip-list";
+
+      const renderAlwaysActiveList = () => {
+        if (!alwaysChips.isConnected) {
+          alwaysActiveSyncers.delete(renderAlwaysActiveList);
+          return;
+        }
+        alwaysChips.textContent = "";
+        const sites = getAlwaysActiveSites();
+        if (sites.length === 0) {
+          const empty = doc.createElementNS(htmlNs, "span");
+          empty.className = "lc-pref-status";
+          empty.textContent = "Пока нет добавленных сайтов. Вы также можете нажать ПКМ по любой вкладке → «Всегда активная вкладка».";
+          alwaysChips.appendChild(empty);
+          return;
+        }
+        for (const host of sites) {
+          const chip = doc.createElementNS(htmlNs, "span");
+          chip.className = "lc-site-chip";
+          const lbl = doc.createElementNS(htmlNs, "span");
+          lbl.textContent = `⚡ ${host}`;
+          const rm = doc.createElementNS(htmlNs, "button");
+          rm.type = "button";
+          rm.textContent = "×";
+          rm.title = `Убрать ${host}`;
+          rm.addEventListener("click", () => {
+            saveAlwaysActiveSites(getAlwaysActiveSites().filter((x) => x !== host));
+          });
+          chip.append(lbl, rm);
+          alwaysChips.appendChild(chip);
+        }
+      };
+
+      const addAlwaysSiteFromInput = () => {
+        const h = normalizeSiteHost(alwaysInput.value);
+        if (!h) return;
+        const cur = getAlwaysActiveSites();
+        if (!cur.includes(h)) saveAlwaysActiveSites([...cur, h]);
+        alwaysInput.value = "";
+      };
+      alwaysAddBtn.addEventListener("click", addAlwaysSiteFromInput);
+      alwaysInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          addAlwaysSiteFromInput();
+        }
+      });
+      alwaysAddRow.append(alwaysInput, alwaysAddBtn);
+      alwaysCard.append(alwaysTitle, alwaysDesc, alwaysAddRow, alwaysChips);
+      alwaysActiveSyncers.add(renderAlwaysActiveList);
+      renderAlwaysActiveList();
+
+      box.append(pageHeader, card, alwaysCard, dnsCard, searchCard, themeCard, clearCard);
       mainPane.appendChild(box);
 
       const refreshEngineLine = async () => {
@@ -1908,7 +2505,7 @@
         if (!win.gBrowser) continue;
         for (const tab of Array.from(win.gBrowser.tabs)) {
           if (isTabDiscardEligible(tab)) {
-            if (await discardTabWithStats(win, tab, beforeInfo)) {
+            if (await softFreezeTab(win, tab, beforeInfo)) {
               discardedCount++;
             }
           }
@@ -1944,6 +2541,16 @@
 
   async function computeTabMemory(win, tab) {
     if (!tab) return null;
+    const alwaysPrefix = isTabAlwaysActive(tab) ? "⚡ Всегда активная · " : "";
+    if (tab.hasAttribute("lc-soft-frozen")) {
+      if (tab.__lcSavedRamBytes && tab.__lcSavedRamBytes > 0) {
+        return {
+          text: `Заморожена без перезагрузки · Освобождено: ~${formatRam(tab.__lcSavedRamBytes)}`,
+          level: "low",
+        };
+      }
+      return { text: "Заморожена без перезагрузки (данные сохранены)", level: "low" };
+    }
     if (isTabSleeping(tab)) {
       if (tab.__lcSavedRamBytes && tab.__lcSavedRamBytes > 0) {
         return {
@@ -1971,7 +2578,7 @@
               : parentProc.ws_bytes || 0;
           const mb = bytes / (1024 * 1024);
           return {
-            text: `Использование памяти: ${formatRam(bytes)} (системная)`,
+            text: `${alwaysPrefix}Использование памяти: ${formatRam(bytes)} (системная)`,
             level: mb >= 250 ? "high" : mb >= 100 ? "mid" : "low",
           };
         }
@@ -1991,12 +2598,12 @@
           const level = mb >= 250 ? "high" : mb >= 100 ? "mid" : "low";
           if (sharedCount > 1) {
             return {
-              text: `Использование памяти: ~${formatRam(perTabBytes)} (${formatRam(totalBytes)} на ${sharedCount} вкл.)`,
+              text: `${alwaysPrefix}Использование памяти: ~${formatRam(perTabBytes)} (${formatRam(totalBytes)} на ${sharedCount} вкл.)`,
               level,
             };
           }
           return {
-            text: `Использование памяти: ${formatRam(totalBytes)}`,
+            text: `${alwaysPrefix}Использование памяти: ${formatRam(totalBytes)}`,
             level,
           };
         }
@@ -2061,6 +2668,8 @@
       const now = Date.now();
       for (const t of win.gBrowser.tabs) {
         t.__lcLastActive = now;
+        syncTabAlwaysActiveAttr(t);
+        enforceMinimalTabIcon(t);
       }
 
       // --- 4.0 Chrome-style 165 Гц перетаскивание вкладок через pointer capture по всему окну браузера ---
@@ -2571,13 +3180,14 @@
         );
       }
 
-      // Отслеживаем активность вкладок, снимаем статус сна и передаём контекст нативному Rust-губернатору
+      // Отслеживаем активность вкладок, мгновенно пробуждаем мягко-замороженные без перезагрузки и обновляем контекст
       win.gBrowser.tabContainer.addEventListener("TabSelect", (ev) => {
         const tab = ev.target;
         if (tab) {
           tab.__lcLastActive = Date.now();
-          tab.removeAttribute("lc-sleeping");
-          delete tab.__lcSavedRamBytes;
+          wakeSoftFrozenTab(tab);
+          syncTabAlwaysActiveAttr(tab);
+          enforceMinimalTabIcon(tab);
         }
         const isAudibleOrMedia = Boolean(
           tab &&
@@ -2589,13 +3199,23 @@
       });
 
       win.gBrowser.tabContainer.addEventListener("TabOpen", (ev) => {
-        if (ev.target) ev.target.__lcLastActive = Date.now();
+        if (ev.target) {
+          ev.target.__lcLastActive = Date.now();
+          enforceMinimalTabIcon(ev.target);
+          win.setTimeout(() => enforceMinimalTabIcon(ev.target), 60);
+        }
       });
 
       win.gBrowser.tabContainer.addEventListener("TabAttrModified", (ev) => {
         const changed = ev.detail && ev.detail.changed;
-        if (Array.isArray(changed) && changed.includes("soundplaying")) {
-          pushEngineContext(win);
+        if (Array.isArray(changed)) {
+          if (changed.includes("soundplaying")) {
+            pushEngineContext(win);
+          }
+          if (changed.includes("image") || changed.includes("label")) {
+            enforceMinimalTabIcon(ev.target);
+            syncTabAlwaysActiveAttr(ev.target);
+          }
         }
       });
 
@@ -2725,10 +3345,11 @@
         .catch(() => {});
 
       applyUrlbarThemeToWindow(win, currentTheme);
+      hookUrlbarSearchSwitcherForWindow(win);
       enforceIncognitoWindowHardening(win);
 
-      // Скрываем пункт «Закладки» из меню трёх точек (дублирует правило userChrome.css, включая ленивый PanelUI)
-      const hideAppMenuBookmarks = () => {
+      // Скрываем пункт «Закладки» из меню трёх точек и добавляем кнопку «🌐 Перевести страницу»
+      const syncAppMenuCustomItems = () => {
         for (const id of ["appMenu-bookmarks-button", "appMenu-library-bookmarks-button"]) {
           const el = doc.getElementById(id);
           if (el) {
@@ -2736,19 +3357,46 @@
             el.style.setProperty("display", "none", "important");
           }
         }
+        const mainView = doc.getElementById("appMenu-mainView");
+        const body = mainView?.querySelector(".panel-subview-body") || mainView;
+        if (body && !doc.getElementById("appMenu-lc-translate-button")) {
+          const tBtn = doc.createXULElement("toolbarbutton");
+          tBtn.id = "appMenu-lc-translate-button";
+          tBtn.className = "subviewbutton";
+          tBtn.setAttribute("label", "🌐 Перевести страницу");
+          tBtn.setAttribute("tooltiptext", "Перевести текущую страницу целиком на выбранный язык");
+          tBtn.addEventListener("command", () => {
+            try { win.PanelUI?.hide?.(); } catch {}
+            fetch("http://127.0.0.1:8765/api/system/command", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "translate_active_tab", arg: "" }),
+            }).catch(() => {});
+          });
+          const anchor =
+            doc.getElementById("appMenu-find-button2") ||
+            doc.getElementById("appMenu-find-button") ||
+            doc.getElementById("appMenu-print-button2") ||
+            doc.getElementById("appMenu-settings-button");
+          if (anchor && anchor.parentNode) {
+            anchor.parentNode.insertBefore(tBtn, anchor);
+          } else {
+            body.appendChild(tBtn);
+          }
+        }
       };
-      hideAppMenuBookmarks();
+      syncAppMenuCustomItems();
       const menuBtn = doc.getElementById("PanelUI-menu-button");
       if (menuBtn && !menuBtn.__lcHideBmAttached) {
         menuBtn.__lcHideBmAttached = true;
-        menuBtn.addEventListener("mousedown", () => win.setTimeout(hideAppMenuBookmarks, 0));
-        menuBtn.addEventListener("command", () => win.setTimeout(hideAppMenuBookmarks, 0));
+        menuBtn.addEventListener("mousedown", () => win.setTimeout(syncAppMenuCustomItems, 0));
+        menuBtn.addEventListener("command", () => win.setTimeout(syncAppMenuCustomItems, 0));
       }
       const appMenuPopup = win.PanelUI?.panel || doc.getElementById("appMenu-popup");
       if (appMenuPopup && !appMenuPopup.__lcHideBmAttached) {
         appMenuPopup.__lcHideBmAttached = true;
-        appMenuPopup.addEventListener("popupshowing", hideAppMenuBookmarks);
-        appMenuPopup.addEventListener("ViewShowing", hideAppMenuBookmarks);
+        appMenuPopup.addEventListener("popupshowing", syncAppMenuCustomItems);
+        appMenuPopup.addEventListener("ViewShowing", syncAppMenuCustomItems);
       }
 
       // --- 4.1 Карточка ОЗУ при наведении на вкладку ---
@@ -2811,32 +3459,89 @@
         });
       }
 
-      // --- 4.2 Пункт «Выгрузить вкладку (освободить ОЗУ)» в контекстном меню вкладки ---
+      // --- 4.2 Контекстное меню вкладки: «Всегда активная вкладка» + мягкая заморозка (без перезагрузки) ---
       const tabMenu = doc.getElementById("tabContextMenu");
       if (tabMenu && !doc.getElementById("lc-context-unload-tab")) {
         const sep = doc.createXULElement("menuseparator");
         sep.id = "lc-context-unload-sep";
+
+        const alwaysTabItem = doc.createXULElement("menuitem");
+        alwaysTabItem.id = "lc-context-always-active-tab";
+        alwaysTabItem.setAttribute("type", "checkbox");
+        alwaysTabItem.setAttribute("label", "⚡ Всегда активная вкладка (не усыплять)");
+        alwaysTabItem.addEventListener("command", () => {
+          const targetTab = win.TabContextMenu?.contextTab;
+          if (!targetTab) return;
+          if (targetTab.hasAttribute("lc-always-active-manual")) {
+            targetTab.removeAttribute("lc-always-active-manual");
+          } else {
+            targetTab.setAttribute("lc-always-active-manual", "true");
+          }
+          syncTabAlwaysActiveAttr(targetTab);
+        });
+
+        const alwaysSiteItem = doc.createXULElement("menuitem");
+        alwaysSiteItem.id = "lc-context-always-active-site";
+        alwaysSiteItem.setAttribute("type", "checkbox");
+        alwaysSiteItem.setAttribute("label", "⚡ Всегда активный сайт");
+        alwaysSiteItem.addEventListener("command", () => {
+          const targetTab = win.TabContextMenu?.contextTab;
+          const host = getTabHost(targetTab);
+          if (host) toggleAlwaysActiveSite(host);
+        });
+
         const item = doc.createXULElement("menuitem");
         item.id = "lc-context-unload-tab";
-        item.setAttribute("label", "Выгрузить вкладку (освободить ОЗУ)");
+        item.setAttribute("label", "Усыпить вкладку (без перезагрузки)");
         item.addEventListener("command", async () => {
+          const targetTab = win.TabContextMenu?.contextTab;
+          if (targetTab) {
+            await softFreezeTab(win, targetTab);
+            triggerAsyncCacheShed(false);
+            await requestOsWorkingSetTrim(null, "no-gpu");
+            refreshMemoryBtn(true);
+          }
+        });
+
+        const hardItem = doc.createXULElement("menuitem");
+        hardItem.id = "lc-context-hard-unload-tab";
+        hardItem.setAttribute("label", "Выгрузить вкладку полностью (0 МБ)");
+        hardItem.addEventListener("command", async () => {
           const targetTab = win.TabContextMenu?.contextTab;
           if (targetTab) {
             await discardTabWithStats(win, targetTab);
             triggerHeapMinimize();
-            refreshMemoryBtn();
+            refreshMemoryBtn(true);
           }
         });
+
         tabMenu.appendChild(sep);
+        tabMenu.appendChild(alwaysTabItem);
+        tabMenu.appendChild(alwaysSiteItem);
         tabMenu.appendChild(item);
+        tabMenu.appendChild(hardItem);
 
         tabMenu.addEventListener("popupshowing", () => {
           const targetTab = win.TabContextMenu?.contextTab;
+          const host = getTabHost(targetTab);
+          alwaysTabItem.hidden = !targetTab;
+          alwaysTabItem.setAttribute(
+            "checked",
+            targetTab && targetTab.hasAttribute("lc-always-active-manual") ? "true" : "false"
+          );
+          if (host) {
+            alwaysSiteItem.hidden = false;
+            alwaysSiteItem.setAttribute("label", `⚡ Всегда активный сайт (${host})`);
+            alwaysSiteItem.setAttribute("checked", isSiteAlwaysActive(host) ? "true" : "false");
+          } else {
+            alwaysSiteItem.hidden = true;
+          }
           const canUnload = Boolean(
-            targetTab && !isTabSleeping(targetTab) && win.gBrowser.tabs.length > 1
+            targetTab && !isTabSleeping(targetTab) && !isTabAlwaysActive(targetTab) && win.gBrowser.tabs.length > 1
           );
           item.hidden = !canUnload;
-          sep.hidden = !canUnload;
+          hardItem.hidden = !canUnload;
+          sep.hidden = !targetTab;
         });
       }
 
@@ -3003,7 +3708,52 @@
       }
 
       refreshMemoryBtn(true);
-      const ramTimer = win.setInterval(() => refreshMemoryBtn(false), 5000);
+      // Спокойный интервал 12с + пропуск в фоне (исключает саморост ОЗУ из-за частых fetch-аллокаций в Parent!)
+      const ramTimer = win.setInterval(() => {
+        if (win.windowState === win.STATE_MINIMIZED) return;
+        if (Services.focus && !Services.focus.activeWindow) return;
+        refreshMemoryBtn(false);
+      }, 12000);
+
+      // Стабилизатор ОЗУ против плавного дрейфа памяти на любой вкладке (about:home, Spotify и др.):
+      // раз в 45с проверяет прирост Private WS; если память выросла >= +18 МБ (или выше 140 МБ),
+      // делает мягкий неблокирующий heap-minimize без сброса картинок + post_load trim.
+      let lastSteadyPrivBytes = 0;
+      const steadyRamTimer = win.setInterval(async () => {
+        try {
+          if (isTabDragActive(win) || win.windowState === win.STATE_MINIMIZED) return;
+          const snap = await fetchRustEngineMemorySummary(true);
+          if (!snap || !snap.ok) return;
+          const curPriv = snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap.working_set_bytes || 0;
+          if (curPriv <= 0) return;
+          if (lastSteadyPrivBytes === 0) {
+            lastSteadyPrivBytes = curPriv;
+            return;
+          }
+          const grewBy = curPriv - lastSteadyPrivBytes;
+          const activeSpec = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
+          const isHome = activeSpec === "about:home" || activeSpec === "about:newtab" || activeSpec === "about:blank";
+          const ceilingBytes = isHome ? 92 * 1024 * 1024 : 142 * 1024 * 1024;
+          if (grewBy >= 18 * 1024 * 1024 || curPriv > ceilingBytes) {
+            triggerAsyncCacheShed(false);
+            await sleepMs(600);
+            if (!isTabDragActive(win)) {
+              await fetch("http://127.0.0.1:8765/api/engine/purge", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ mode: "post_load", exclude_pids: [] }),
+              }).catch(() => {});
+              const after = await fetchRustEngineMemorySummary(true);
+              if (after && after.private_ws_bytes > 0) {
+                lastSteadyPrivBytes = after.private_ws_bytes;
+              }
+              refreshMemoryBtn(false);
+            }
+          } else if (curPriv < lastSteadyPrivBytes) {
+            lastSteadyPrivBytes = curPriv;
+          }
+        } catch {}
+      }, 45000);
 
       // Гидрационно-адаптивный неблокирующий пост-нагрузочный сброс кэшей (Home & SPA / Spotify):
       // координируется с Rust-губернатором через `mode: "post_load"` (`curPriv >= 62 МБ` для быстрого сброса about:home),
@@ -3204,7 +3954,7 @@
         } catch {}
       }, 350);
 
-      // --- 4.4 Автоусыпление неактивных вкладок (Memory Saver по таймеру) ---
+      // --- 4.4 Автоусыпление неактивных вкладок (Мягкая заморозка БЕЗ перезагрузки и потери данных) ---
       const idleTimer = win.setInterval(async () => {
         try {
           const enabled = Services.prefs.getBoolPref("littlechrome.memorySaver.enabled", true);
@@ -3214,17 +3964,17 @@
             Services.prefs.getIntPref("littlechrome.memorySaver.idleMinutes", 2)
           );
           const cutoff = Date.now() - idleMins * 60 * 1000;
-          const info = await getCachedProcInfo(true);
           let sleptAny = false;
           for (const tab of Array.from(win.gBrowser.tabs)) {
             if (isTabDiscardEligible(tab) && (tab.__lcLastActive || 0) < cutoff) {
-              if (await discardTabWithStats(win, tab, info)) {
+              if (await softFreezeTab(win, tab, null)) {
                 sleptAny = true;
               }
             }
           }
           if (sleptAny) {
-            triggerHeapMinimize();
+            triggerAsyncCacheShed(false);
+            await sleepMs(450);
             await requestOsWorkingSetTrim(null, "no-gpu");
             refreshMemoryBtn(true);
           }
@@ -3235,6 +3985,7 @@
         "unload",
         () => {
           win.clearInterval(ramTimer);
+          win.clearInterval(steadyRamTimer);
           win.clearInterval(idleTimer);
           clearTrayTimers();
           postLoadSettleSeq++;

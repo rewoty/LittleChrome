@@ -48,6 +48,7 @@ fun TabSwitcherScreen(
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
     onHibernateTab: (String) -> Unit,
+    onToggleAlwaysActive: (String) -> Unit = {},
     onHibernateAll: () -> Unit,
     onNewTab: (Boolean) -> Unit,
     onDismiss: () -> Unit,
@@ -222,7 +223,9 @@ fun TabSwitcherScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             val badgeText = when {
+                                tab.isAlwaysActive -> "⚡ Всегда активна"
                                 isActive -> "Активна"
+                                tab.isSoftFrozen -> "Заморожена"
                                 tab.isHibernated -> "Спит (0 МБ)"
                                 tab.isHome -> "Пустая"
                                 else -> "В памяти"
@@ -231,29 +234,56 @@ fun TabSwitcherScreen(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(
-                                        if (tab.isHibernated) colors.secondary.copy(alpha = 0.16f)
-                                        else colors.surfaceVariant
+                                        if (tab.isAlwaysActive || tab.isHibernated || tab.isSoftFrozen) {
+                                            colors.secondary.copy(alpha = 0.16f)
+                                        } else {
+                                            colors.surfaceVariant
+                                        }
                                     )
                                     .padding(horizontal = 8.dp, vertical = 3.dp)
                             ) {
                                 Text(
                                     text = badgeText,
                                     fontSize = 11.sp,
-                                    color = if (tab.isHibernated) colors.secondary else colors.onSurfaceVariant,
+                                    color = if (tab.isAlwaysActive || tab.isHibernated || tab.isSoftFrozen) {
+                                        colors.secondary
+                                    } else {
+                                        colors.onSurfaceVariant
+                                    },
                                 )
                             }
 
-                            if (!isActive && !tab.isHibernated && !tab.isHome) {
-                                IconButton(
-                                    onClick = { onHibernateTab(tab.id) },
-                                    modifier = Modifier.size(26.dp),
-                                ) {
-                                    Icon(
-                                        LittleChromeIcons.Bedtime,
-                                        contentDescription = "Усыпить",
-                                        tint = colors.secondary,
-                                        modifier = Modifier.size(16.dp),
-                                    )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (!tab.isHome) {
+                                    Surface(
+                                        onClick = { onToggleAlwaysActive(tab.id) },
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (tab.isAlwaysActive) {
+                                            colors.primary.copy(alpha = 0.22f)
+                                        } else {
+                                            colors.surfaceVariant
+                                        },
+                                    ) {
+                                        Text(
+                                            text = "⚡",
+                                            fontSize = 12.sp,
+                                            color = if (tab.isAlwaysActive) colors.primary else colors.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                if (!isActive && !tab.isHibernated && !tab.isSoftFrozen && !tab.isAlwaysActive && !tab.isHome) {
+                                    IconButton(
+                                        onClick = { onHibernateTab(tab.id) },
+                                        modifier = Modifier.size(26.dp),
+                                    ) {
+                                        Icon(
+                                            LittleChromeIcons.Bedtime,
+                                            contentDescription = "Усыпить",
+                                            tint = colors.secondary,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
                                 }
                             }
                         }

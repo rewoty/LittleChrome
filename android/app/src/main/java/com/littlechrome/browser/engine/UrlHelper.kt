@@ -104,7 +104,7 @@ object UrlHelper {
         val encoded = URLEncoder.encode(trimmed, StandardCharsets.UTF_8.name())
         return when (effectiveEngine) {
             BrowserSettingsState.SEARCH_DUCKDUCKGO -> "https://duckduckgo.com/?q=$encoded"
-            BrowserSettingsState.SEARCH_TOR -> "https://ahmia.fi/search/?q=$encoded"
+            BrowserSettingsState.SEARCH_TOR -> "https://search.brave.com/search?q=$encoded"
             else -> "https://www.google.com/search?q=$encoded"
         }
     }

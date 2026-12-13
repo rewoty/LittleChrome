@@ -38,6 +38,8 @@ data class BrowserTab(
     val canGoForward: Boolean = false,
     val isSecure: Boolean = false,
     val isHibernated: Boolean = false,
+    val isSoftFrozen: Boolean = false,
+    val isAlwaysActive: Boolean = false,
     val blockedTrackers: Int = 0,
     val savedState: GeckoSession.SessionState? = null,
 ) {
@@ -83,7 +85,7 @@ class TabManager(
 
         if (switchTo) {
             if (settings.current.autoHibernateBackgroundTabs) {
-                hibernateAllExcept(tab.id, updatedTabs)
+                softFreezeOrHibernateExcept(tab.id, updatedTabs, hard = false)
             }
             val session = if (!tab.isHome) ensureSession(tab) else null
             if (session != null) {
@@ -109,7 +111,7 @@ class TabManager(
         val target = currentTabs.firstOrNull { it.id == tabId } ?: return
 
         if (settings.current.autoHibernateBackgroundTabs) {
-            hibernateAllExcept(tabId, currentTabs)
+            softFreezeOrHibernateExcept(tabId, currentTabs, hard = false)
         }
 
         val session = if (target.isHome) {
@@ -132,7 +134,7 @@ class TabManager(
         _state.value = _state.value.copy(
             tabs = _state.value.tabs.map { t ->
                 when {
-                    t.id == tabId -> t.copy(isHibernated = false)
+                    t.id == tabId -> t.copy(isHibernated = false, isSoftFrozen = false)
                     else -> markIfHibernated(t)
                 }
             },
@@ -281,20 +283,42 @@ class TabManager(
         session.reload()
     }
 
+    fun isProtectedFromSleep(tab: BrowserTab): Boolean {
+        if (tab.isAlwaysActive) return true
+        val host = UrlHelper.extractHost(tab.url).lowercase().removePrefix("www.")
+        if (host.isEmpty()) return false
+        return settings.current.alwaysActiveHosts.any { saved ->
+            host == saved || host.endsWith(".$saved")
+        }
+    }
+
+    fun toggleAlwaysActiveTab(tabId: String) {
+        updateTab(tabId) { tab ->
+            val next = !tab.isAlwaysActive
+            tab.copy(
+                isAlwaysActive = next,
+                isSoftFrozen = if (next) false else tab.isSoftFrozen,
+            )
+        }
+    }
+
     fun hibernateTab(tabId: String): Boolean {
         if (tabId == _state.value.activeTabId) return false
-        val session = sessions.remove(tabId) ?: return false
+        val tab = _state.value.tabs.firstOrNull { it.id == tabId } ?: return false
+        if (isProtectedFromSleep(tab)) return false
+        val session = sessions[tabId] ?: return false
+        // Мягкая заморозка БЕЗ перезагрузки страницы и потери несохранённых данных
         runCatching {
             session.setActive(false)
-            session.close()
+            session.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
         }
-        updateTab(tabId) { it.copy(isHibernated = !it.isHome, isLoading = false, progress = 0) }
+        updateTab(tabId) { it.copy(isSoftFrozen = !it.isHome, isLoading = false, progress = 0) }
         return true
     }
 
     fun hibernateInactiveTabs(): Int {
         val activeId = _state.value.activeTabId
-        return hibernateAllExcept(activeId, _state.value.tabs)
+        return softFreezeOrHibernateExcept(activeId, _state.value.tabs, hard = true)
     }
 
     fun dismissPrompt() {
@@ -314,12 +338,25 @@ class TabManager(
         sessions.clear()
     }
 
-    private fun hibernateAllExcept(keepTabId: String, tabs: List<BrowserTab>): Int {
+    private fun softFreezeOrHibernateExcept(keepTabId: String, tabs: List<BrowserTab>, hard: Boolean): Int {
         var count = 0
-        for (tab in tabs) {
-            if (tab.id == keepTabId) continue
-            val s = sessions.remove(tab.id)
-            if (s != null) {
+        // Держим до 2 последних фоновых вкладок в мягкой заморозке (живой DOM + формы + лёгкое TCP/WS без перезагрузки!),
+        // а при переполнении или явной глубокой очистке выгружаем старые (кроме «Всегда активных»).
+        val maxSoftFrozen = if (hard) 1 else 2
+        var keptSoft = 0
+        for (tab in tabs.asReversed()) {
+            if (tab.id == keepTabId || tab.isHome) continue
+            if (isProtectedFromSleep(tab)) continue
+            val s = sessions[tab.id] ?: continue
+            if (keptSoft < maxSoftFrozen && s.isOpen) {
+                runCatching {
+                    s.setActive(false)
+                    s.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
+                }
+                keptSoft++
+                count++
+            } else {
+                sessions.remove(tab.id)
                 runCatching {
                     s.setActive(false)
                     s.close()
@@ -338,17 +375,27 @@ class TabManager(
     }
 
     private fun markIfHibernated(tab: BrowserTab): BrowserTab {
+        if (tab.isHome) return tab
+        if (isProtectedFromSleep(tab)) return tab.copy(isHibernated = false, isSoftFrozen = false)
         val hasOpenSession = sessions[tab.id]?.isOpen == true
-        return if (!tab.isHome && !hasOpenSession) {
-            tab.copy(isHibernated = true, isLoading = false, progress = 0)
+        return if (!hasOpenSession) {
+            tab.copy(isHibernated = true, isSoftFrozen = false, isLoading = false, progress = 0)
         } else {
-            tab
+            tab.copy(isHibernated = false, isSoftFrozen = true)
         }
     }
 
     private fun updateSessionActiveFlags(activeId: String) {
+        val tabsById = _state.value.tabs.associateBy { it.id }
         for ((id, session) in sessions) {
-            runCatching { session.setActive(id == activeId) }
+            val tab = tabsById[id]
+            val keepActive = id == activeId || (tab != null && isProtectedFromSleep(tab))
+            runCatching {
+                session.setActive(keepActive)
+                session.setPriorityHint(
+                    if (keepActive) GeckoSession.PRIORITY_HIGH else GeckoSession.PRIORITY_DEFAULT
+                )
+            }
         }
     }
 
