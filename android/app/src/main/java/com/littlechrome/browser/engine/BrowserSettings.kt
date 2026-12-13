@@ -25,7 +25,7 @@ data class BrowserSettingsState(
     val themeMode: String = THEME_DARK,
     val urlBarColorHex: String = DEFAULT_URL_BAR_HEX,
     val autoCleanEnabled: Boolean = true,
-    val autoCleanIntervalMinutes: Int = 10,
+    val autoCleanIntervalSeconds: Int = 600,
     val autoHibernateBackgroundTabs: Boolean = true,
     val trackerBlockerEnabled: Boolean = true,
     val searchEngine: String = SEARCH_GOOGLE,
@@ -81,7 +81,19 @@ data class BrowserSettingsState(
             "es" to "Español",
         )
 
-        val AUTO_CLEAN_INTERVALS = listOf(1, 5, 10, 15, 30, 60, 120, 180)
+        val AUTO_CLEAN_INTERVALS_SEC = listOf(15, 30, 60, 300, 600, 900, 1800, 3600, 7200, 14400)
+
+        fun formatIntervalRu(totalSec: Int): String {
+            val s = totalSec.coerceAtLeast(1)
+            val h = s / 3600
+            val m = (s % 3600) / 60
+            val sec = s % 60
+            return buildList {
+                if (h > 0) add("$h ч")
+                if (m > 0) add("$m мин")
+                if (sec > 0 || isEmpty()) add("$sec сек")
+            }.joinToString(" ")
+        }
 
         fun resolveDns(providerId: String): DnsPreset =
             DNS_PRESETS.firstOrNull { it.id.equals(providerId, ignoreCase = true) }
@@ -116,7 +128,13 @@ class BrowserSettings(context: Context) {
         urlBarColorHex = prefs.getString(KEY_URL_BAR_COLOR, BrowserSettingsState.DEFAULT_URL_BAR_HEX)
             ?: BrowserSettingsState.DEFAULT_URL_BAR_HEX,
         autoCleanEnabled = prefs.getBoolean(KEY_AUTO_CLEAN_ENABLED, true),
-        autoCleanIntervalMinutes = prefs.getInt(KEY_AUTO_CLEAN_INTERVAL, 10).coerceIn(1, 180),
+        autoCleanIntervalSeconds = (
+            if (prefs.contains(KEY_AUTO_CLEAN_INTERVAL_SEC)) {
+                prefs.getInt(KEY_AUTO_CLEAN_INTERVAL_SEC, 600)
+            } else {
+                prefs.getInt(KEY_AUTO_CLEAN_INTERVAL, 10).coerceIn(1, 180) * 60
+            }
+        ).coerceIn(10, 86400),
         autoHibernateBackgroundTabs = prefs.getBoolean(KEY_AUTO_HIBERNATE, true),
         trackerBlockerEnabled = prefs.getBoolean(KEY_TRACKER_BLOCKER, true),
         searchEngine = BrowserSettingsState.sanitizeNormalSearch(
@@ -136,7 +154,7 @@ class BrowserSettings(context: Context) {
     fun update(transform: (BrowserSettingsState) -> BrowserSettingsState) {
         val next = transform(_state.value).let {
             it.copy(
-                autoCleanIntervalMinutes = it.autoCleanIntervalMinutes.coerceIn(1, 180),
+                autoCleanIntervalSeconds = it.autoCleanIntervalSeconds.coerceIn(10, 86400),
                 searchEngine = BrowserSettingsState.sanitizeNormalSearch(it.searchEngine),
                 privateSearchEngine = BrowserSettingsState.sanitizePrivateSearch(it.privateSearchEngine),
             )
@@ -146,7 +164,7 @@ class BrowserSettings(context: Context) {
             .putString(KEY_THEME_MODE, next.themeMode)
             .putString(KEY_URL_BAR_COLOR, next.urlBarColorHex)
             .putBoolean(KEY_AUTO_CLEAN_ENABLED, next.autoCleanEnabled)
-            .putInt(KEY_AUTO_CLEAN_INTERVAL, next.autoCleanIntervalMinutes)
+            .putInt(KEY_AUTO_CLEAN_INTERVAL_SEC, next.autoCleanIntervalSeconds)
             .putBoolean(KEY_AUTO_HIBERNATE, next.autoHibernateBackgroundTabs)
             .putBoolean(KEY_TRACKER_BLOCKER, next.trackerBlockerEnabled)
             .putString(KEY_SEARCH_ENGINE, next.searchEngine)
@@ -165,6 +183,7 @@ class BrowserSettings(context: Context) {
         private const val KEY_URL_BAR_COLOR = "url_bar_color"
         private const val KEY_AUTO_CLEAN_ENABLED = "auto_clean_enabled"
         private const val KEY_AUTO_CLEAN_INTERVAL = "auto_clean_interval_min"
+        private const val KEY_AUTO_CLEAN_INTERVAL_SEC = "auto_clean_interval_sec"
         private const val KEY_AUTO_HIBERNATE = "auto_hibernate_bg_tabs"
         private const val KEY_TRACKER_BLOCKER = "tracker_blocker_enabled"
         private const val KEY_SEARCH_ENGINE = "search_engine"

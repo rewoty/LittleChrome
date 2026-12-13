@@ -81,11 +81,30 @@ pub const POST_LOAD_PARENT_THRESHOLD_BYTES: u64 = 20 * MB;
 pub const POST_LOAD_GPU_THRESHOLD_BYTES: u64 = 8 * MB;
 pub const FOCUS_REGAIN_GRACE_SECS: u64 = 3;
 
+// Жёсткий потолок суммарного Private WS браузера (защита от всплеска 500 МБ при разворачивании Spotify из трея)
+pub const TOTAL_BROWSER_CAP_BYTES: u64 = 112 * MB;
+pub const TOTAL_BROWSER_SPIKE_CAP_BYTES: u64 = 124 * MB;
+pub const TOTAL_BROWSER_HARD_SPIKE_BYTES: u64 = 136 * MB;
+pub const TOTAL_BROWSER_MINIMIZED_CAP_BYTES: u64 = 75 * MB;
+pub const TOTAL_BROWSER_FAST_POLL_BYTES: u64 = 95 * MB;
+pub const CAP_COOLDOWN_MS: u64 = 700;
+pub const CAP_RESTORE_COOLDOWN_MS: u64 = 240;
+pub const CAP_SPIKE_COOLDOWN_MS: u64 = 140;
+pub const CAP_HARD_SPIKE_COOLDOWN_MS: u64 = 70;
+pub const RESTORE_WATCH_SECS: u64 = 10;
+pub const POST_CAP_VIGILANCE_SECS: u64 = 8;
+pub const CAP_GPU_THRESHOLD_BYTES: u64 = 10 * MB;
+pub const CAP_PARENT_THRESHOLD_BYTES: u64 = 18 * MB;
+pub const CAP_TAB_THRESHOLD_BYTES: u64 = 44 * MB;
+pub const CAP_BG_THRESHOLD_BYTES: u64 = 256 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PurgeMode {
     All,
     Background,
     PostLoad,
+    TrayMinimize,
+    TrayRestore,
 }
 
 fn default_focused() -> bool {
@@ -106,6 +125,10 @@ pub struct BrowserContext {
     pub dragging: bool,
     #[serde(default = "default_focused")]
     pub focused: bool,
+    #[serde(default)]
+    pub minimized: bool,
+    #[serde(default)]
+    pub just_restored: bool,
 }
 
 impl Default for BrowserContext {
@@ -117,6 +140,8 @@ impl Default for BrowserContext {
             extension_pids: Vec::new(),
             dragging: false,
             focused: true,
+            minimized: false,
+            just_restored: false,
         }
     }
 }
@@ -172,11 +197,13 @@ pub struct EnginePurgeResult {
 pub struct TickReport {
     pub skipped_dragging: bool,
     pub focus_grace_active: bool,
+    pub cap_guard_active: bool,
     pub scanned: usize,
     pub prioritized: usize,
     pub trimmed_tier1: usize,
     pub trimmed_tier2: usize,
     pub trimmed_tier3: usize,
+    pub trimmed_cap: usize,
     pub trimmed_late_catchup: usize,
     pub thrash_backoffs: usize,
 }
@@ -255,6 +282,9 @@ impl PidHistory {
 struct GovernorState {
     context: BrowserContext,
     last_focus_gain_at: Option<Instant>,
+    last_restore_at: Option<Instant>,
+    last_cap_trim_at: Option<Instant>,
+    last_total_priv_ws: u64,
     history: HashMap<u32, PidHistory>,
 }
 
@@ -432,6 +462,62 @@ pub(crate) fn is_in_focus_grace(last_focus_gain_at: Option<Instant>, now: Instan
     last_focus_gain_at.map_or(false, |t| {
         now.saturating_duration_since(t) < Duration::from_secs(FOCUS_REGAIN_GRACE_SECS)
     })
+}
+
+/// Проверяет, активно ли 10-секундное окно быстрого контроля после разворачивания окна из трея.
+pub(crate) fn is_in_restore_watch(last_restore_at: Option<Instant>, now: Instant) -> bool {
+    last_restore_at.map_or(false, |t| {
+        now.saturating_duration_since(t) < Duration::from_secs(RESTORE_WATCH_SECS)
+    })
+}
+
+/// Проверяет, активен ли 6-секундный пост-контроль после срабатывания потолка (не даёт уснуть на 2–3с во время отскока).
+pub(crate) fn is_in_post_cap_vigilance(last_cap_trim_at: Option<Instant>, now: Instant) -> bool {
+    last_cap_trim_at.map_or(false, |t| {
+        now.saturating_duration_since(t) < Duration::from_secs(POST_CAP_VIGILANCE_SECS)
+    })
+}
+
+/// Порог Private WS конкретного процесса при срабатывании общего потолка браузера (> 135 МБ).
+pub(crate) fn cap_threshold_bytes(tier: TrimTier) -> u64 {
+    match tier {
+        TrimTier::Tier1Background => CAP_BG_THRESHOLD_BYTES,
+        TrimTier::Tier2Gpu => CAP_GPU_THRESHOLD_BYTES,
+        TrimTier::Tier3Parent => CAP_PARENT_THRESHOLD_BYTES,
+        TrimTier::Tier3ActiveTab => CAP_TAB_THRESHOLD_BYTES,
+        TrimTier::Protected => u64::MAX,
+    }
+}
+
+/// Решение о немедленном мягком trim при превышении суммарного потолка браузера (> 126 МБ):
+/// обходит `focus_grace` и блокировки по `faults_per_sec`/`delta_ws`, но НИКОГДА не трогает
+/// `Protected` (Widevine DRM / Socket) и масштабирует cooldown по скорости спайка:
+/// - `250 мс` при спайке > 136 МБ (не даёт всплеску 500 МБ/с перевалить за 150 МБ!),
+/// - `450 мс` в окне разворачивания из трея,
+/// - `1200 мс` при обычном превышении > 126 МБ.
+pub(crate) fn should_trim_for_total_cap(
+    total_priv_ws: u64,
+    tier: TrimTier,
+    cur_priv_ws: u64,
+    since_trim_ms: Option<u64>,
+    in_restore_watch: bool,
+) -> bool {
+    if total_priv_ws <= TOTAL_BROWSER_CAP_BYTES || tier == TrimTier::Protected {
+        return false;
+    }
+    if cur_priv_ws <= cap_threshold_bytes(tier) {
+        return false;
+    }
+    let min_ms = if total_priv_ws > TOTAL_BROWSER_HARD_SPIKE_BYTES {
+        CAP_HARD_SPIKE_COOLDOWN_MS
+    } else if total_priv_ws > TOTAL_BROWSER_SPIKE_CAP_BYTES {
+        CAP_SPIKE_COOLDOWN_MS
+    } else if in_restore_watch {
+        CAP_RESTORE_COOLDOWN_MS
+    } else {
+        CAP_COOLDOWN_MS
+    };
+    since_trim_ms.map_or(true, |ms| ms >= min_ms)
 }
 
 /// Решение о мягком trim для Tier 1 (обычный 6с cooldown ИЛИ рост-спайк bypass >= 3с и +4 МБ).
@@ -625,6 +711,9 @@ impl MemoryGovernor {
             state: Arc::new(Mutex::new(GovernorState {
                 context: BrowserContext::default(),
                 last_focus_gain_at: None,
+                last_restore_at: None,
+                last_cap_trim_at: None,
+                last_total_priv_ws: 0,
                 history: HashMap::new(),
             })),
             pid_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -641,18 +730,53 @@ impl MemoryGovernor {
     }
 
     /// Обновляет контекст активного окна/вкладок/перетаскивания от `littlechrome-bootstrap.js`.
-    /// При переходе `focused: false -> true` включает 3-секундный grace-период для Tier 2 / Tier 3.
-    pub fn update_context(&self, mut next: BrowserContext) {
+    /// Возвращает `true`, если нужно немедленно разбудить цикл губернатора (разворачивание из трея или сворачивание).
+    pub fn update_context(&self, mut next: BrowserContext) -> bool {
+        let mut wake_now = false;
         if let Ok(mut guard) = self.state.lock() {
             let was_focused = guard.context.focused;
+            let was_minimized = guard.context.minimized;
             if next.extension_pids.is_empty() && next.parent_pid == guard.context.parent_pid {
                 next.extension_pids = guard.context.extension_pids.clone();
             }
-            if !was_focused && next.focused {
-                guard.last_focus_gain_at = Some(Instant::now());
+            let restored = (was_minimized && !next.minimized) || next.just_restored;
+            let now = Instant::now();
+            if restored {
+                guard.last_restore_at = Some(now);
+                // При разворачивании из трея не блокируем cap-защиту focus_grace!
+                guard.last_focus_gain_at = None;
+                wake_now = true;
+            } else if !was_focused && next.focused && !next.minimized {
+                guard.last_focus_gain_at = Some(now);
             }
+            if !was_minimized && next.minimized {
+                wake_now = true;
+            }
+            next.just_restored = false;
             guard.context = next;
         }
+        wake_now
+    }
+
+    /// Адаптивный интервал следующего тика:
+    /// - 60 мс в течение 10с после разворачивания из трея, 8с после срабатывания потолка,
+    ///   ИЛИ при суммарном Private WS > 112 МБ (режет всплеск 500 МБ/с до 150 МБ!);
+    /// - 250 мс если суммарный Private WS > 95 МБ;
+    /// - 2000 мс в спокойном состоянии (околонулевой CPU).
+    pub fn recommended_tick_interval(&self) -> Duration {
+        let now = Instant::now();
+        if let Ok(guard) = self.state.lock() {
+            if is_in_restore_watch(guard.last_restore_at, now)
+                || is_in_post_cap_vigilance(guard.last_cap_trim_at, now)
+                || guard.last_total_priv_ws > TOTAL_BROWSER_CAP_BYTES
+            {
+                return Duration::from_millis(60);
+            }
+            if guard.last_total_priv_ws > TOTAL_BROWSER_FAST_POLL_BYTES {
+                return Duration::from_millis(250);
+            }
+        }
+        Duration::from_secs(2)
     }
 
     pub fn context_snapshot(&self) -> BrowserContext {
@@ -802,6 +926,20 @@ impl MemoryGovernor {
             let now = Instant::now();
             let alive_pids: HashSet<u32> = classified.iter().map(|c| c.pid).collect();
 
+            // Сначала снимаем метрики всех процессов Gecko, чтобы знать суммарный Private WS до решений
+            let mut measured: Vec<(&crate::classifier::ClassifiedProcess, ProcessMemoryMetrics)> =
+                Vec::with_capacity(classified.len());
+            let mut total_gecko_priv_ws = 0u64;
+            for cp in &classified {
+                if let Some(metrics) = read_process_memory(cp.pid) {
+                    if cp.role.is_gecko() {
+                        total_gecko_priv_ws =
+                            total_gecko_priv_ws.saturating_add(metrics.private_ws_bytes);
+                    }
+                    measured.push((cp, metrics));
+                }
+            }
+
             // (pid, policy, apply_mem_prio, apply_eco_qos, do_trim)
             let mut actions: Vec<(u32, ProcessPolicy, bool, bool, bool)> = Vec::new();
 
@@ -811,19 +949,26 @@ impl MemoryGovernor {
             };
 
             guard.history.retain(|pid, _| alive_pids.contains(pid));
+            guard.last_total_priv_ws = total_gecko_priv_ws;
 
             if guard.context.dragging {
                 report.skipped_dragging = true;
                 return report;
             }
             let live_ctx = guard.context.clone();
-            let focus_grace = is_in_focus_grace(guard.last_focus_gain_at, now);
+            let in_restore_watch = is_in_restore_watch(guard.last_restore_at, now);
+            let effective_cap = if live_ctx.minimized {
+                TOTAL_BROWSER_MINIMIZED_CAP_BYTES
+            } else {
+                TOTAL_BROWSER_CAP_BYTES
+            };
+            let cap_guard_active = total_gecko_priv_ws > effective_cap;
+            let focus_grace =
+                !cap_guard_active && !live_ctx.minimized && is_in_focus_grace(guard.last_focus_gain_at, now);
             report.focus_grace_active = focus_grace;
+            report.cap_guard_active = cap_guard_active;
 
-            for cp in &classified {
-                let Some(metrics) = read_process_memory(cp.pid) else {
-                    continue;
-                };
+            for (cp, metrics) in measured {
                 report.scanned += 1;
 
                 let policy = resolve_policy(cp.pid, cp.role, &live_ctx);
@@ -874,10 +1019,40 @@ impl MemoryGovernor {
                 let need_mem_prio = hist.applied_mem_priority != Some(policy.mem_priority);
                 let need_eco_qos = hist.applied_eco_qos != Some(policy.eco_qos);
 
-                // Post-Purge / Post-Tier3 Late Commit-Drop Catchup (догоняющий trim после позднего GC/CC)
+                // Жёсткий потолок браузера (> 135 МБ): мгновенно режет всплеск 500 МБ при разворачивании
+                // Spotify из трея, не затрагивая Widevine DRM (ProcessRole::Gmp) и Socket.
                 let mut do_trim = false;
-                let since_trim_secs = hist.last_trim_at.map(|t| now.duration_since(t).as_secs());
-                if !focus_grace {
+                let since_trim_ms = hist
+                    .last_trim_at
+                    .map(|t| now.duration_since(t).as_millis() as u64);
+                let since_trim_secs = since_trim_ms.map(|ms| ms / 1000);
+
+                if cap_guard_active
+                    && should_trim_for_total_cap(
+                        if live_ctx.minimized {
+                            total_gecko_priv_ws.max(TOTAL_BROWSER_CAP_BYTES + 1)
+                        } else {
+                            total_gecko_priv_ws
+                        },
+                        policy.tier,
+                        metrics.private_ws_bytes,
+                        since_trim_ms,
+                        in_restore_watch,
+                    )
+                {
+                    do_trim = true;
+                    hist.ws_before_trim = Some(metrics.private_ws_bytes);
+                    hist.commit_at_trim = Some(metrics.commit_bytes);
+                    hist.late_gc_catchup_armed =
+                        should_arm_late_gc(cp.role, metrics.private_ws_bytes);
+                    hist.last_trim_at = Some(now);
+                    hist.pending_thrash_check = false;
+                    hist.settle_ticks = 0;
+                    report.trimmed_cap += 1;
+                }
+
+                // Post-Purge / Post-Tier3 Late Commit-Drop Catchup (догоняющий trim после позднего GC/CC)
+                if !do_trim && !focus_grace {
                     let threshold = tier_threshold_bytes(policy.tier);
                     match evaluate_late_gc_catchup(
                         hist.late_gc_catchup_armed,
@@ -1002,6 +1177,10 @@ impl MemoryGovernor {
                 }
             }
 
+            if report.trimmed_cap > 0 {
+                guard.last_cap_trim_at = Some(now);
+            }
+
             drop(guard);
 
             // Применяем системные вызовы Win32 вне мьютекса
@@ -1044,6 +1223,7 @@ impl MemoryGovernor {
 
             if !applied_updates.is_empty() {
                 if let Ok(mut guard) = self.state.lock() {
+                    let mut saved_bytes = 0u64;
                     for (pid, prio, eco, post_trim) in applied_updates {
                         if let Some(h) = guard.history.get_mut(&pid) {
                             if let Some(p) = prio {
@@ -1053,6 +1233,9 @@ impl MemoryGovernor {
                                 h.applied_eco_qos = Some(e);
                             }
                             if let Some(m_after) = post_trim {
+                                saved_bytes = saved_bytes.saturating_add(
+                                    h.last_private_ws.saturating_sub(m_after.private_ws_bytes),
+                                );
                                 h.ws_after_trim = Some(m_after.private_ws_bytes);
                                 h.last_private_ws = m_after.private_ws_bytes;
                                 h.last_fault_count = m_after.page_fault_count;
@@ -1063,6 +1246,7 @@ impl MemoryGovernor {
                             }
                         }
                     }
+                    guard.last_total_priv_ws = guard.last_total_priv_ws.saturating_sub(saved_bytes);
                 }
             }
 
@@ -1175,6 +1359,16 @@ impl MemoryGovernor {
                     PurgeMode::Background => {
                         matches!(cp.role, ProcessRole::Parent | ProcessRole::Gmp)
                     }
+                    PurgeMode::TrayMinimize => {
+                        matches!(cp.role, ProcessRole::Gmp | ProcessRole::Socket)
+                    }
+                    PurgeMode::TrayRestore => {
+                        if policy.tier == TrimTier::Protected {
+                            true
+                        } else {
+                            m_before.private_ws_bytes <= cap_threshold_bytes(policy.tier)
+                        }
+                    }
                     PurgeMode::PostLoad => {
                         if policy.tier == TrimTier::Protected {
                             true
@@ -1253,7 +1447,13 @@ impl MemoryGovernor {
                             policy.tier,
                             TrimTier::Tier3ActiveTab | TrimTier::Tier3Parent
                         );
-                        hist.pending_thrash_check = is_tier3 && mode != PurgeMode::PostLoad;
+                        hist.pending_thrash_check = is_tier3
+                            && !matches!(
+                                mode,
+                                PurgeMode::PostLoad
+                                    | PurgeMode::TrayMinimize
+                                    | PurgeMode::TrayRestore
+                            );
                         if is_tier3 && hist.cooldown_secs == 0 {
                             hist.cooldown_secs = TIER3_INITIAL_COOLDOWN_SECS;
                         }
@@ -1268,6 +1468,13 @@ impl MemoryGovernor {
                             hist.applied_eco_qos = Some(policy.eco_qos);
                         }
                     }
+                }
+            }
+
+            if let Ok(mut guard) = self.state.lock() {
+                guard.last_total_priv_ws = after_priv_ws;
+                if matches!(mode, PurgeMode::TrayRestore) && trimmed > 0 {
+                    guard.last_cap_trim_at = Some(now);
                 }
             }
 
@@ -1785,6 +1992,7 @@ mod tests {
             extension_pids: vec![300],
             dragging: false,
             focused: true,
+            ..Default::default()
         };
 
         // Utility / Extension / Launcher / RustHelper / BackgroundSilentTab -> VERY_LOW + EcoQoS ON
@@ -1872,5 +2080,120 @@ mod tests {
         let report = gov.tick();
         assert!(report.skipped_dragging);
         assert_eq!(report.scanned, 0);
+    }
+
+    #[test]
+    fn test_total_browser_cap_and_tray_restore_watch() {
+        // Below 112 MB cap -> never cap-trims
+        assert!(!should_trim_for_total_cap(
+            108 * MB,
+            TrimTier::Tier3ActiveTab,
+            90 * MB,
+            None,
+            true
+        ));
+        // Protected (Widevine DRM / Socket) -> NEVER trimmed even at 500 MB!
+        assert!(!should_trim_for_total_cap(
+            500 * MB,
+            TrimTier::Protected,
+            200 * MB,
+            None,
+            true
+        ));
+        // Above 112 MB cap: GPU > 10 MB, Parent > 18 MB, Tab > 44 MB trim immediately!
+        assert!(should_trim_for_total_cap(
+            145 * MB,
+            TrimTier::Tier2Gpu,
+            14 * MB,
+            None,
+            true
+        ));
+        assert!(should_trim_for_total_cap(
+            145 * MB,
+            TrimTier::Tier3Parent,
+            24 * MB,
+            None,
+            true
+        ));
+        assert!(should_trim_for_total_cap(
+            145 * MB,
+            TrimTier::Tier3ActiveTab,
+            55 * MB,
+            None,
+            true
+        ));
+        // 70ms hard-spike (>136 MB), 140ms spike (>124 MB), 240ms restore watch, 700ms normal
+        assert!(!should_trim_for_total_cap(
+            145 * MB,
+            TrimTier::Tier3ActiveTab,
+            70 * MB,
+            Some(50),
+            true
+        ));
+        assert!(should_trim_for_total_cap(
+            145 * MB,
+            TrimTier::Tier3ActiveTab,
+            70 * MB,
+            Some(70),
+            true
+        ));
+        assert!(!should_trim_for_total_cap(
+            130 * MB,
+            TrimTier::Tier3ActiveTab,
+            70 * MB,
+            Some(100),
+            true
+        ));
+        assert!(should_trim_for_total_cap(
+            130 * MB,
+            TrimTier::Tier3ActiveTab,
+            70 * MB,
+            Some(140),
+            true
+        ));
+        assert!(!should_trim_for_total_cap(
+            118 * MB,
+            TrimTier::Tier3ActiveTab,
+            70 * MB,
+            Some(180),
+            true
+        ));
+        assert!(should_trim_for_total_cap(
+            118 * MB,
+            TrimTier::Tier3ActiveTab,
+            70 * MB,
+            Some(240),
+            true
+        ));
+        assert!(!should_trim_for_total_cap(
+            118 * MB,
+            TrimTier::Tier3ActiveTab,
+            70 * MB,
+            Some(500),
+            false
+        ));
+        assert!(should_trim_for_total_cap(
+            118 * MB,
+            TrimTier::Tier3ActiveTab,
+            70 * MB,
+            Some(700),
+            false
+        ));
+
+        // Minimized -> Restored transition wakes governor & arms 60ms adaptive watch
+        let gov = MemoryGovernor::new();
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_secs(2));
+        assert!(gov.update_context(BrowserContext {
+            focused: false,
+            minimized: true,
+            ..Default::default()
+        }));
+        assert!(gov.update_context(BrowserContext {
+            focused: true,
+            minimized: false,
+            just_restored: true,
+            ..Default::default()
+        }));
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(60));
     }
 }

@@ -180,6 +180,12 @@
     display: none !important;
   }
 
+  /* В настройках «Поиск» для режима инкогнито оставляем ТОЛЬКО DuckDuckGo и Tor */
+  #defaultPrivateEngine moz-option:not([label="DuckDuckGo"]):not([label="Tor"]),
+  #defaultPrivateEngine option:not([label="DuckDuckGo"]):not([label="Tor"]) {
+    display: none !important;
+  }
+
   /* Страница «Очистка памяти LittleChrome» в about:preferences */
   #lc-autoclean-group {
     margin: 0 !important;

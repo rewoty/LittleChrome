@@ -24,6 +24,32 @@ object LittleChromeIcons {
         viewportHeight = 24f,
     ).apply(build).build()
 
+    private var _broom: ImageVector? = null
+    val Broom: ImageVector
+        get() = _broom ?: icon24("Broom") {
+            path(fill = SolidColor(Color.Black)) {
+                // Handle
+                moveTo(19.36f, 2.72f)
+                lineTo(20.78f, 4.14f)
+                lineTo(14.55f, 10.36f)
+                lineTo(13.14f, 8.95f)
+                close()
+                // Collar + bristles head
+                moveTo(11.72f, 8.24f)
+                lineTo(15.26f, 11.78f)
+                curveTo(13.6f, 15.1f, 11.1f, 18.2f, 7.2f, 21.3f)
+                lineTo(2.7f, 16.8f)
+                curveTo(5.8f, 12.9f, 8.9f, 10.4f, 11.72f, 8.24f)
+                close()
+                moveTo(5.4f, 16.9f)
+                lineTo(7.1f, 18.6f)
+                lineTo(10.5f, 15.2f)
+                lineTo(9.4f, 14.1f)
+                lineTo(6.6f, 16.9f)
+                close()
+            }
+        }.also { _broom = it }
+
     private var _eco: ImageVector? = null
     val Eco: ImageVector
         get() = _eco ?: icon24("Eco") {

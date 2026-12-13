@@ -37,7 +37,9 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -45,6 +47,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -52,6 +55,8 @@ import com.littlechrome.browser.BuildConfig
 import com.littlechrome.browser.engine.BrowserSettingsState
 import com.littlechrome.browser.engine.LittleChromeNative
 import com.littlechrome.browser.engine.MemorySnapshot
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 
 @Composable
 fun SettingsScreen(
@@ -59,6 +64,7 @@ fun SettingsScreen(
     memory: MemorySnapshot,
     isCleaningMemory: Boolean,
     lastCleanSummary: String?,
+    autoCleanNextAtMs: Long,
     onUpdateSettings: ((BrowserSettingsState) -> BrowserSettingsState) -> Unit,
     onCleanMemoryNow: () -> Unit,
     onClearAllData: (wipeLocalVault: Boolean) -> Unit,
@@ -67,6 +73,15 @@ fun SettingsScreen(
     val colors = MaterialTheme.colorScheme
     var showClearDialog by remember { mutableStateOf(false) }
     var wipeVaultChecked by remember { mutableStateOf(false) }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(settings.autoCleanEnabled, autoCleanNextAtMs) {
+        if (!settings.autoCleanEnabled) return@LaunchedEffect
+        while (isActive) {
+            nowMs = System.currentTimeMillis()
+            delay(1_000L)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -102,8 +117,11 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // 1. Memory Saver & Auto-Clean
-            SettingsCard(title = "Очистка памяти (Rust + Gecko Memory Saver)") {
+            // 1. Memory Saver & Auto-Clean (with Broom icon + sec/min/hr intervals & live countdown)
+            SettingsCard(
+                title = "Очистка памяти (Rust + Gecko Memory Saver)",
+                icon = LittleChromeIcons.Broom,
+            ) {
                 Text(
                     text = "Текущий расход: ${memory.displayMb} МБ (PSS ${memory.totalPssMb} МБ)",
                     color = colors.onSurface,
@@ -134,7 +152,7 @@ fun SettingsScreen(
                         Spacer(Modifier.width(8.dp))
                         Text("Очистка памяти…")
                     } else {
-                        Icon(LittleChromeIcons.Eco, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(LittleChromeIcons.Broom, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text("Очистить память сейчас")
                     }
@@ -153,8 +171,13 @@ fun SettingsScreen(
 
                 if (settings.autoCleanEnabled) {
                     Spacer(Modifier.height(8.dp))
+                    val remainSec = if (autoCleanNextAtMs > nowMs) {
+                        ((autoCleanNextAtMs - nowMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+                    } else {
+                        settings.autoCleanIntervalSeconds
+                    }
                     Text(
-                        text = "Интервал автоочистки (мин):",
+                        text = "Интервал (сек / мин / ч) · Следующая через ${BrowserSettingsState.formatIntervalRu(remainSec)}:",
                         color = colors.onSurfaceVariant,
                         fontSize = 12.sp,
                     )
@@ -165,13 +188,13 @@ fun SettingsScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        for (min in BrowserSettingsState.AUTO_CLEAN_INTERVALS) {
+                        for (sec in BrowserSettingsState.AUTO_CLEAN_INTERVALS_SEC) {
                             FilterChip(
-                                selected = settings.autoCleanIntervalMinutes == min,
+                                selected = settings.autoCleanIntervalSeconds == sec,
                                 onClick = {
-                                    onUpdateSettings { it.copy(autoCleanIntervalMinutes = min) }
+                                    onUpdateSettings { it.copy(autoCleanIntervalSeconds = sec) }
                                 },
-                                label = { Text("$min мин") },
+                                label = { Text(BrowserSettingsState.formatIntervalRu(sec)) },
                             )
                         }
                     }
@@ -449,6 +472,7 @@ fun SettingsScreen(
 @Composable
 private fun SettingsCard(
     title: String,
+    icon: ImageVector? = null,
     content: @Composable () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -458,12 +482,23 @@ private fun SettingsCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
-            Text(
-                text = title,
-                color = colors.primary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (icon != null) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = colors.primary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(
+                    text = title,
+                    color = colors.primary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
             Spacer(Modifier.height(10.dp))
             content()
         }

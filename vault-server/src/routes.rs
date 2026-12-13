@@ -9,7 +9,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tokio::sync::watch;
+use std::sync::Arc;
+use tokio::sync::{watch, Notify};
 use uuid::Uuid;
 
 const SESSION_TTL_DAYS: i64 = 30;
@@ -35,6 +36,7 @@ pub struct AppState {
     pub theme_path: PathBuf,
     pub theme_tx: watch::Sender<UrlbarTheme>,
     pub governor: engine::MemoryGovernor,
+    pub governor_wake: Arc<Notify>,
 }
 
 pub fn load_theme_from_disk(path: &std::path::Path) -> UrlbarTheme {
@@ -180,7 +182,7 @@ pub async fn engine_memory(
 }
 
 /// Нативное Rust-сжатие памяти Gecko (ProcessMemoryPriority + EcoQoS + K32EmptyWorkingSet).
-/// Поддерживает режимы `all`, `background`, `post_load`.
+/// Поддерживает режимы `all`, `background`, `post_load`, `tray_minimize`, `tray_restore`.
 pub async fn engine_purge(
     State(state): State<AppState>,
     payload: Option<Json<EnginePurgeRequest>>,
@@ -188,6 +190,8 @@ pub async fn engine_purge(
     let req = payload.map(|j| j.0).unwrap_or_default();
     let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
         "post_load" | "post-load" => engine::PurgeMode::PostLoad,
+        "tray_minimize" | "tray-minimize" => engine::PurgeMode::TrayMinimize,
+        "tray_restore" | "tray-restore" => engine::PurgeMode::TrayRestore,
         "background" | "no-gpu" => engine::PurgeMode::Background,
         _ => engine::PurgeMode::All,
     };
@@ -199,13 +203,15 @@ pub async fn engine_purge(
     ([(header::CACHE_CONTROL, "no-store")], Json(res))
 }
 
-/// Приём контекста браузера (parent_pid, active_tab_pid, audible_pids, dragging, focused)
+/// Приём контекста браузера (parent_pid, active_tab_pid, audible_pids, dragging, focused, minimized, just_restored)
 /// от `littlechrome-bootstrap.js` для адаптивного губернатора памяти.
 pub async fn engine_context(
     State(state): State<AppState>,
     Json(ctx): Json<engine::BrowserContext>,
 ) -> impl IntoResponse {
-    state.governor.update_context(ctx);
+    if state.governor.update_context(ctx) {
+        state.governor_wake.notify_one();
+    }
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({ "ok": true })),

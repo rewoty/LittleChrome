@@ -481,12 +481,107 @@
   // ==================== ТЕМА ВСЕГО БРАУЗЕРА + ЦВЕТ АДРЕСНОЙ СТРОКИ (LIVE PUSH) ====================
   const PREF_BROWSER_THEME = "littlechrome.theme.mode";
   const PREF_DNS_PROVIDER = "littlechrome.dns.provider";
+  const PREF_DNS_INITIALIZED = "littlechrome.dns.initialized";
   const DNS_PROVIDERS = {
-    system: { label: "Системный DNS", mode: 0, uri: "", bootstrap: "" },
     cloudflare: { label: "Cloudflare (1.1.1.1)", mode: 2, uri: "https://mozilla.cloudflare-dns.com/dns-query", bootstrap: "1.1.1.1" },
     google: { label: "Google (8.8.8.8)", mode: 2, uri: "https://dns.google/dns-query", bootstrap: "8.8.8.8" },
     opendns: { label: "OpenDNS (208.67.222.222)", mode: 2, uri: "https://doh.opendns.com/dns-query", bootstrap: "208.67.222.222" },
+    system: { label: "Системный DNS (без DoH)", mode: 5, uri: "", bootstrap: "" },
   };
+  const DOH_PROVIDER_LIST_JSON = JSON.stringify([
+    {
+      id: "cloudflare",
+      uri: "https://mozilla.cloudflare-dns.com/dns-query",
+      UIName: "Cloudflare (1.1.1.1)",
+      http3First: true,
+      autoDefault: true,
+      canonicalName: "",
+    },
+    {
+      id: "google",
+      uri: "https://dns.google/dns-query",
+      UIName: "Google (8.8.8.8)",
+      http3First: true,
+      autoDefault: false,
+      canonicalName: "",
+    },
+    {
+      id: "opendns",
+      uri: "https://doh.opendns.com/dns-query",
+      UIName: "OpenDNS (208.67.222.222)",
+      http3First: false,
+      autoDefault: false,
+      canonicalName: "",
+    },
+  ]);
+  const BUILTIN_DOH_URIS = new Set([
+    "https://mozilla.cloudflare-dns.com/dns-query",
+    "https://dns.google/dns-query",
+    "https://doh.opendns.com/dns-query",
+  ]);
+  const TOR_ICON_SVG =
+    "data:image/svg+xml," +
+    encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">' +
+        '<circle cx="16" cy="16" r="15" fill="#7D4698"/>' +
+        '<circle cx="16" cy="16" r="11" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-dasharray="17.3 17.3" transform="rotate(-90 16 16)"/>' +
+        '<circle cx="16" cy="16" r="7" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-dasharray="11 11" transform="rotate(-90 16 16)"/>' +
+        '<circle cx="16" cy="16" r="3" fill="#FFFFFF"/>' +
+      '</svg>'
+    );
+
+  function getSearchService() {
+    try {
+      const mod = ChromeUtils.importESModule("moz-src:///toolkit/components/search/SearchService.sys.mjs");
+      if (mod && mod.SearchService) return mod.SearchService;
+    } catch {}
+    try {
+      if (Services.search) return Services.search;
+    } catch {}
+    return null;
+  }
+
+  function ensureNativeDohProviders() {
+    try {
+      Services.prefs.setStringPref("doh-rollout.provider-list", DOH_PROVIDER_LIST_JSON);
+      Services.prefs.setStringPref(
+        "network.trr.default_provider_uri",
+        "https://mozilla.cloudflare-dns.com/dns-query"
+      );
+      // Сбрасываем возможный региональный список (doh-rollout.<region>.provider-list),
+      // чтобы DoHConfigController никогда не подставлял NextDNS вместо Google и OpenDNS.
+      const homeRegion = Services.prefs.getStringPref("doh-rollout.home-region", "").trim().toLowerCase();
+      if (homeRegion) {
+        try {
+          Services.prefs.clearUserPref(`doh-rollout.${homeRegion}.provider-list`);
+        } catch {}
+      }
+      // Исправляем старую коллизию custom_uri == uri, из-за которой Firefox 151 перебрасывал на пустой «Другой URL»!
+      const curCustom = Services.prefs.getStringPref("network.trr.custom_uri", "").trim();
+      const curUri = Services.prefs.getStringPref("network.trr.uri", "").trim();
+      if (
+        (curCustom && BUILTIN_DOH_URIS.has(curCustom)) ||
+        (curCustom && curCustom === curUri && BUILTIN_DOH_URIS.has(curUri)) ||
+        curUri.toLowerCase().includes("nextdns")
+      ) {
+        Services.prefs.setStringPref("network.trr.custom_uri", " ");
+      }
+      if (curUri.toLowerCase().includes("nextdns")) {
+        Services.prefs.setStringPref("network.trr.uri", DNS_PROVIDERS.opendns.uri);
+        Services.prefs.setStringPref("network.trr.bootstrapAddr", DNS_PROVIDERS.opendns.bootstrap);
+        Services.prefs.setStringPref(PREF_DNS_PROVIDER, "opendns");
+      }
+      if (!Services.prefs.getBoolPref(PREF_DNS_INITIALIZED, false)) {
+        const active = getActiveDnsProvider();
+        applyDnsProvider(active);
+      } else {
+        try {
+          const dohMod = ChromeUtils.importESModule("moz-src:///toolkit/components/doh/DoHConfig.sys.mjs");
+          dohMod?.DoHConfigController?.notifyNewConfig?.();
+        } catch {}
+      }
+    } catch {}
+  }
 
   let currentTheme = { version: 0, urlbar_bg: "", urlbar_border: "", urlbar_text: "", browser_theme: "" };
 
@@ -528,130 +623,232 @@
     const key = DNS_PROVIDERS[id] ? id : "cloudflare";
     const cfg = DNS_PROVIDERS[key];
     try {
+      Services.prefs.setStringPref("doh-rollout.provider-list", DOH_PROVIDER_LIST_JSON);
       Services.prefs.setStringPref(PREF_DNS_PROVIDER, key);
+      Services.prefs.setBoolPref(PREF_DNS_INITIALIZED, true);
       Services.prefs.setIntPref("network.trr.mode", cfg.mode);
-      Services.prefs.setStringPref("network.trr.uri", cfg.uri);
-      Services.prefs.setStringPref("network.trr.custom_uri", cfg.uri);
-      Services.prefs.setStringPref("network.trr.bootstrapAddr", cfg.bootstrap);
+      if (key === "system") {
+        try { Services.prefs.clearUserPref("network.trr.uri"); } catch {}
+        Services.prefs.setStringPref("network.trr.bootstrapAddr", "");
+      } else {
+        Services.prefs.setStringPref("network.trr.uri", cfg.uri);
+        // ВАЖНО: пробел " " — нативный sentinel Firefox 151 (privacy.mjs:3775), чтобы НЕ перебрасывало на «Другой URL»!
+        Services.prefs.setStringPref("network.trr.custom_uri", " ");
+        Services.prefs.setStringPref("network.trr.bootstrapAddr", cfg.bootstrap);
+      }
+      try {
+        const dohMod = ChromeUtils.importESModule("moz-src:///toolkit/components/doh/DoHConfig.sys.mjs");
+        dohMod?.DoHConfigController?.notifyNewConfig?.();
+      } catch {}
     } catch {}
     return key;
   }
 
   function getActiveDnsProvider() {
     try {
-      const saved = Services.prefs.getStringPref(PREF_DNS_PROVIDER, "");
-      if (saved && DNS_PROVIDERS[saved]) return saved;
       const mode = Services.prefs.getIntPref("network.trr.mode", 2);
-      if (mode === 0) return "system";
+      if (mode === 5) return "system";
       const uri = Services.prefs.getStringPref("network.trr.uri", "").toLowerCase();
       if (uri.includes("dns.google")) return "google";
       if (uri.includes("opendns")) return "opendns";
       if (uri.includes("cloudflare")) return "cloudflare";
+      if (mode === 0) return "system";
+      const saved = Services.prefs.getStringPref(PREF_DNS_PROVIDER, "");
+      if (saved && DNS_PROVIDERS[saved]) return saved;
     } catch {}
     return "cloudflare";
   }
 
   // ==================== ПОИСКОВЫЕ СИСТЕМЫ: УБРАТЬ ЯНДЕКС, ДОБАВИТЬ TOR, ИНКОГНИТО ТОЛЬКО DDG/TOR ====================
   const PREF_SEARCH_ENGINES_VERSION = "littlechrome.searchEnginesVersion";
-  const SEARCH_ENGINES_VERSION = 2;
+  const SEARCH_ENGINES_VERSION = 3;
 
   async function configureLittleChromeSearchEngines(force = false) {
     try {
+      const ss = getSearchService();
+      if (!ss) return false;
+      if (typeof ss.init === "function") {
+        await ss.init();
+      }
+
       if (!force) {
         try {
-          if (Services.prefs.getIntPref(PREF_SEARCH_ENGINES_VERSION, 0) >= SEARCH_ENGINES_VERSION) {
-            return;
+          const curVer = Services.prefs.getIntPref(PREF_SEARCH_ENGINES_VERSION, 0);
+          if (curVer >= SEARCH_ENGINES_VERSION) {
+            const existing = await ss.getEngines();
+            const hasTor = existing.some((e) => String(e.name || "").toLowerCase() === "tor" && !e.hidden);
+            const hasYandex = existing.some((e) => {
+              const nm = String(e.name || "").toLowerCase();
+              return !e.hidden && (nm.includes("yandex") || nm.includes("яндекс"));
+            });
+            if (hasTor && !hasYandex) return true;
           }
         } catch {}
       }
+
       Services.prefs.setBoolPref("browser.search.separatePrivateDefault", true);
+      Services.prefs.setBoolPref("browser.search.separatePrivateDefault.enabled", true);
       Services.prefs.setBoolPref("browser.search.separatePrivateDefault.ui.enabled", true);
       Services.prefs.setIntPref("network.cookie.cookieBehavior.pbmode", 2);
       Services.prefs.setBoolPref("browser.privatebrowsing.forceMediaMemoryCache", true);
 
-      if (!Services.search) return;
-      if (typeof Services.search.init === "function") {
-        await Services.search.init();
-      }
-      const engines = await Services.search.getEngines();
-
+      const engines = await ss.getEngines();
       for (const eng of engines) {
         const name = String(eng.name || "").toLowerCase();
         const id = String(eng.identifier || eng.id || "").toLowerCase();
         if (name.includes("yandex") || name.includes("яндекс") || id.includes("yandex")) {
           try { eng.hidden = true; } catch {}
-          try { await Services.search.removeEngine(eng); } catch {}
+          try { await ss.removeEngine(eng); } catch {}
         }
       }
 
-      let freshEngines = await Services.search.getEngines();
+      let freshEngines = await ss.getEngines();
       let torEngine = freshEngines.find((e) => String(e.name || "").toLowerCase() === "tor");
       if (!torEngine) {
         try {
-          if (typeof Services.search.addUserEngine === "function") {
-            torEngine = await Services.search.addUserEngine({
+          if (typeof ss.addUserEngine === "function") {
+            torEngine = await ss.addUserEngine({
               name: "Tor",
               url: "https://ahmia.fi/search/?q={searchTerms}",
               alias: "@tor",
             });
-          } else if (typeof Services.search.addEngineWithDetails === "function") {
-            torEngine = await Services.search.addEngineWithDetails("Tor", {
+          } else if (typeof ss.addEngineWithDetails === "function") {
+            torEngine = await ss.addEngineWithDetails("Tor", {
               template: "https://ahmia.fi/search/?q={searchTerms}",
               alias: "@tor",
             });
           }
         } catch {}
       }
+      if (torEngine) {
+        try { torEngine.hidden = false; } catch {}
+        try {
+          if (typeof torEngine._setIcon === "function") {
+            await torEngine._setIcon(TOR_ICON_SVG, { override: true });
+          } else if (typeof torEngine._addIconToMap === "function") {
+            torEngine._addIconToMap(TOR_ICON_SVG, 32, true);
+          }
+        } catch {
+          try {
+            if (typeof torEngine._addIconToMap === "function") {
+              torEngine._addIconToMap(TOR_ICON_SVG, 32, true);
+            }
+          } catch {}
+        }
+      }
 
-      freshEngines = await Services.search.getEngines();
+      freshEngines = await ss.getEngines();
       const ddg = freshEngines.find((e) => String(e.name || "").toLowerCase().includes("duckduckgo"));
       const google = freshEngines.find((e) => String(e.name || "").toLowerCase() === "google");
       torEngine = freshEngines.find((e) => String(e.name || "").toLowerCase() === "tor");
+      if (ddg) {
+        try { ddg.hidden = false; } catch {}
+      }
+
+      const changeReason = ss.CHANGE_REASON?.USER ?? Ci.nsISearchService?.CHANGE_REASON_USER ?? 0;
 
       try {
-        const curDef = await Services.search.getDefault();
+        const curDef = await ss.getDefault();
         const defName = String(curDef?.name || "").toLowerCase();
         if (!curDef || defName.includes("yandex") || defName.includes("яндекс")) {
-          if (google) await Services.search.setDefault(google, Ci.nsISearchService?.CHANGE_REASON_USER || 0);
+          if (google) await ss.setDefault(google, changeReason);
         }
       } catch {}
 
       try {
-        const curPriv = await Services.search.getDefaultPrivate();
+        const curPriv = await ss.getDefaultPrivate();
         const privName = String(curPriv?.name || "").toLowerCase();
         const allowedPrivate = privName.includes("duckduckgo") || privName === "tor";
         if (!allowedPrivate && (ddg || torEngine)) {
-          await Services.search.setDefaultPrivate(ddg || torEngine, Ci.nsISearchService?.CHANGE_REASON_USER || 0);
+          await ss.setDefaultPrivate(ddg || torEngine, changeReason);
         }
       } catch {}
 
-      try {
-        Services.prefs.setIntPref(PREF_SEARCH_ENGINES_VERSION, SEARCH_ENGINES_VERSION);
-      } catch {}
-    } catch {}
+      // Помечаем миграцию завершённой ТОЛЬКО когда Tor реально присутствует в SearchService!
+      if (torEngine) {
+        try {
+          Services.prefs.setIntPref(PREF_SEARCH_ENGINES_VERSION, SEARCH_ENGINES_VERSION);
+        } catch {}
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  function isAllowedIncognitoEngineName(name) {
+    const lower = String(name || "").trim().toLowerCase();
+    return lower === "tor" || lower.includes("duckduckgo");
   }
 
   function filterPrivateSearchDropdown(doc) {
     try {
-      const privList = doc.getElementById("defaultPrivateEngine");
-      if (privList && privList.menupopup) {
-        for (const item of Array.from(privList.menupopup.children)) {
-          const lbl = String(item.getAttribute("label") || item.label || "").toLowerCase();
-          const ok = lbl.includes("duckduckgo") || lbl === "tor";
-          item.hidden = !ok;
+      const filterSelectEl = (el, keepFn) => {
+        if (!el) return;
+        // 1. Нативный Firefox 151 <moz-select> (<moz-option> + shadowRoot <select><option>)
+        for (const opt of Array.from(el.querySelectorAll("moz-option, option"))) {
+          const lbl = String(opt.getAttribute("label") || opt.label || opt.textContent || "").trim();
+          const hide = !keepFn(lbl);
+          opt.hidden = hide;
+          opt.style.setProperty("display", hide ? "none" : "", "important");
         }
-      }
-      const normList = doc.getElementById("defaultEngine");
-      if (normList && normList.menupopup) {
-        for (const item of Array.from(normList.menupopup.children)) {
-          const lbl = String(item.getAttribute("label") || item.label || "").toLowerCase();
-          if (lbl.includes("yandex") || lbl.includes("яндекс")) item.hidden = true;
+        if (el.shadowRoot) {
+          for (const opt of Array.from(el.shadowRoot.querySelectorAll("option"))) {
+            const lbl = String(opt.textContent || opt.label || "").trim();
+            const hide = !keepFn(lbl);
+            opt.hidden = hide;
+            opt.disabled = hide;
+            opt.style.setProperty("display", hide ? "none" : "", "important");
+          }
         }
+        // 2. Классический XUL <menulist>
+        if (el.menupopup) {
+          for (const item of Array.from(el.menupopup.children)) {
+            const lbl = String(item.getAttribute("label") || item.label || "").trim();
+            item.hidden = !keepFn(lbl);
+          }
+        }
+      };
+
+      const applyNow = () => {
+        const privList = doc.getElementById("defaultPrivateEngine");
+        filterSelectEl(privList, (lbl) => isAllowedIncognitoEngineName(lbl));
+        const normList = doc.getElementById("defaultEngineNormal") || doc.getElementById("defaultEngine");
+        filterSelectEl(normList, (lbl) => {
+          const low = lbl.toLowerCase();
+          return !low.includes("yandex") && !low.includes("яндекс");
+        });
+        if (privList && !privList.__lcPrivateFilterObserved) {
+          privList.__lcPrivateFilterObserved = true;
+          const pwin = doc.defaultView;
+          const MO = pwin ? pwin.MutationObserver : MutationObserver;
+          const obs = new MO(() => filterSelectEl(privList, (lbl) => isAllowedIncognitoEngineName(lbl)));
+          obs.observe(privList, { childList: true, subtree: true, attributes: true, attributeFilter: ["label", "value"] });
+          if (privList.shadowRoot) {
+            obs.observe(privList.shadowRoot, { childList: true, subtree: true });
+          }
+        }
+      };
+
+      applyNow();
+      // В Firefox 151 секция #search рендерится лениво через Lit при переходе на вкладку «Поиск»
+      const mainPane = doc.getElementById("mainPrefPane");
+      if (mainPane && !mainPane.__lcSearchPaneObserved) {
+        mainPane.__lcSearchPaneObserved = true;
+        const pwin = doc.defaultView;
+        const MO = pwin ? pwin.MutationObserver : MutationObserver;
+        const paneObs = new MO(() => {
+          if (doc.getElementById("defaultPrivateEngine")) {
+            applyNow();
+          }
+        });
+        paneObs.observe(mainPane, { childList: true, subtree: true });
       }
     } catch {}
   }
 
-  // ==================== ИНКОГНИТО: ЗАПРЕТ ВСЕХ РАЗРЕШЕНИЙ ВКЛАДОК + ЗАПРЕТ КУКИ ====================
+  // ==================== ИНКОГНИТО: ЗАПРЕТ ВСЕХ РАЗРЕШЕНИЙ ВКЛАДОК + ЗАПРЕТ КУКИ + ТОЛЬКО DDG/TOR ====================
   const INCOGNITO_BLOCKED_PROMPT_IDS = new Set([
     "geolocation", "geo", "web-notifications", "desktop-notification",
     "webRTC-shareDevices", "screen", "persistent-storage", "midi",
@@ -660,12 +857,61 @@
     "localhost", "local-network", "speaker", "virtual-reality",
   ]);
 
+  function filterIncognitoUrlbarSearchSwitcher(win) {
+    try {
+      const doc = win?.document;
+      if (!doc) return;
+      const list = doc.querySelector(".searchmode-switcher-panel-list");
+      if (!list) return;
+      for (const item of Array.from(list.querySelectorAll(".searchmode-switcher-installed, .searchmode-switcher-addEngine"))) {
+        if (item.classList.contains("searchmode-switcher-addEngine")) {
+          item.remove();
+          continue;
+        }
+        const engName = item.dataset?.engineName || item.getAttribute("data-engine-name") || item.getAttribute("label") || "";
+        if (!isAllowedIncognitoEngineName(engName)) {
+          item.remove();
+        }
+      }
+    } catch {}
+  }
+
   function enforceIncognitoWindowHardening(win) {
     try {
       const pbu = win.PrivateBrowsingUtils || ChromeUtils.importESModule("resource://gre/modules/PrivateBrowsingUtils.sys.mjs").PrivateBrowsingUtils;
       if (!pbu || !pbu.isWindowPrivate(win)) return;
 
       try { Services.prefs.setIntPref("network.cookie.cookieBehavior.pbmode", 2); } catch {}
+      // Убеждаемся, что Tor уже зарегистрирован до первого клика по переключателю поиска в инкогнито
+      configureLittleChromeSearchEngines(false);
+
+      // Жёстко оставляем ТОЛЬКО DuckDuckGo и Tor в выпадающем списке «Искать в:» адресной строки инкогнито
+      const doc = win.document;
+      if (doc && !doc.__lcIncognitoSwitcherHooked) {
+        doc.__lcIncognitoSwitcherHooked = true;
+        const hookSwitcher = () => {
+          const panel = doc.querySelector(".searchmode-switcher-panel");
+          const list = doc.querySelector(".searchmode-switcher-panel-list");
+          if (panel && !panel.__lcHooked) {
+            panel.__lcHooked = true;
+            panel.addEventListener("popupshowing", () => {
+              filterIncognitoUrlbarSearchSwitcher(win);
+              win.setTimeout(() => filterIncognitoUrlbarSearchSwitcher(win), 0);
+              win.setTimeout(() => filterIncognitoUrlbarSearchSwitcher(win), 40);
+            });
+            panel.addEventListener("popupshown", () => filterIncognitoUrlbarSearchSwitcher(win));
+          }
+          if (list && !list.__lcHooked) {
+            list.__lcHooked = true;
+            const obs = new win.MutationObserver(() => filterIncognitoUrlbarSearchSwitcher(win));
+            obs.observe(list, { childList: true, subtree: false });
+          }
+          filterIncognitoUrlbarSearchSwitcher(win);
+        };
+        hookSwitcher();
+        win.setTimeout(hookSwitcher, 300);
+        win.setTimeout(hookSwitcher, 1200);
+      }
 
       if (win.PopupNotifications && !win.PopupNotifications.__lcIncognitoWrapped) {
         win.PopupNotifications.__lcIncognitoWrapped = true;
@@ -855,10 +1101,15 @@
         overrides.dragging !== undefined
           ? Boolean(overrides.dragging)
           : Boolean(targetWin && isTabDragActive(targetWin));
+      const minimized =
+        overrides.minimized !== undefined
+          ? Boolean(overrides.minimized)
+          : Boolean(targetWin && targetWin.windowState === targetWin.STATE_MINIMIZED);
       const focused =
         overrides.focused !== undefined
           ? Boolean(overrides.focused)
-          : Boolean(Services.focus && Services.focus.activeWindow);
+          : Boolean(!minimized && Services.focus && Services.focus.activeWindow);
+      const justRestored = Boolean(overrides.just_restored);
 
       const payload = {
         parent_pid: parentPid,
@@ -867,9 +1118,11 @@
         extension_pids: extensionPids,
         dragging,
         focused,
+        minimized,
+        just_restored: justRestored,
       };
       const body = JSON.stringify(payload);
-      if (!overrides.force && body === lastEngineContextJson) {
+      if (!overrides.force && !justRestored && body === lastEngineContextJson) {
         return;
       }
       lastEngineContextJson = body;
@@ -996,19 +1249,55 @@
 
   // ==================== 3.2 НАСТРАИВАЕМАЯ АВТООЧИСТКА ПАМЯТИ (about:preferences) ====================
   const PREF_AUTOCLEAN_ENABLED = "littlechrome.autoClean.enabled";
-  const PREF_AUTOCLEAN_INTERVAL = "littlechrome.autoClean.intervalMinutes";
+  const PREF_AUTOCLEAN_INTERVAL_LEGACY_MIN = "littlechrome.autoClean.intervalMinutes";
+  const PREF_AUTOCLEAN_INTERVAL_SECS = "littlechrome.autoClean.intervalSeconds";
+  const BROOM_ICON_SVG =
+    "data:image/svg+xml," +
+    encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="context-stroke" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
+        '<path d="M19 3l-8 8"/>' +
+        '<path d="M9.5 9.5l5 5"/>' +
+        '<path d="M9.5 9.5c-2.8 1.5-5 4.2-6.5 7.5l4 4c3.3-1.5 6-3.7 7.5-6.5"/>' +
+        '<path d="M5.5 18.5l2.5-2.5"/>' +
+        '<path d="M8.5 20.5l2-2"/>' +
+      '</svg>'
+    );
+
+  function formatIntervalRu(totalSec) {
+    const s = Math.max(1, Math.round(totalSec || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    const parts = [];
+    if (h > 0) parts.push(`${h} ч`);
+    if (m > 0) parts.push(`${m} мин`);
+    if (sec > 0 || parts.length === 0) parts.push(`${sec} сек`);
+    return parts.join(" ");
+  }
+
+  function splitSecondsToUnit(totalSec) {
+    const s = Math.max(10, Math.min(86400, Math.round(totalSec || 600)));
+    if (s >= 3600 && s % 3600 === 0) return { value: s / 3600, unit: "hour" };
+    if (s >= 60 && s % 60 === 0) return { value: s / 60, unit: "min" };
+    return { value: s, unit: "sec" };
+  }
 
   function getAutoCleanConfig() {
     let enabled = false;
-    let intervalMinutes = 10;
+    let intervalSeconds = 600;
     try {
       enabled = Services.prefs.getBoolPref(PREF_AUTOCLEAN_ENABLED, false);
     } catch {}
     try {
-      intervalMinutes = Services.prefs.getIntPref(PREF_AUTOCLEAN_INTERVAL, 10);
+      if (Services.prefs.prefHasUserValue(PREF_AUTOCLEAN_INTERVAL_SECS)) {
+        intervalSeconds = Services.prefs.getIntPref(PREF_AUTOCLEAN_INTERVAL_SECS, 600);
+      } else if (Services.prefs.prefHasUserValue(PREF_AUTOCLEAN_INTERVAL_LEGACY_MIN)) {
+        const legacyMin = Services.prefs.getIntPref(PREF_AUTOCLEAN_INTERVAL_LEGACY_MIN, 10);
+        intervalSeconds = Math.max(1, legacyMin) * 60;
+      }
     } catch {}
-    intervalMinutes = Math.max(1, Math.min(180, Math.round(intervalMinutes || 10)));
-    return { enabled, intervalMinutes };
+    intervalSeconds = Math.max(10, Math.min(86400, Math.round(intervalSeconds || 600)));
+    return { enabled, intervalSeconds };
   }
 
   let autoCleanTimerId = null;
@@ -1016,8 +1305,44 @@
   let autoCleanNextAt = 0;
   let autoCleanLastSummary = "";
   const autoCleanPrefsSyncers = new Set();
+  const autoCleanCountdownTickers = new Set();
+  let autoCleanCountdownNsTimer = null;
+
+  function ensureAutoCleanCountdownTicker() {
+    if (autoCleanCountdownTickers.size === 0 || !autoCleanNextAt) {
+      if (autoCleanCountdownNsTimer) {
+        try { autoCleanCountdownNsTimer.cancel(); } catch {}
+        autoCleanCountdownNsTimer = null;
+      }
+      return;
+    }
+    if (autoCleanCountdownNsTimer) return;
+    try {
+      const t = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+      autoCleanCountdownNsTimer = t;
+      t.initWithCallback(
+        () => {
+          if (autoCleanCountdownTickers.size === 0 || !autoCleanNextAt) {
+            try { t.cancel(); } catch {}
+            if (autoCleanCountdownNsTimer === t) autoCleanCountdownNsTimer = null;
+            return;
+          }
+          for (const fn of Array.from(autoCleanCountdownTickers)) {
+            try {
+              fn();
+            } catch {
+              autoCleanCountdownTickers.delete(fn);
+            }
+          }
+        },
+        1000,
+        Ci.nsITimer.TYPE_REPEATING_SLACK
+      );
+    } catch {}
+  }
 
   function notifyAutoCleanUI() {
+    ensureAutoCleanCountdownTicker();
     for (const fn of Array.from(autoCleanPrefsSyncers)) {
       try {
         fn();
@@ -1048,7 +1373,7 @@
     const win = Services.wm.getMostRecentWindow("navigator:browser");
     if (!win) return;
 
-    const delayMs = delayOverrideMs != null ? delayOverrideMs : cfg.intervalMinutes * 60 * 1000;
+    const delayMs = delayOverrideMs != null ? delayOverrideMs : cfg.intervalSeconds * 1000;
     autoCleanNextAt = Date.now() + delayMs;
     autoCleanTimerWin = win;
     autoCleanTimerId = win.setTimeout(async () => {
@@ -1109,19 +1434,13 @@
         }
       }
 
-      // 1. Добавляем нативный пункт «Очистка памяти» в боковое меню настроек (сразу после «Домашняя страница и запуск»)
+      // 1. Добавляем нативный пункт «Очистка памяти» с иконкой веника в боковое меню настроек
       let navBtn = doc.getElementById("category-lc-memory");
       if (!navBtn) {
         navBtn = doc.createElementNS(htmlNs, "moz-page-nav-button");
         navBtn.id = "category-lc-memory";
         navBtn.setAttribute("view", "paneLcMemory");
-        navBtn.setAttribute(
-          "iconSrc",
-          "data:image/svg+xml," +
-            encodeURIComponent(
-              '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="context-stroke" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10z"/><path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12"/></svg>'
-            )
-        );
+        navBtn.setAttribute("iconSrc", BROOM_ICON_SVG);
         navBtn.textContent = "Очистка памяти";
 
         const homeBtn = doc.getElementById("category-home");
@@ -1130,6 +1449,8 @@
         } else {
           nav.appendChild(navBtn);
         }
+      } else {
+        navBtn.setAttribute("iconSrc", BROOM_ICON_SVG);
       }
 
       // 2. Создаём саму страницу настроек автоочистки памяти в #mainPrefPane
@@ -1140,7 +1461,7 @@
 
       const pageHeader = doc.createElementNS(htmlNs, "h1");
       pageHeader.className = "lc-pref-page-heading";
-      pageHeader.textContent = "Очистка памяти LittleChrome";
+      pageHeader.textContent = "🧹 Очистка памяти LittleChrome";
 
       const card = doc.createElementNS(htmlNs, "div");
       card.className = "lc-pref-card";
@@ -1173,13 +1494,17 @@
       const presetSelect = doc.createElementNS(htmlNs, "select");
       presetSelect.id = "lc-autoclean-preset";
       const presets = [
-        [1, "Каждую 1 минуту"],
-        [2, "Каждые 2 минуты"],
-        [5, "Каждые 5 минут"],
-        [10, "Каждые 10 минут"],
-        [15, "Каждые 15 минут"],
-        [30, "Каждые 30 минут"],
-        [60, "Каждый 1 час"],
+        [15, "Каждые 15 секунд"],
+        [30, "Каждые 30 секунд"],
+        [60, "Каждую 1 минуту"],
+        [120, "Каждые 2 минуты"],
+        [300, "Каждые 5 минут"],
+        [600, "Каждые 10 минут"],
+        [900, "Каждые 15 минут"],
+        [1800, "Каждые 30 минут"],
+        [3600, "Каждый 1 час"],
+        [7200, "Каждые 2 часа"],
+        [14400, "Каждые 4 часа"],
         [0, "Свой интервал…"],
       ];
       for (const [val, label] of presets) {
@@ -1192,14 +1517,24 @@
       const customWrap = doc.createElementNS(htmlNs, "span");
       customWrap.className = "lc-pref-custom-wrap";
       const customInput = doc.createElementNS(htmlNs, "input");
-      customInput.id = "lc-autoclean-minutes";
+      customInput.id = "lc-autoclean-custom-val";
       customInput.type = "number";
       customInput.min = "1";
-      customInput.max = "180";
+      customInput.max = "86400";
       customInput.step = "1";
-      const minsUnit = doc.createElementNS(htmlNs, "span");
-      minsUnit.textContent = "мин";
-      customWrap.append(customInput, minsUnit);
+      const unitSelect = doc.createElementNS(htmlNs, "select");
+      unitSelect.id = "lc-autoclean-custom-unit";
+      for (const [uVal, uLabel] of [
+        ["sec", "сек"],
+        ["min", "мин"],
+        ["hour", "ч"],
+      ]) {
+        const uOpt = doc.createElementNS(htmlNs, "option");
+        uOpt.value = uVal;
+        uOpt.textContent = uLabel;
+        unitSelect.appendChild(uOpt);
+      }
+      customWrap.append(customInput, unitSelect);
 
       intervalRow.append(intervalLabel, presetSelect, customWrap);
 
@@ -1214,7 +1549,7 @@
       const cleanNowBtn = doc.createElementNS(htmlNs, "button");
       cleanNowBtn.id = "lc-autoclean-now-btn";
       cleanNowBtn.type = "button";
-      cleanNowBtn.textContent = "🍃 Очистить память сейчас";
+      cleanNowBtn.textContent = "🧹 Очистить память сейчас";
 
       const statusEl = doc.createElementNS(htmlNs, "span");
       statusEl.id = "lc-autoclean-status";
@@ -1276,19 +1611,26 @@
       privSearchStatus.className = "lc-pref-status";
       (async () => {
         try {
-          const curPriv = await Services.search.getDefaultPrivate();
-          privSearchSel.value = String(curPriv?.name || "").toLowerCase() === "tor" ? "tor" : "duckduckgo";
+          const ss = getSearchService();
+          if (ss) {
+            if (typeof ss.init === "function") await ss.init();
+            const curPriv = await ss.getDefaultPrivate();
+            privSearchSel.value = String(curPriv?.name || "").toLowerCase() === "tor" ? "tor" : "duckduckgo";
+          }
         } catch {}
       })();
       privSearchSel.addEventListener("change", async () => {
         try {
           await configureLittleChromeSearchEngines(true);
-          const all = await Services.search.getEngines();
+          const ss = getSearchService();
+          if (!ss) return;
+          const all = await ss.getEngines();
           const target = privSearchSel.value === "tor"
             ? all.find((e) => String(e.name || "").toLowerCase() === "tor")
             : all.find((e) => String(e.name || "").toLowerCase().includes("duckduckgo"));
           if (target) {
-            await Services.search.setDefaultPrivate(target, Ci.nsISearchService?.CHANGE_REASON_USER || 0);
+            const reason = ss.CHANGE_REASON?.USER ?? Ci.nsISearchService?.CHANGE_REASON_USER ?? 0;
+            await ss.setDefaultPrivate(target, reason);
             privSearchStatus.textContent = `В инкогнито: ${target.name}`;
           }
         } catch {}
@@ -1429,63 +1771,86 @@
 
       if (pwin?.location?.hash === "#memory") {
         pwin.setTimeout(showLcMemoryPane, 40);
+        pwin.setTimeout(showLcMemoryPane, 320);
       }
 
-      const presetValues = new Set([1, 2, 5, 10, 15, 30, 60]);
+      const presetValues = new Set([15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400]);
+
+      const updateStatusCountdown = () => {
+        if (!box.isConnected) {
+          autoCleanCountdownTickers.delete(updateStatusCountdown);
+          ensureAutoCleanCountdownTicker();
+          return;
+        }
+        const cfg = getAutoCleanConfig();
+        if (!cfg.enabled) {
+          statusEl.textContent = autoCleanLastSummary
+            ? `Автоочистка выключена · Последняя: ${autoCleanLastSummary}`
+            : "Автоочистка выключена";
+        } else {
+          const remainSec = autoCleanNextAt
+            ? Math.max(1, Math.ceil((autoCleanNextAt - Date.now()) / 1000))
+            : cfg.intervalSeconds;
+          const tail = autoCleanLastSummary ? ` · Последняя: ${autoCleanLastSummary}` : "";
+          statusEl.textContent = `Активна (каждые ${formatIntervalRu(cfg.intervalSeconds)} · следующая через ${formatIntervalRu(remainSec)})${tail}`;
+        }
+      };
 
       const syncUIFromPrefs = () => {
         if (!box.isConnected) {
           autoCleanPrefsSyncers.delete(syncUIFromPrefs);
+          autoCleanCountdownTickers.delete(updateStatusCountdown);
+          ensureAutoCleanCountdownTicker();
           return;
         }
         const cfg = getAutoCleanConfig();
         checkbox.checked = cfg.enabled;
         presetSelect.disabled = !cfg.enabled;
         customInput.disabled = !cfg.enabled;
+        unitSelect.disabled = !cfg.enabled;
         intervalRow.toggleAttribute("data-disabled", !cfg.enabled);
 
-        if (presetValues.has(cfg.intervalMinutes)) {
-          presetSelect.value = String(cfg.intervalMinutes);
+        if (presetValues.has(cfg.intervalSeconds)) {
+          presetSelect.value = String(cfg.intervalSeconds);
         } else {
           presetSelect.value = "0";
         }
-        customInput.value = String(cfg.intervalMinutes);
+        const split = splitSecondsToUnit(cfg.intervalSeconds);
+        customInput.value = String(split.value);
+        unitSelect.value = split.unit;
 
-        if (!cfg.enabled) {
-          statusEl.textContent = autoCleanLastSummary
-            ? `Автоочистка выключена · Последняя: ${autoCleanLastSummary}`
-            : "Автоочистка выключена";
-        } else {
-          const remainMin = autoCleanNextAt
-            ? Math.max(1, Math.ceil((autoCleanNextAt - Date.now()) / 60000))
-            : cfg.intervalMinutes;
-          const tail = autoCleanLastSummary ? ` · Последняя: ${autoCleanLastSummary}` : "";
-          statusEl.textContent = `Активна (каждые ${cfg.intervalMinutes} мин, следующая ~через ${remainMin} мин)${tail}`;
-        }
+        updateStatusCountdown();
       };
 
-      const saveInterval = (mins) => {
-        const clamped = Math.max(1, Math.min(180, Math.round(Number(mins) || 10)));
-        Services.prefs.setIntPref(PREF_AUTOCLEAN_INTERVAL, clamped);
+      const saveIntervalSeconds = (secs) => {
+        const clamped = Math.max(10, Math.min(86400, Math.round(Number(secs) || 600)));
+        Services.prefs.setIntPref(PREF_AUTOCLEAN_INTERVAL_SECS, clamped);
+        rescheduleAutoClean();
+      };
+
+      const saveFromCustomInputs = () => {
+        const raw = Number(customInput.value);
+        const mult = unitSelect.value === "hour" ? 3600 : unitSelect.value === "min" ? 60 : 1;
+        saveIntervalSeconds((Number.isFinite(raw) && raw > 0 ? raw : 1) * mult);
       };
 
       checkbox.addEventListener("change", () => {
         Services.prefs.setBoolPref(PREF_AUTOCLEAN_ENABLED, Boolean(checkbox.checked));
+        rescheduleAutoClean();
       });
 
       presetSelect.addEventListener("change", () => {
         const val = parseInt(presetSelect.value, 10);
         if (val > 0) {
-          saveInterval(val);
+          saveIntervalSeconds(val);
         } else {
           customInput.focus();
           customInput.select();
         }
       });
 
-      customInput.addEventListener("change", () => {
-        saveInterval(customInput.value);
-      });
+      customInput.addEventListener("change", saveFromCustomInputs);
+      unitSelect.addEventListener("change", saveFromCustomInputs);
 
       cleanNowBtn.addEventListener("click", async () => {
         cleanNowBtn.disabled = true;
@@ -1499,13 +1864,27 @@
           }
         } finally {
           cleanNowBtn.disabled = false;
-          cleanNowBtn.textContent = "🍃 Очистить память сейчас";
+          cleanNowBtn.textContent = "🧹 Очистить память сейчас";
           syncUIFromPrefs();
           refreshEngineLine();
         }
       });
 
+      autoCleanCountdownTickers.add(updateStatusCountdown);
+      if (pwin) {
+        pwin.addEventListener(
+          "unload",
+          () => {
+            autoCleanCountdownTickers.delete(updateStatusCountdown);
+            autoCleanPrefsSyncers.delete(syncUIFromPrefs);
+            ensureAutoCleanCountdownTicker();
+          },
+          { once: true }
+        );
+      }
+
       autoCleanPrefsSyncers.add(syncUIFromPrefs);
+      ensureAutoCleanCountdownTicker();
       syncUIFromPrefs();
     } catch {}
   }
@@ -2200,7 +2579,13 @@
           tab.removeAttribute("lc-sleeping");
           delete tab.__lcSavedRamBytes;
         }
-        pushEngineContext(win);
+        const isAudibleOrMedia = Boolean(
+          tab &&
+            (tab.soundPlaying ||
+              tab.hasAttribute("soundplaying") ||
+              /spotify|youtube|twitch|music/i.test(tab.linkedBrowser?.currentURI?.spec || ""))
+        );
+        pushEngineContext(win, isAudibleOrMedia ? { just_restored: true, force: true } : {});
       });
 
       win.gBrowser.tabContainer.addEventListener("TabOpen", (ev) => {
@@ -2214,8 +2599,110 @@
         }
       });
 
-      win.addEventListener("focus", () => pushEngineContext(win, { focused: true }));
-      win.addEventListener("blur", () => pushEngineContext(win, { focused: false }));
+      // --- Защита от всплеска ОЗУ 500 МБ при сворачивании/разворачивании из трея (особенно на Spotify с музыкой) ---
+      let wasMinimized = win.windowState === win.STATE_MINIMIZED;
+      let trayMaintainTimer = null;
+      let trayRestoreTimer1 = null;
+      let trayRestoreTimer2 = null;
+      let trayMinTimer = null;
+
+      const clearTrayTimers = () => {
+        if (trayMaintainTimer) {
+          win.clearInterval(trayMaintainTimer);
+          trayMaintainTimer = null;
+        }
+        if (trayRestoreTimer1) {
+          win.clearTimeout(trayRestoreTimer1);
+          trayRestoreTimer1 = null;
+        }
+        if (trayRestoreTimer2) {
+          win.clearTimeout(trayRestoreTimer2);
+          trayRestoreTimer2 = null;
+        }
+        if (trayMinTimer) {
+          win.clearTimeout(trayMinTimer);
+          trayMinTimer = null;
+        }
+      };
+
+      const runTrayPurge = async (mode) => {
+        try {
+          await fetch("http://127.0.0.1:8765/api/engine/purge", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mode, exclude_pids: [] }),
+          });
+        } catch {}
+      };
+
+      const handleWindowStateChange = (fromFocus = false) => {
+        const isMin = win.windowState === win.STATE_MINIMIZED;
+        if (isMin && !wasMinimized) {
+          wasMinimized = true;
+          clearTrayTimers();
+          pushEngineContext(win, { focused: false, minimized: true, force: true });
+          // Через 350мс мягко сбрасываем кэши и WS (НЕ трогая Widevine DRM — музыка продолжает играть без заиканий!)
+          trayMinTimer = win.setTimeout(async () => {
+            trayMinTimer = null;
+            if (win.windowState !== win.STATE_MINIMIZED) return;
+            triggerAsyncCacheShed();
+            await sleepMs(350);
+            if (win.windowState === win.STATE_MINIMIZED) {
+              await runTrayPurge("tray_minimize");
+            }
+          }, 350);
+          // Пока окно в трее, каждые 35с сбрасываем накопившийся Commit/обложки, чтобы при разворачивании не было спайка
+          trayMaintainTimer = win.setInterval(async () => {
+            if (win.windowState !== win.STATE_MINIMIZED) {
+              if (trayMaintainTimer) {
+                win.clearInterval(trayMaintainTimer);
+                trayMaintainTimer = null;
+              }
+              return;
+            }
+            triggerAsyncCacheShed();
+            await sleepMs(350);
+            if (win.windowState === win.STATE_MINIMIZED) {
+              await runTrayPurge("tray_minimize");
+            }
+          }, 35000);
+        } else if (!isMin && wasMinimized) {
+          wasMinimized = false;
+          clearTrayTimers();
+          // Мгновенно (0 мс) будим Rust-губернатор в режим 100мс контроля потолка <= 115 МБ!
+          pushEngineContext(win, { focused: true, minimized: false, just_restored: true, force: true });
+          // Асинхронный неблокирующий trim сразу на +120мс, а кэш-сброс через +450мс (не стопорит UI!)
+          trayRestoreTimer1 = win.setTimeout(async () => {
+            trayRestoreTimer1 = null;
+            if (isTabDragActive(win) || win.windowState === win.STATE_MINIMIZED) return;
+            await runTrayPurge("tray_restore");
+            refreshMemoryBtn(true);
+          }, 120);
+          trayRestoreTimer2 = win.setTimeout(async () => {
+            trayRestoreTimer2 = null;
+            if (isTabDragActive(win) || win.windowState === win.STATE_MINIMIZED) return;
+            triggerAsyncCacheShed();
+            await sleepMs(250);
+            if (!isTabDragActive(win) && win.windowState !== win.STATE_MINIMIZED) {
+              await runTrayPurge("tray_restore");
+            }
+            refreshMemoryBtn(true);
+          }, 450);
+        } else if (fromFocus && !isMin) {
+          pushEngineContext(win, { focused: true, minimized: false });
+        }
+      };
+
+      win.addEventListener("sizemodechange", () => handleWindowStateChange(false));
+      doc.addEventListener("visibilitychange", () => handleWindowStateChange(false));
+      win.addEventListener("focus", () => handleWindowStateChange(true));
+      win.addEventListener("blur", () => {
+        if (win.windowState === win.STATE_MINIMIZED) {
+          handleWindowStateChange(false);
+        } else {
+          pushEngineContext(win, { focused: false, minimized: false });
+        }
+      });
 
       // Автоматическая выгрузка ОЗУ при закрытии любой вкладки (с дебаунсом 650мс)
       let tabCloseTrimTimer = null;
@@ -2239,6 +2726,30 @@
 
       applyUrlbarThemeToWindow(win, currentTheme);
       enforceIncognitoWindowHardening(win);
+
+      // Скрываем пункт «Закладки» из меню трёх точек (дублирует правило userChrome.css, включая ленивый PanelUI)
+      const hideAppMenuBookmarks = () => {
+        for (const id of ["appMenu-bookmarks-button", "appMenu-library-bookmarks-button"]) {
+          const el = doc.getElementById(id);
+          if (el) {
+            el.hidden = true;
+            el.style.setProperty("display", "none", "important");
+          }
+        }
+      };
+      hideAppMenuBookmarks();
+      const menuBtn = doc.getElementById("PanelUI-menu-button");
+      if (menuBtn && !menuBtn.__lcHideBmAttached) {
+        menuBtn.__lcHideBmAttached = true;
+        menuBtn.addEventListener("mousedown", () => win.setTimeout(hideAppMenuBookmarks, 0));
+        menuBtn.addEventListener("command", () => win.setTimeout(hideAppMenuBookmarks, 0));
+      }
+      const appMenuPopup = win.PanelUI?.panel || doc.getElementById("appMenu-popup");
+      if (appMenuPopup && !appMenuPopup.__lcHideBmAttached) {
+        appMenuPopup.__lcHideBmAttached = true;
+        appMenuPopup.addEventListener("popupshowing", hideAppMenuBookmarks);
+        appMenuPopup.addEventListener("ViewShowing", hideAppMenuBookmarks);
+      }
 
       // --- 4.1 Карточка ОЗУ при наведении на вкладку ---
       let lastHoveredTab = null;
@@ -2725,6 +3236,7 @@
         () => {
           win.clearInterval(ramTimer);
           win.clearInterval(idleTimer);
+          clearTrayTimers();
           postLoadSettleSeq++;
           if (postLoadSettleTimer) {
             win.clearTimeout(postLoadSettleTimer);
@@ -2778,13 +3290,14 @@
   Services.obs.addObserver(docObserver, "document-element-inserted");
   Services.obs.addObserver(docObserver, "domwindowopened");
 
+  ensureNativeDohProviders();
   startThemeSyncLoop();
   rescheduleAutoClean();
-  // Откладываем инициализацию SearchService на 2.5с (и пропускаем после миграции v2), чтобы не тормозить холодный старт
+  // Откладываем инициализацию SearchService на 1.5с (и пропускаем после миграции v3), чтобы Tor был готов до открытия инкогнито
   {
     const w = Services.wm.getMostRecentWindow("navigator:browser");
     if (w) {
-      w.setTimeout(() => configureLittleChromeSearchEngines(false), 2500);
+      w.setTimeout(() => configureLittleChromeSearchEngines(false), 1500);
     } else {
       try {
         const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
@@ -2794,7 +3307,7 @@
             delete globalThis.__lcSearchInitTimer;
             configureLittleChromeSearchEngines(false);
           },
-          2500,
+          1500,
           Ci.nsITimer.TYPE_ONE_SHOT
         );
       } catch {

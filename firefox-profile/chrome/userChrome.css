@@ -192,6 +192,8 @@ label span.accesskey {
 #fxa-toolbar-menu-button,
 #appMenu-fxa-status2,
 #appMenu-fxa-separator,
+#appMenu-bookmarks-button,
+#appMenu-library-bookmarks-button,
 #PanelUI-fxa-menu-setup-sync-button,
 #sync-button,
 #context-ask-chat,
@@ -199,6 +201,12 @@ label span.accesskey {
 [data-l10n-id*="ai-chatbot"],
 [data-l10n-id*="genai"],
 .titlebar-spacer[type="pre-tabs"] {
+  display: none !important;
+}
+
+/* В режиме инкогнито в списке «Искать в:» адресной строки доступны ТОЛЬКО DuckDuckGo и Tor */
+:root[privatebrowsingmode="temporary"] .searchmode-switcher-panel-list .searchmode-switcher-installed:not([data-engine-name="DuckDuckGo"]):not([data-engine-name="Tor"]),
+:root[privatebrowsingmode="temporary"] .searchmode-switcher-panel-list .searchmode-switcher-addEngine {
   display: none !important;
 }
 

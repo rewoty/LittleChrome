@@ -12,6 +12,8 @@ use db::Database;
 use routes::AppState;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Notify;
 use tower_http::cors::{Any, CorsLayer};
 
 const WEB_INDEX: &str = include_str!("../web/index.html");
@@ -68,13 +70,19 @@ async fn serve_app_js() -> impl IntoResponse {
 }
 
 pub fn build_router(db: Database, theme_path: PathBuf) -> Router {
-    build_router_with_governor(db, theme_path, engine::MemoryGovernor::new())
+    build_router_with_governor(
+        db,
+        theme_path,
+        engine::MemoryGovernor::new(),
+        Arc::new(Notify::new()),
+    )
 }
 
 pub fn build_router_with_governor(
     db: Database,
     theme_path: PathBuf,
     governor: engine::MemoryGovernor,
+    governor_wake: Arc<Notify>,
 ) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -94,6 +102,7 @@ pub fn build_router_with_governor(
         theme_path,
         theme_tx,
         governor,
+        governor_wake,
     };
 
     Router::new()
@@ -186,7 +195,13 @@ async fn async_main() {
         .unwrap_or_else(|| std::path::Path::new("data"))
         .join("theme.json");
     let governor = engine::MemoryGovernor::new();
-    let app = build_router_with_governor(db, theme_path, governor.clone());
+    let governor_wake = Arc::new(Notify::new());
+    let app = build_router_with_governor(
+        db,
+        theme_path,
+        governor.clone(),
+        governor_wake.clone(),
+    );
 
     let addr: SocketAddr = cfg
         .bind
@@ -227,12 +242,15 @@ async fn async_main() {
     });
 
     // Адаптивный фоновый Rust-губернатор памяти Gecko (`littlechrome-engine`):
-    // каждые 3с применяет ProcessMemoryPriority, EcoQoS, Late-GC Catchup и трёхуровневый мягкий trim
+    // в покое тикает каждые 3с, при > 125 МБ каждые 500 мс, при разворачивании из трея — каждые 250 мс
+    // с мгновенным пробуждением по Notify (удерживает Spotify <= 150 МБ даже в первую секунду после трея).
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
+            let wait = governor.recommended_tick_interval();
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = governor_wake.notified() => {}
+            }
             let gov = governor.clone();
             let _ = tokio::task::spawn_blocking(move || gov.tick()).await;
         }

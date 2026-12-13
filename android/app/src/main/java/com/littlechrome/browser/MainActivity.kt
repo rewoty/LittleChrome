@@ -66,6 +66,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -152,6 +153,7 @@ class MainActivity : ComponentActivity() {
             var memorySnapshot by remember { mutableStateOf(MemorySnapshot(totalPssMb = 1, privateDirtyMb = 1, processCount = 1)) }
             var isCleaningMemory by remember { mutableStateOf(false) }
             var lastCleanSummary by remember { mutableStateOf<String?>(null) }
+            var autoCleanNextAtMs by remember { mutableLongStateOf(0L) }
             var lastCrashReport by remember { mutableStateOf(app.consumeLastCrashLog()) }
 
             fun updateSettingsAndApply(transform: (BrowserSettingsState) -> BrowserSettingsState) {
@@ -221,11 +223,15 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Configurable Auto-Clean Memory timer
-            LaunchedEffect(settings.autoCleanEnabled, settings.autoCleanIntervalMinutes) {
-                if (!settings.autoCleanEnabled) return@LaunchedEffect
-                val intervalMs = settings.autoCleanIntervalMinutes.coerceIn(1, 180) * 60_000L
+            // Configurable Auto-Clean Memory timer (seconds / minutes / hours + live countdown)
+            LaunchedEffect(settings.autoCleanEnabled, settings.autoCleanIntervalSeconds) {
+                if (!settings.autoCleanEnabled) {
+                    autoCleanNextAtMs = 0L
+                    return@LaunchedEffect
+                }
+                val intervalMs = settings.autoCleanIntervalSeconds.coerceIn(10, 86400) * 1_000L
                 while (isActive) {
+                    autoCleanNextAtMs = System.currentTimeMillis() + intervalMs
                     delay(intervalMs)
                     triggerMemoryClean(isAuto = true)
                 }
@@ -298,6 +304,7 @@ class MainActivity : ComponentActivity() {
                             memory = memorySnapshot,
                             isCleaningMemory = isCleaningMemory,
                             lastCleanSummary = lastCleanSummary,
+                            autoCleanNextAtMs = autoCleanNextAtMs,
                             onUpdateSettings = ::updateSettingsAndApply,
                             onCleanMemoryNow = { triggerMemoryClean(isAuto = false) },
                             onClearAllData = { wipeVault ->

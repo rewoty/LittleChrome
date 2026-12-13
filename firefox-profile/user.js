@@ -223,23 +223,24 @@ user_pref("fission.bfcacheInParent", false);
 
 // Сбалансированные жёсткие лимиты кэшей в RAM (без троттлинга рендеринга и редекода)
 user_pref("browser.cache.memory.enable", true);
-user_pref("browser.cache.memory.capacity", 2048);
+user_pref("browser.cache.memory.capacity", 1024);
 user_pref("browser.cache.memory.max_entry_size", 256);
 user_pref("image.mem.discardable", true);
 user_pref("image.mem.animated.discardable", true);
-user_pref("image.mem.surfacecache.max_size_kb", 4096);
+user_pref("image.mem.surfacecache.max_size_kb", 2048);
 user_pref("image.mem.surfacecache.min_expiration_ms", 1000);
 user_pref("image.mem.surfacecache.discard_factor", 2);
-user_pref("image.mem.max_decoded_image_kb", 25600);
+user_pref("image.mem.max_decoded_image_kb", 12288);
 user_pref("image.mem.decode_bytes_at_a_time", 32768);
 user_pref("image.mem.shared.unmap.min_expiration_ms", 5000);
 user_pref("image.mem.shared.unmap.force-enabled", true);
 user_pref("media.memory_cache_max_size", 2048);
-user_pref("media.memory_caches_combined_limit_kb", 8192);
+user_pref("media.memory_caches_combined_limit_kb", 4096);
 user_pref("media.cache_readahead_limit", 15);
 user_pref("media.cache_resume_threshold", 10);
 user_pref("gfx.canvas.accelerated.cache-items", 512);
 user_pref("gfx.canvas.accelerated.cache-size", 4);
+user_pref("gfx.webrender.max-shared-surface-size", 1024);
 user_pref("gfx.webrender.program-binary-disk", true);
 user_pref("gfx.webrender.max-partial-present-rects", 1);
 user_pref("gfx.content.skia-font-cache-size", 2);
@@ -262,10 +263,10 @@ user_pref("javascript.options.mem.gc_compacting", true);
 user_pref("javascript.options.mem.gc_per_zone", true);
 user_pref("javascript.options.mem.gc_incremental", true);
 user_pref("javascript.options.mem.gc_balanced_heap_limits", true);
-user_pref("javascript.options.mem.gc_high_frequency_heap_growth_max", 120);
+user_pref("javascript.options.mem.gc_high_frequency_heap_growth_max", 115);
 user_pref("javascript.options.mem.gc_high_frequency_heap_growth_min", 108);
 user_pref("javascript.options.mem.gc_low_frequency_heap_growth", 108);
-user_pref("javascript.options.mem.high_water_mark", 16);
+user_pref("javascript.options.mem.high_water_mark", 12);
 user_pref("javascript.options.mem.gc_allocation_threshold_mb", 12);
 user_pref("javascript.options.mem.gc_min_empty_chunk_count", 0);
 user_pref("javascript.options.mem.gc_max_empty_chunk_count", 1);
@@ -345,9 +346,8 @@ user_pref("network.cookie.cookieBehavior.pbmode", 2);
 user_pref("browser.privatebrowsing.forceMediaMemoryCache", true);
 // Отдельный поиск в режиме инкогнито (только DuckDuckGo или Tor)
 user_pref("browser.search.separatePrivateDefault", true);
+user_pref("browser.search.separatePrivateDefault.enabled", true);
 user_pref("browser.search.separatePrivateDefault.ui.enabled", true);
-// DNS-over-HTTPS по умолчанию (Cloudflare 1.1.1.1; переключается в настройках на Google / OpenDNS / Системный)
-user_pref("network.trr.mode", 2);
-user_pref("network.trr.uri", "https://mozilla.cloudflare-dns.com/dns-query");
-user_pref("network.trr.custom_uri", "https://mozilla.cloudflare-dns.com/dns-query");
-user_pref("network.trr.bootstrapAddr", "1.1.1.1");
+// Список провайдеров DNS-over-HTTPS для нативных настроек Firefox (Cloudflare, Google, OpenDNS — без NextDNS)
+user_pref("doh-rollout.provider-list", "[{\"id\":\"cloudflare\",\"uri\":\"https://mozilla.cloudflare-dns.com/dns-query\",\"UIName\":\"Cloudflare (1.1.1.1)\",\"http3First\":true,\"autoDefault\":true,\"canonicalName\":\"\"},{\"id\":\"google\",\"uri\":\"https://dns.google/dns-query\",\"UIName\":\"Google (8.8.8.8)\",\"http3First\":true,\"autoDefault\":false,\"canonicalName\":\"\"},{\"id\":\"opendns\",\"uri\":\"https://doh.opendns.com/dns-query\",\"UIName\":\"OpenDNS (208.67.222.222)\",\"http3First\":false,\"autoDefault\":false,\"canonicalName\":\"\"}]");
+user_pref("network.trr.default_provider_uri", "https://mozilla.cloudflare-dns.com/dns-query");
