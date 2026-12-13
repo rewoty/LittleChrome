@@ -96,20 +96,11 @@ pub fn build_router_with_governor(
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
 
     let initial_theme = routes::load_theme_from_disk(&theme_path);
-    let (theme_tx, _theme_rx) = tokio::sync::watch::channel(initial_theme);
-    let (cmd_tx, _cmd_rx) = tokio::sync::watch::channel(routes::BrowserCommand::default());
-    let session_path = theme_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("data"))
-        .join("vault_session.bin");
+    let (theme_tx, _) = tokio::sync::watch::channel(initial_theme);
     let state = AppState {
         db,
         theme_path,
-        session_path,
         theme_tx,
-        _theme_rx,
-        cmd_tx,
-        _cmd_rx,
         governor,
         governor_wake,
     };
@@ -125,8 +116,6 @@ pub fn build_router_with_governor(
         .route("/api/system/memory-stats", post(routes::memory_stats))
         .route("/api/system/theme", get(routes::get_theme).post(routes::set_theme))
         .route("/api/system/theme/wait", get(routes::wait_theme))
-        .route("/api/system/command", post(routes::post_system_command))
-        .route("/api/system/command/wait", get(routes::wait_system_command))
         .route("/api/system/cursor", get(routes::cursor_pos))
         .route("/api/engine/memory", get(routes::engine_memory))
         .route("/api/engine/purge", post(routes::engine_purge))
@@ -135,13 +124,6 @@ pub fn build_router_with_governor(
         .route("/api/auth/login", post(routes::login))
         .route("/api/auth/logout", post(routes::logout))
         .route("/api/auth/me", get(routes::me))
-        .route("/api/auth/has-users", get(routes::has_users))
-        .route(
-            "/api/auth/local-session",
-            get(routes::get_local_session)
-                .post(routes::save_local_session)
-                .delete(routes::delete_local_session),
-        )
         .route("/api/auth/change-password", post(routes::change_password))
         .route("/api/vault", get(routes::get_vault).put(routes::put_vault))
         .layer(cors)
@@ -519,5 +501,111 @@ mod tests {
             .unwrap();
         let ctx_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(ctx_json["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn test_theme_update_without_wait_subscribers() {
+        let db = Database::open_in_memory().unwrap();
+        let theme_path = std::env::temp_dir().join(format!(
+            "lc_test_theme_nosub_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&theme_path);
+        // build_router drops the initial watch::Receiver, leaving 0 /wait subscribers
+        let app = build_router(db, theme_path.clone());
+
+        let post1 = serde_json::json!({
+            "browser_theme": "amoled",
+            "urlbar_bg": "#112233"
+        });
+        let resp1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/system/theme")
+                    .header("content-type", "application/json")
+                    .body(Body::from(post1.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let body1 = axum::body::to_bytes(resp1.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let json1: serde_json::Value = serde_json::from_slice(&body1).unwrap();
+        assert_eq!(json1["version"], 1);
+        assert_eq!(json1["browser_theme"], "amoled");
+        assert_eq!(json1["urlbar_bg"], "#112233");
+
+        // Immediate GET with 0 /wait subscribers must return the updated in-memory state
+        let get1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/system/theme")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get1.status(), StatusCode::OK);
+        let get1_bytes = axum::body::to_bytes(get1.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let get1_json: serde_json::Value = serde_json::from_slice(&get1_bytes).unwrap();
+        assert_eq!(get1_json["version"], 1);
+        assert_eq!(get1_json["browser_theme"], "amoled");
+        assert_eq!(get1_json["urlbar_bg"], "#112233");
+
+        // Second POST increments version cleanly (1 -> 2) and preserves urlbar_bg
+        let post2 = serde_json::json!({ "browser_theme": "midnight" });
+        let resp2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/system/theme")
+                    .header("content-type", "application/json")
+                    .body(Body::from(post2.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let body2 = axum::body::to_bytes(resp2.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let json2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+        assert_eq!(json2["version"], 2);
+        assert_eq!(json2["browser_theme"], "midnight");
+        assert_eq!(json2["urlbar_bg"], "#112233");
+
+        let get2 = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/system/theme")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get2.status(), StatusCode::OK);
+        let get2_bytes = axum::body::to_bytes(get2.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let get2_json: serde_json::Value = serde_json::from_slice(&get2_bytes).unwrap();
+        assert_eq!(get2_json["version"], 2);
+        assert_eq!(get2_json["browser_theme"], "midnight");
+        assert_eq!(get2_json["urlbar_bg"], "#112233");
+
+        let disk_theme = routes::load_theme_from_disk(&theme_path);
+        assert_eq!(disk_theme.version, 2);
+        assert_eq!(disk_theme.browser_theme, "midnight");
+        assert_eq!(disk_theme.urlbar_bg, "#112233");
+        let _ = std::fs::remove_file(&theme_path);
     }
 }

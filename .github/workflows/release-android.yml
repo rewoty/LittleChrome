@@ -144,10 +144,15 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK" --clobber
-            gh release edit "$TAG" --notes-file release_notes.md
+            CUR_BODY="$(gh release view "$TAG" --json body --jq '.body')"
+            if ! printf '%s' "$CUR_BODY" | grep -q 'LittleChrome-android-arm64\.apk'; then
+              printf '%s\n\n---\n\n' "$CUR_BODY" > merged_notes.md
+              cat release_notes.md >> merged_notes.md
+              gh release edit "$TAG" --title "LittleChrome ${TAG} (Windows + Android)" --notes-file merged_notes.md
+            fi
           else
             gh release create "$TAG" "$APK" \
-              --title "LittleChrome Android ${TAG}" \
+              --title "LittleChrome ${TAG} (Windows + Android)" \
               --notes-file release_notes.md \
               --target main
           fi

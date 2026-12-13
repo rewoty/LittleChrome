@@ -210,69 +210,6 @@ label span.accesskey {
   display: none !important;
 }
 
-/* Кнопка удаления локальных виджетов («Закладки», «Вкладки», «Журнал», «Действия») в выпадающем списке адресной строки */
-.searchmode-switcher-panel-list .searchmode-switcher-local {
-  position: relative !important;
-  padding-inline-end: 30px !important;
-}
-
-.searchmode-switcher-panel-list .lc-local-mode-del {
-  position: absolute !important;
-  right: 8px !important;
-  top: 50% !important;
-  transform: translateY(-50%) !important;
-  width: 20px !important;
-  height: 20px !important;
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  border-radius: 50% !important;
-  font-size: 14px !important;
-  line-height: 1 !important;
-  color: currentColor !important;
-  opacity: 0.65 !important;
-  cursor: pointer !important;
-  z-index: 4 !important;
-}
-
-.searchmode-switcher-panel-list .lc-local-mode-del:hover {
-  opacity: 1 !important;
-  background-color: rgba(234, 67, 53, 0.22) !important;
-  color: #f28b82 !important;
-}
-
-.searchmode-switcher-panel-list .lc-local-mode-restore {
-  display: flex !important;
-  align-items: center !important;
-  gap: 8px !important;
-  padding: 6px 12px !important;
-  font-size: 12px !important;
-  opacity: 0.8 !important;
-  cursor: pointer !important;
-  border-radius: 6px !important;
-}
-
-.searchmode-switcher-panel-list .lc-local-mode-restore:hover {
-  opacity: 1 !important;
-  background-color: var(--lc-btn-hover) !important;
-}
-
-/* Заменяем синюю иконку Firefox Developer на минималистичный логотип LittleChrome на новых/системных вкладках */
-.tabbrowser-tab .tab-icon-image[src^="chrome://branding/"],
-.tabbrowser-tab .tab-icon-image[src*="firefox-dev"],
-.tabbrowser-tab[image^="chrome://branding/"] .tab-icon-image,
-.tabbrowser-tab[label="Новая вкладка"] .tab-icon-image:not([src^="http"]):not([src^="data:image/"]),
-.tabbrowser-tab[label="New Tab"] .tab-icon-image:not([src^="http"]):not([src^="data:image/"]) {
-  content: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAM9SURBVFhH7ZdLiM9RFMfHY8YjJTZEyYJSRJMNycJCIlIjZae8d7KwligLUeQRRSgLpSykbJSUYqa8hgyllAVZeOT9mPno+59z/p3/+d+f/6Rs5Fu3+597z/e87rnn/qat7V8AMMLm3cDpuPbXEYzvZRA/gPlx748ADNPI6xHB+FYz/s3mh8Bo7bfSUUSJlB0ChtvaNOAj8BMYsFk4Z3IjGxS1ghsx7yfb7yYlvgYcCal3+O9dLpsDKMKFgDHANWBHSPMUOWT7HbY2FngF9NuIcCc2ZDtFmGJF3Q5cNfJ221tnhuYlTlcwGNMf/9ZYCCwCxldmIkR63BSIeBRYHxROsizsAy4AV4BbwItgOGbCfz9WJoDz0VYTgCVG8PR9tdkLbDYwHdgCTA28cca9bPKC5J0rnASeAJsarRosNTcqUqlINPcAExKnIZ12XN9N3p3Q/A64DzwHRkWOExcEQ9G4w9P5yBuN8eSErqTuvTKzVtVvTuTC/GLzqkbrg4r222aMPsP3Ppv8DCtcOaChI3oGvAQ+Ja7gAZ7K9uXAzSBUQj4aQUfS4Q6YHl1XOeicCNfdm+2LqGsmZFJee2tneQmYaVw33m7zQZONzSnifbYvUpWwG38NbNZVzFyH935gmXFyxhz9mStyKfV+AxR1Z5Kvpz2u2dwZ+CUMRJ6TdU1qm0HQI7huMuqSzV3MEDKw2HiloIQPmSvyPduMJHfmDTCxFHVEeKB2Gi8fq+vry1yRYguO8L/3mJyqvikLFr2PPuPkDHhHPZv5UrDUhPK5eR2I3BXkZUjPrEa9twOHjZcDEdyh1XXDgajz7Q0GI7Tm6+py9XYc+Hojzph8lXHpeKqumfk1hJcvn50QM6NOdxE4AByy51tfRUJ23uE6t2W7NViBKa23TbAUhVC1LlTt+boamDLdXMjhDs/SNak4Cof2pFRRaXhxlSAdGnqI5pqNyu8B/yhZEbyuimooiNxaAVcad4S7vFI928iKsiobJUjWz1yv4pqouyWCE3PCKyl46r2i47pf1bje7S18yMYd4ThUnBuBu0FxKzywf1Y8kN+nvQqxWq3hLAeOAXesPXuB6bFSKz9hR1f7bM86/qOEX9zfzzu7NyaRAAAAAElFTkSuQmCC") !important;
-  width: 16px !important;
-  height: 16px !important;
-}
-
-:root[data-lc-theme="light"] .tabbrowser-tab .tab-icon-image[src^="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0"],
-:root[data-lc-theme="light"] .tabbrowser-tab .tab-icon-image[src^="chrome://branding/"] {
-  filter: invert(1) !important;
-}
-
 /* ============================================================================
  * 1. Главное окно и панель заголовка (Titlebar / Tab Strip)
  * ============================================================================ */
@@ -632,9 +569,8 @@ label span.accesskey {
   background-color: #ea4335 !important;
 }
 
-/* Спящая / мягко-замороженная вкладка Memory Saver */
+/* Спящая (выгруженная) вкладка Memory Saver */
 .tabbrowser-tab[lc-sleeping="true"] .tab-icon-image,
-.tabbrowser-tab[lc-soft-frozen="true"] .tab-icon-image,
 .tabbrowser-tab[pending="true"] .tab-icon-image {
   opacity: 0.55 !important;
   outline: 1.5px dashed color-mix(in srgb, var(--lc-tab-inactive-text) 75%, transparent) !important;
@@ -643,27 +579,8 @@ label span.accesskey {
 }
 
 .tabbrowser-tab[lc-sleeping="true"] .tab-label,
-.tabbrowser-tab[lc-soft-frozen="true"] .tab-label,
 .tabbrowser-tab[pending="true"] .tab-label {
   opacity: 0.72 !important;
-}
-
-/* Индикатор «Всегда активная вкладка» (не усыпляется по таймеру) */
-.tabbrowser-tab[lc-always-active="true"] .tab-icon-stack {
-  position: relative !important;
-}
-
-.tabbrowser-tab[lc-always-active="true"] .tab-icon-stack::after {
-  content: "" !important;
-  position: absolute !important;
-  right: -2px !important;
-  bottom: -2px !important;
-  width: 6px !important;
-  height: 6px !important;
-  border-radius: 50% !important;
-  background-color: #34a853 !important;
-  box-shadow: 0 0 0 1.5px var(--lc-toolbar-bg) !important;
-  pointer-events: none !important;
 }
 
 /* Кнопка Memory Saver («🍃 XXX МБ») со встроенным SVG-спиннером и полосой прогресса */

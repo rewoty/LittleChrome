@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.1.2)"
+        description: "Release tag (e.g. v1.1.3)"
         required: true
-        default: "v1.1.2"
+        default: "v1.1.3"
         type: string
 
 permissions:
@@ -110,6 +110,12 @@ jobs:
             "## LittleChrome для Windows x64 ($tag)"
             ""
             "Портативная чистая сборка (без личных данных, профиля, паролей и истории)."
+            ""
+            "### Новое в $tag (Windows)"
+            "- **Низкое ОЗУ на базе v1.1.1 + Tier-First Budgeted Trim**: домашняя вкладка ~70 МБ, Spotify при выходе из трея <= 102 МБ (без скачков 150–400 МБ)."
+            "- **Нулевой инпут-лаг и 165 Гц**: защита активных процессов от сбросов ОЗУ во время ввода (${bt}GetLastInputInfo${bt}), фикс ловушки ${bt}EcoQoS${bt} при навигации, UI 165.6 FPS, скролл Spotify 125.5 FPS."
+            "- **Мгновенная загрузка картинок**: декодер 512 КБ/тик, surface cache 12 МБ / 15 с, DNS prefetch, 48 сетевых буферов, быстрый таймаут DoH 600 мс, убран сброс кэша картинок после загрузки."
+            "- **Быстрый запуск и API**: конвейерный RDP (запуск runtime в 4× быстрее — ~1.0 с), кэш топологии процессов в Rust-губернаторе (API ${bt}/api/engine/memory${bt} быстрее в 10×), исправлена потеря темы при 0 подписчиков и DoH по умолчанию на чистом профиле."
             ""
             "### Установка и запуск на Windows"
             "1. Убедитесь, что в системе установлен движок Gecko (**Firefox Developer Edition** или **Mozilla Firefox**)."

@@ -270,7 +270,6 @@ mod win_impl {
     fn match_gecko_exe_utf16(wide: &[u16]) -> Option<&'static str> {
         for name in [
             "firefox.exe",
-            "littlechrome.exe",
             "librewolf.exe",
             "waterfox.exe",
             "plugin-container.exe",
@@ -283,21 +282,8 @@ mod win_impl {
     }
 
     fn is_helper_exe_utf16(wide: &[u16]) -> bool {
-        eq_ignore_ascii_case_utf16(wide, "vault-server.exe")
-    }
-
-    fn is_gecko_littlechrome_cmdline(tokens: &[String]) -> bool {
-        tokens.iter().any(|t| {
-            t == "-contentproc"
-                || t == "--contentproc"
-                || t == "-profile"
-                || t == "--profile"
-                || t == "-wait-for-browser"
-                || t == "--wait-for-browser"
-                || t == "--start-debugger-server"
-                || t == "-parentpid"
-                || t == "--parentpid"
-        })
+        eq_ignore_ascii_case_utf16(wide, "littlechrome.exe")
+            || eq_ignore_ascii_case_utf16(wide, "vault-server.exe")
     }
 
     /// Безопасно читает командную строку процесса через `NtQueryInformationProcess(ProcessCommandLineInformation = 60)`.
@@ -487,21 +473,6 @@ mod win_impl {
                 .as_deref()
                 .map(split_cmdline_lower)
                 .unwrap_or_default();
-            // Различаем Gecko-рантайм `data/runtime/LittleChrome.exe` (имеет -profile/-contentproc/-parentpid)
-            // от лёгкого Rust-лаунчера `bin/littlechrome.exe` (RustHelper).
-            if r.exe_lower == "littlechrome.exe"
-                && known_parent_pid != Some(r.pid)
-                && cmdline_ok
-                && !is_gecko_littlechrome_cmdline(&tokens)
-            {
-                helpers.push(ClassifiedProcess {
-                    pid: r.pid,
-                    ppid: r.ppid,
-                    role: ProcessRole::RustHelper,
-                    sub_role: None,
-                });
-                continue;
-            }
             let gecko_parent_pid = extract_gecko_parent_pid(&tokens);
             let child_role = if r.exe_lower == "plugin-container.exe" {
                 Some(ProcessRole::Gmp)

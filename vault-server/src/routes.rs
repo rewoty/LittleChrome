@@ -13,30 +13,8 @@ use std::sync::Arc;
 use tokio::sync::{watch, Notify};
 use uuid::Uuid;
 
-const SESSION_TTL_DAYS: i64 = 365;
+const SESSION_TTL_DAYS: i64 = 30;
 const MAX_CIPHERTEXT_LEN: usize = 16 * 1024 * 1024; // 16 MB
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct BrowserCommand {
-    #[serde(default)]
-    pub seq: u64,
-    #[serde(default)]
-    pub action: String,
-    #[serde(default)]
-    pub arg: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct LocalVaultSession {
-    #[serde(default)]
-    pub email: String,
-    #[serde(default)]
-    pub token: String,
-    #[serde(default)]
-    pub key_b64: String,
-    #[serde(default)]
-    pub server_url: String,
-}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UrlbarTheme {
@@ -56,11 +34,7 @@ pub struct UrlbarTheme {
 pub struct AppState {
     pub db: Database,
     pub theme_path: PathBuf,
-    pub session_path: PathBuf,
     pub theme_tx: watch::Sender<UrlbarTheme>,
-    pub _theme_rx: watch::Receiver<UrlbarTheme>,
-    pub cmd_tx: watch::Sender<BrowserCommand>,
-    pub _cmd_rx: watch::Receiver<BrowserCommand>,
     pub governor: engine::MemoryGovernor,
     pub governor_wake: Arc<Notify>,
 }
@@ -188,6 +162,9 @@ pub async fn engine_memory(
         query.summary.as_deref(),
         Some("1") | Some("true") | Some("yes")
     );
+    if let Some(cached) = state.governor.try_cached_memory(!summary_only) {
+        return ([(header::CACHE_CONTROL, "no-store")], Json(cached));
+    }
     let gov = state.governor.clone();
     let snap = tokio::task::spawn_blocking(move || {
         if summary_only {
@@ -337,7 +314,7 @@ pub async fn set_theme(
     if let Ok(json_str) = serde_json::to_string_pretty(&next) {
         let _ = std::fs::write(&state.theme_path, json_str);
     }
-    let _ = state.theme_tx.send(next.clone());
+    state.theme_tx.send_replace(next.clone());
     Json(next)
 }
 
@@ -412,7 +389,6 @@ fn inspect_or_trim_firefox_processes(pids: &[u32], do_trim: bool) -> TrimStats {
             if ok_name {
                 let path = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
                 if path.ends_with("\\firefox.exe")
-                    || path.ends_with("\\littlechrome.exe")
                     || path.ends_with("\\librewolf.exe")
                     || path.ends_with("\\waterfox.exe")
                 {
@@ -698,295 +674,7 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Respon
         let token_hash = hash_session_token(token);
         let _ = state.db.delete_session(&token_hash);
     }
-    let _ = std::fs::remove_file(&state.session_path);
     (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
-}
-
-pub async fn has_users(State(state): State<AppState>) -> impl IntoResponse {
-    let exists = state.db.has_any_users().unwrap_or(false);
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({ "has_users": exists })),
-    )
-}
-
-#[cfg(target_os = "windows")]
-fn protect_local_bytes(plain: &[u8]) -> Option<Vec<u8>> {
-    use std::ffi::c_void;
-
-    #[repr(C)]
-    struct DataBlob {
-        cb_data: u32,
-        pb_data: *mut u8,
-    }
-
-    #[link(name = "crypt32")]
-    extern "system" {
-        fn CryptProtectData(
-            data_in: *const DataBlob,
-            desc: *const u16,
-            entropy: *const DataBlob,
-            reserved: *mut c_void,
-            prompt: *mut c_void,
-            flags: u32,
-            data_out: *mut DataBlob,
-        ) -> i32;
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
-    }
-
-    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
-    let in_blob = DataBlob {
-        cb_data: plain.len() as u32,
-        pb_data: plain.as_ptr() as *mut u8,
-    };
-    let mut out_blob = DataBlob {
-        cb_data: 0,
-        pb_data: std::ptr::null_mut(),
-    };
-    unsafe {
-        if CryptProtectData(
-            &in_blob,
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        ) == 0
-            || out_blob.pb_data.is_null()
-        {
-            return None;
-        }
-        let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
-        let mut res = Vec::with_capacity(4 + slice.len());
-        res.extend_from_slice(b"LCDP");
-        res.extend_from_slice(slice);
-        LocalFree(out_blob.pb_data as *mut c_void);
-        Some(res)
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn unprotect_local_bytes(blob: &[u8]) -> Option<Vec<u8>> {
-    use std::ffi::c_void;
-
-    #[repr(C)]
-    struct DataBlob {
-        cb_data: u32,
-        pb_data: *mut u8,
-    }
-
-    #[link(name = "crypt32")]
-    extern "system" {
-        fn CryptUnprotectData(
-            data_in: *const DataBlob,
-            desc: *mut *mut u16,
-            entropy: *const DataBlob,
-            reserved: *mut c_void,
-            prompt: *mut c_void,
-            flags: u32,
-            data_out: *mut DataBlob,
-        ) -> i32;
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
-    }
-
-    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
-    let raw = blob.strip_prefix(b"LCDP")?;
-    let in_blob = DataBlob {
-        cb_data: raw.len() as u32,
-        pb_data: raw.as_ptr() as *mut u8,
-    };
-    let mut out_blob = DataBlob {
-        cb_data: 0,
-        pb_data: std::ptr::null_mut(),
-    };
-    unsafe {
-        if CryptUnprotectData(
-            &in_blob,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        ) == 0
-            || out_blob.pb_data.is_null()
-        {
-            return None;
-        }
-        let res =
-            std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec();
-        LocalFree(out_blob.pb_data as *mut c_void);
-        Some(res)
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn protect_local_bytes(plain: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(4 + plain.len());
-    out.extend_from_slice(b"LCPL");
-    out.extend_from_slice(plain);
-    Some(out)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn unprotect_local_bytes(blob: &[u8]) -> Option<Vec<u8>> {
-    blob.strip_prefix(b"LCPL").map(|s| s.to_vec())
-}
-
-pub async fn get_local_session(State(state): State<AppState>) -> impl IntoResponse {
-    let raw = match std::fs::read(&state.session_path) {
-        Ok(b) => b,
-        Err(_) => {
-            return (
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(serde_json::json!({ "active": false })),
-            );
-        }
-    };
-    let plain = match unprotect_local_bytes(&raw) {
-        Some(p) => p,
-        None => {
-            return (
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(serde_json::json!({ "active": false })),
-            );
-        }
-    };
-    let session: LocalVaultSession = match serde_json::from_slice(&plain) {
-        Ok(s) => s,
-        Err(_) => {
-            return (
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(serde_json::json!({ "active": false })),
-            );
-        }
-    };
-    if session.token.is_empty() || session.key_b64.is_empty() || session.email.is_empty() {
-        return (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(serde_json::json!({ "active": false })),
-        );
-    }
-    // Проверяем, что токен ещё действителен в локальной SQLite БД
-    let token_hash = hash_session_token(&session.token);
-    let valid_user = state
-        .db
-        .find_user_by_session(&token_hash)
-        .ok()
-        .flatten();
-    if valid_user.is_none() {
-        let _ = std::fs::remove_file(&state.session_path);
-        return (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(serde_json::json!({ "active": false })),
-        );
-    }
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({
-            "active": true,
-            "email": session.email,
-            "token": session.token,
-            "key_b64": session.key_b64,
-            "server_url": session.server_url,
-        })),
-    )
-}
-
-pub async fn save_local_session(
-    State(state): State<AppState>,
-    Json(req): Json<LocalVaultSession>,
-) -> Response {
-    if req.email.trim().is_empty() || req.token.trim().is_empty() || req.key_b64.trim().is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "invalid_session", "Неполные данные сессии");
-    }
-    let token_hash = hash_session_token(&req.token);
-    if state.db.find_user_by_session(&token_hash).ok().flatten().is_none() {
-        return json_error(StatusCode::UNAUTHORIZED, "invalid_session", "Недействительный токен");
-    }
-    let Ok(plain) = serde_json::to_vec(&req) else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "encode_error", "Ошибка кодирования");
-    };
-    let Some(protected) = protect_local_bytes(&plain) else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "protect_error", "Ошибка шифрования сессии");
-    };
-    if let Some(parent) = state.session_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if std::fs::write(&state.session_path, protected).is_err() {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "io_error", "Не удалось сохранить сессию");
-    }
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({ "ok": true })),
-    )
-        .into_response()
-}
-
-pub async fn delete_local_session(State(state): State<AppState>) -> impl IntoResponse {
-    let _ = std::fs::remove_file(&state.session_path);
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({ "ok": true })),
-    )
-}
-
-#[derive(Deserialize)]
-pub struct CommandPostRequest {
-    pub action: String,
-    #[serde(default)]
-    pub arg: String,
-}
-
-#[derive(Deserialize)]
-pub struct CommandWaitQuery {
-    pub seq: Option<u64>,
-}
-
-pub async fn post_system_command(
-    State(state): State<AppState>,
-    Json(req): Json<CommandPostRequest>,
-) -> impl IntoResponse {
-    let prev = state.cmd_tx.borrow().clone();
-    let next = BrowserCommand {
-        seq: prev.seq.saturating_add(1),
-        action: req.action.trim().to_string(),
-        arg: req.arg.trim().to_string(),
-    };
-    let _ = state.cmd_tx.send(next.clone());
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({ "ok": true, "seq": next.seq })),
-    )
-}
-
-pub async fn wait_system_command(
-    State(state): State<AppState>,
-    Query(q): Query<CommandWaitQuery>,
-) -> impl IntoResponse {
-    let mut rx = state.cmd_tx.subscribe();
-    let Some(known) = q.seq else {
-        let cur = rx.borrow().clone();
-        return ([(header::CACHE_CONTROL, "no-store")], Json(cur));
-    };
-    {
-        let cur = rx.borrow().clone();
-        if cur.seq > known {
-            return ([(header::CACHE_CONTROL, "no-store")], Json(cur));
-        }
-    }
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(240), rx.changed()).await;
-    let cur = rx.borrow().clone();
-    ([(header::CACHE_CONTROL, "no-store")], Json(cur))
 }
 
 pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Response {

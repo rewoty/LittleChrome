@@ -300,178 +300,6 @@ pub fn trim_current_process_ws() {
 pub fn trim_current_process_ws() {}
 
 #[cfg(target_os = "windows")]
-pub fn patch_exe_brand_resources(exe_path: &Path, ico_path: &Path) -> Result<(), String> {
-    use std::ffi::c_void;
-
-    const RT_ICON: usize = 3;
-    const RT_GROUP_ICON: usize = 14;
-    const RT_VERSION: usize = 16;
-    const LANG_EN_US: u16 = 0x0409;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
-        fn FindResourceExW(
-            h_module: *mut c_void,
-            lp_type: *const u16,
-            lp_name: *const u16,
-            w_language: u16,
-        ) -> *mut c_void;
-        fn LoadResource(h_module: *mut c_void, h_res_info: *mut c_void) -> *mut c_void;
-        fn LockResource(h_res_data: *mut c_void) -> *const u8;
-        fn SizeofResource(h_module: *mut c_void, h_res_info: *mut c_void) -> u32;
-        fn BeginUpdateResourceW(file_name: *const u16, delete_existing: i32) -> *mut c_void;
-        fn UpdateResourceW(
-            h_update: *mut c_void,
-            lp_type: *const u16,
-            lp_name: *const u16,
-            w_language: u16,
-            lp_data: *const c_void,
-            cb: u32,
-        ) -> i32;
-        fn EndUpdateResourceW(h_update: *mut c_void, discard: i32) -> i32;
-    }
-
-    // 1. Читаем наш скомпилированный RT_VERSION (#1, 0x0409) из собственного littlechrome.exe
-    let version_bytes: Option<Vec<u8>> = unsafe {
-        let h_self = GetModuleHandleW(std::ptr::null());
-        let h_res = FindResourceExW(
-            h_self,
-            RT_VERSION as *const u16,
-            1usize as *const u16,
-            LANG_EN_US,
-        );
-        if !h_res.is_null() {
-            let size = SizeofResource(h_self, h_res) as usize;
-            let h_mem = LoadResource(h_self, h_res);
-            let ptr = if !h_mem.is_null() {
-                LockResource(h_mem)
-            } else {
-                std::ptr::null()
-            };
-            if !ptr.is_null() && size > 0 {
-                Some(std::slice::from_raw_parts(ptr, size).to_vec())
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    };
-
-    // 2. Разбираем assets/littlechrome.ico в набор RT_ICON + RT_GROUP_ICON (GRPICONDIR)
-    let mut icon_images: Vec<(u16, Vec<u8>)> = Vec::new();
-    let mut group_icon_bytes: Option<Vec<u8>> = None;
-
-    if let Ok(ico_raw) = std::fs::read(ico_path) {
-        if ico_raw.len() >= 6 {
-            let reserved = u16::from_le_bytes([ico_raw[0], ico_raw[1]]);
-            let img_type = u16::from_le_bytes([ico_raw[2], ico_raw[3]]);
-            let count = u16::from_le_bytes([ico_raw[4], ico_raw[5]]) as usize;
-            if reserved == 0 && img_type == 1 && count > 0 && ico_raw.len() >= 6 + count * 16 {
-                let mut grp = Vec::with_capacity(6 + count * 14);
-                grp.extend_from_slice(&0u16.to_le_bytes());
-                grp.extend_from_slice(&1u16.to_le_bytes());
-                let mut valid_entries = 0u16;
-                let mut entries_buf = Vec::with_capacity(count * 14);
-
-                for i in 0..count {
-                    let off = 6 + i * 16;
-                    let bytes_in_res = u32::from_le_bytes([
-                        ico_raw[off + 8],
-                        ico_raw[off + 9],
-                        ico_raw[off + 10],
-                        ico_raw[off + 11],
-                    ]) as usize;
-                    let img_offset = u32::from_le_bytes([
-                        ico_raw[off + 12],
-                        ico_raw[off + 13],
-                        ico_raw[off + 14],
-                        ico_raw[off + 15],
-                    ]) as usize;
-                    if img_offset.checked_add(bytes_in_res).map_or(false, |end| end <= ico_raw.len())
-                        && bytes_in_res > 0
-                    {
-                        let icon_id = 500u16.saturating_add(valid_entries);
-                        valid_entries += 1;
-                        // GRPICONDIRENTRY: первые 12 байт совпадают с ICONDIRENTRY + u16 nID
-                        entries_buf.extend_from_slice(&ico_raw[off..off + 12]);
-                        entries_buf.extend_from_slice(&icon_id.to_le_bytes());
-                        icon_images.push((icon_id, ico_raw[img_offset..img_offset + bytes_in_res].to_vec()));
-                    }
-                }
-                if valid_entries > 0 {
-                    grp.extend_from_slice(&valid_entries.to_le_bytes());
-                    grp.extend_from_slice(&entries_buf);
-                    group_icon_bytes = Some(grp);
-                }
-            }
-        }
-    }
-
-    if version_bytes.is_none() && group_icon_bytes.is_none() {
-        return Ok(());
-    }
-
-    let mut wide_exe: Vec<u16> = exe_path.to_string_lossy().encode_utf16().collect();
-    wide_exe.push(0);
-
-    unsafe {
-        let h_upd = BeginUpdateResourceW(wide_exe.as_ptr(), 0);
-        if h_upd.is_null() {
-            return Err(format!("BeginUpdateResourceW не удалось для {}", exe_path.display()));
-        }
-
-        if let Some(ref ver) = version_bytes {
-            let _ = UpdateResourceW(
-                h_upd,
-                RT_VERSION as *const u16,
-                1usize as *const u16,
-                LANG_EN_US,
-                ver.as_ptr() as *const c_void,
-                ver.len() as u32,
-            );
-        }
-
-        if let Some(ref grp) = group_icon_bytes {
-            for (icon_id, img_bytes) in &icon_images {
-                let _ = UpdateResourceW(
-                    h_upd,
-                    RT_ICON as *const u16,
-                    (*icon_id as usize) as *const u16,
-                    LANG_EN_US,
-                    img_bytes.as_ptr() as *const c_void,
-                    img_bytes.len() as u32,
-                );
-            }
-            // Подменяем ВСЕ основные группы иконок Firefox (#1..#6, #32512), чтобы Windows
-            // показывала минималистичный логотип LittleChrome на панели задач с 0-й миллисекунды!
-            for group_id in [1usize, 2, 3, 4, 5, 6, 32512] {
-                let _ = UpdateResourceW(
-                    h_upd,
-                    RT_GROUP_ICON as *const u16,
-                    group_id as *const u16,
-                    LANG_EN_US,
-                    grp.as_ptr() as *const c_void,
-                    grp.len() as u32,
-                );
-            }
-        }
-
-        if EndUpdateResourceW(h_upd, 0) == 0 {
-            return Err(format!("EndUpdateResourceW не удалось для {}", exe_path.display()));
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn patch_exe_brand_resources(_exe_path: &Path, _ico_path: &Path) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
 pub fn rebrand_browser_windows(
     icons: Option<&WindowIconHandles>,
     identity: Option<&TaskbarIdentity>,
@@ -508,6 +336,10 @@ pub fn rebrand_browser_windows(
     }
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+
         let mut cls = [0u16; 64];
         let cls_len = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
         let is_mozilla_win =
@@ -516,31 +348,28 @@ pub fn rebrand_browser_windows(
             return 1;
         }
 
-        let is_visible = IsWindowVisible(hwnd) != 0;
-        if is_visible {
-            let len = GetWindowTextLengthW(hwnd);
-            if len > 0 && len <= 2048 {
-                let mut buf = vec![0u16; (len + 1) as usize];
-                let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-                if copied > 0 {
-                    let title = String::from_utf16_lossy(&buf[..copied as usize]);
-                    if let Some(new_title) = rewrite_window_title(&title) {
-                        let mut wide: Vec<u16> = new_title.encode_utf16().collect();
-                        wide.push(0);
-                        SetWindowTextW(hwnd, wide.as_ptr());
-                    }
+        let len = GetWindowTextLengthW(hwnd);
+        if len > 0 && len <= 2048 {
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if copied > 0 {
+                let title = String::from_utf16_lossy(&buf[..copied as usize]);
+                if let Some(new_title) = rewrite_window_title(&title) {
+                    let mut wide: Vec<u16> = new_title.encode_utf16().collect();
+                    wide.push(0);
+                    SetWindowTextW(hwnd, wide.as_ptr());
                 }
             }
         }
 
-        // Применяем иконку и AppUserModelID/RelaunchCommand даже до первого кадра показа окна,
-        // а затем закрепляем после показа — чтобы на панели задач не мелькала иконка Firefox Developer!
+        // Применяем иконку и AppUserModelID/RelaunchCommand 2 раза (при появлении окна
+        // и повторно через ~0.8с, чтобы гарантированно перекрыть стартовый AppID Firefox),
+        // после чего больше не шлём SendMessageW в 165-Гц UI-поток.
         if lparam != 0 {
             let ctx = &mut *(lparam as *mut EnumCtx);
             let key = hwnd as usize;
             let count = ctx.seen.entry(key).or_insert(0);
-            let target_hits: u8 = if is_visible { 3 } else { 1 };
-            if *count < target_hits {
+            if *count < 2 {
                 *count += 1;
                 if !ctx.small_icon.is_null() {
                     SendMessageW(hwnd, WM_SETICON, ICON_SMALL, ctx.small_icon as LPARAM);

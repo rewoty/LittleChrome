@@ -29,8 +29,8 @@ fn main() {
 1 ICON "{ico}"
 
 1 VERSIONINFO
-FILEVERSION 1,1,2,0
-PRODUCTVERSION 1,1,2,0
+FILEVERSION 1,1,3,0
+PRODUCTVERSION 1,1,3,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -43,12 +43,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "LittleChrome\0"
       VALUE "FileDescription", "LittleChrome\0"
-      VALUE "FileVersion", "1.1.2.0\0"
+      VALUE "FileVersion", "1.1.3.0\0"
       VALUE "InternalName", "LittleChrome\0"
       VALUE "LegalCopyright", "LittleChrome\0"
       VALUE "OriginalFilename", "LittleChrome.exe\0"
       VALUE "ProductName", "LittleChrome\0"
-      VALUE "ProductVersion", "1.1.2.0\0"
+      VALUE "ProductVersion", "1.1.3.0\0"
     END
   END
   BLOCK "VarFileInfo"

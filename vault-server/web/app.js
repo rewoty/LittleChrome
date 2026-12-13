@@ -126,7 +126,6 @@
         state.authHash = authHash;
         state.version = 1;
         state.vault = emptyVault;
-        await savePersistentLocalSession();
         enterApp();
         showToast("Хранилище создано и зашифровано!");
       } else {
@@ -143,7 +142,6 @@
         state.encryptionKey = encryptionKey;
         state.authHash = authHash;
         await pullVault();
-        await savePersistentLocalSession();
         enterApp();
       }
     } catch (err) {
@@ -165,42 +163,10 @@
     notifyExtensionVaultChanged();
   }
 
-  async function savePersistentLocalSession() {
-    if (!state.token || !state.email || !state.encryptionKey) return;
-    try {
-      const key_b64 = await VaultCrypto.exportKeyBase64(state.encryptionKey);
-      await fetch("/api/auth/local-session", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          email: state.email,
-          token: state.token,
-          key_b64,
-          server_url: window.location.origin,
-        }),
-      }).catch(() => {});
-    } catch {}
-  }
-
-  async function tryRestorePersistentSession() {
-    try {
-      const resp = await fetch("/api/auth/local-session", { cache: "no-store" });
-      if (!resp.ok) return;
-      const data = await resp.json().catch(() => null);
-      if (!data || !data.active || !data.token || !data.email || !data.key_b64) return;
-      state.token = data.token;
-      state.email = data.email;
-      state.encryptionKey = await VaultCrypto.importKeyBase64(data.key_b64);
-      await pullVault();
-      enterApp();
-    } catch {}
-  }
-
   async function logout() {
     if (state.token) {
       await api("/api/auth/logout", { method: "POST" }).catch(() => {});
     }
-    await fetch("/api/auth/local-session", { method: "DELETE" }).catch(() => {});
     state.token = null;
     state.encryptionKey = null;
     state.authHash = null;
@@ -664,7 +630,6 @@
       state.encryptionKey = newKeys.encryptionKey;
       state.authHash = newKeys.authHash;
       state.version = res.data.version;
-      await savePersistentLocalSession();
       $("cp-current").value = "";
       $("cp-new").value = "";
       $("cp-confirm").value = "";
@@ -750,9 +715,6 @@
     showToast("Список исключений очищен");
   });
   $("change-pw-form").addEventListener("submit", handleChangeMasterPassword);
-
-  // Автовосстановление локальной сессии после перезапуска браузера
-  tryRestorePersistentSession();
 
   // Периодическая автосинхронизация (подхватывает пароли, сохранённые расширением!)
   setInterval(() => {
