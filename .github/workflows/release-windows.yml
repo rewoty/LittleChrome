@@ -105,44 +105,33 @@ jobs:
             $exists = $false
           }
 
+          $bt = [char]96
+          $winSection = @(
+            "## LittleChrome для Windows x64 ($tag)"
+            ""
+            "Портативная чистая сборка (без личных данных, профиля, паролей и истории)."
+            ""
+            "### Установка и запуск на Windows"
+            "1. Убедитесь, что в системе установлен движок Gecko (**Firefox Developer Edition** или **Mozilla Firefox**)."
+            "2. Скачайте и распакуйте ${bt}LittleChrome-windows-x64.zip${bt} в любую папку."
+            "3. Запустите ${bt}LittleChrome.exe${bt} двойным кликом (чистый профиль и локальное E2E-хранилище создадутся автоматически в папке ${bt}data\${bt} рядом с программой)."
+            ""
+            "**Windows ZIP SHA-256:** ${bt}$winSha${bt}"
+          ) -join "`n"
+
           if ($exists) {
             gh release upload $tag $zip --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
 
             $curNotes = ((gh release view $tag --json body --jq ".body") -join "`n")
             if ($curNotes -notmatch "LittleChrome-windows-x64\.zip") {
-              $append = @"
-
----
-
-## LittleChrome для Windows x64 ($tag)
-
-Портативная чистая сборка (без личных данных, профиля, паролей и истории).
-
-### Установка и запуск на Windows
-1. Убедитесь, что в системе установлен движок Gecko (**Firefox Developer Edition** или **Mozilla Firefox**).
-2. Скачайте и распакуйте ``LittleChrome-windows-x64.zip`` в любую папку.
-3. Запустите ``LittleChrome.exe`` двойным кликом (чистый профиль и локальное E2E-хранилище создадутся автоматически в папке ``data\`` рядом с программой).
-
-**Windows ZIP SHA-256:** ``$winSha``
-"@
-              $merged = $curNotes.TrimEnd() + "`n" + $append
+              $merged = $curNotes.TrimEnd() + "`n`n---`n`n" + $winSection
               Set-Content -Path "win_release_notes.md" -Value $merged -Encoding UTF8
               gh release edit $tag --title "LittleChrome $tag (Windows + Android)" --notes-file "win_release_notes.md"
+              if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
             }
           } else {
-            $notes = @"
-## LittleChrome для Windows x64 ($tag)
-
-Портативная чистая сборка (без личных данных, профиля, паролей и истории).
-
-### Установка и запуск на Windows
-1. Убедитесь, что в системе установлен движок Gecko (**Firefox Developer Edition** или **Mozilla Firefox**).
-2. Скачайте и распакуйте ``LittleChrome-windows-x64.zip`` в любую папку.
-3. Запустите ``LittleChrome.exe`` двойным кликом (чистый профиль и локальное E2E-хранилище создадутся автоматически в папке ``data\``).
-
-**Windows ZIP SHA-256:** ``$winSha``
-"@
-            Set-Content -Path "win_release_notes.md" -Value $notes -Encoding UTF8
+            Set-Content -Path "win_release_notes.md" -Value $winSection -Encoding UTF8
             gh release create $tag $zip --title "LittleChrome $tag (Windows + Android)" --notes-file "win_release_notes.md" --target main
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           }
