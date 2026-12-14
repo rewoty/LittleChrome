@@ -15,7 +15,7 @@ class UrlHelperTest {
         assertEquals("http://192.168.1.5:8765", UrlHelper.normalizeInputToUrl("192.168.1.5:8765", BrowserSettingsState.SEARCH_GOOGLE))
         assertEquals("https://www.google.com/search?q=little+chrome", UrlHelper.normalizeInputToUrl("little chrome", BrowserSettingsState.SEARCH_GOOGLE))
         assertEquals("https://duckduckgo.com/?q=rust+gecko", UrlHelper.normalizeInputToUrl("rust gecko", BrowserSettingsState.SEARCH_DUCKDUCKGO))
-        assertEquals("https://search.brave.com/search?q=onion+news", UrlHelper.normalizeInputToUrl("onion news", BrowserSettingsState.SEARCH_TOR))
+        assertEquals("https://ahmia.fi/search/?q=onion+news", UrlHelper.normalizeInputToUrl("onion news", BrowserSettingsState.SEARCH_TOR))
     }
 
     @Test
@@ -23,7 +23,7 @@ class UrlHelperTest {
         assertEquals("https://www.google.com/search?q=test", UrlHelper.normalizeInputToUrl("test", "yandex", isPrivate = false))
         assertEquals("https://duckduckgo.com/?q=test", UrlHelper.normalizeInputToUrl("test", BrowserSettingsState.SEARCH_GOOGLE, isPrivate = true))
         assertEquals("https://duckduckgo.com/?q=test", UrlHelper.normalizeInputToUrl("test", "yandex", isPrivate = true))
-        assertEquals("https://search.brave.com/search?q=test", UrlHelper.normalizeInputToUrl("test", BrowserSettingsState.SEARCH_TOR, isPrivate = true))
+        assertEquals("https://ahmia.fi/search/?q=test", UrlHelper.normalizeInputToUrl("test", BrowserSettingsState.SEARCH_TOR, isPrivate = true))
     }
 
     @Test
