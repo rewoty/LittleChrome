@@ -85,6 +85,18 @@ mod win_impl {
         return_length: *mut u32,
     ) -> i32;
 
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[inline]
+    fn filetime_to_u64(ft: FileTime) -> u64 {
+        ((ft.high as u64) << 32) | (ft.low as u64)
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
@@ -93,6 +105,13 @@ mod win_impl {
         fn GetModuleHandleA(module_name: *const i8) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, proc_name: *const i8) -> *const c_void;
         fn K32GetProcessMemoryInfo(h_proc: *mut c_void, pmc: *mut c_void, cb: u32) -> i32;
+        fn GetProcessTimes(
+            h_proc: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
     }
 
     static NT_QUERY_INFO_PROC: OnceLock<Option<NtQueryInformationProcessFn>> = OnceLock::new();
@@ -201,6 +220,27 @@ mod win_impl {
     pub fn read_current_process_memory() -> Option<ProcessMemoryMetrics> {
         unsafe { read_process_memory_by_handle(GetCurrentProcess()) }
     }
+
+    /// Читает суммарное процессорное время процесса (Kernel + User) в единицах 100 нс (`GetProcessTimes`).
+    pub fn read_process_cpu_time_100ns(pid: u32) -> Option<u64> {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut creation = FileTime::default();
+            let mut exit = FileTime::default();
+            let mut kernel = FileTime::default();
+            let mut user = FileTime::default();
+            let ok = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
+            CloseHandle(h);
+            if ok {
+                Some(filetime_to_u64(kernel).saturating_add(filetime_to_u64(user)))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -229,6 +269,19 @@ pub fn read_current_process_memory() -> Option<ProcessMemoryMetrics> {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        None
+    }
+}
+
+/// Читает суммарное CPU-время процесса (Kernel + User, тики по 100 нс) для тестового профилировщика 250 мс.
+pub fn read_process_cpu_time_100ns(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        win_impl::read_process_cpu_time_100ns(pid)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
         None
     }
 }

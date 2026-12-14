@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -71,6 +73,43 @@ fun VaultScreen(
 
     var showAddDialog by remember { mutableStateOf(false) }
 
+    val importCsvLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val csvText = runCatching {
+                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            }.getOrNull()
+            if (csvText.isNullOrBlank()) {
+                Toast.makeText(context, "Не удалось прочитать CSV-файл", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val res = vaultManager.importCsv(csvText)
+            res.onSuccess { count ->
+                Toast.makeText(context, "Импортировано паролей: $count", Toast.LENGTH_LONG).show()
+            }.onFailure { err ->
+                Toast.makeText(context, err.message ?: "Ошибка импорта CSV", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val exportCsvLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/csv"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val csv = vaultManager.exportCsv()
+        val ok = runCatching {
+            context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(csv) }
+            true
+        }.getOrDefault(false)
+        Toast.makeText(
+            context,
+            if (ok) "Пароли экспортированы в CSV" else "Не удалось сохранить CSV",
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -119,6 +158,12 @@ fun VaultScreen(
             VaultUnlockedPane(
                 items = vaultState.items,
                 statusMessage = vaultState.statusMessage,
+                onImportCsv = {
+                    importCsvLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "text/plain", "*/*"))
+                },
+                onExportCsv = {
+                    exportCsvLauncher.launch("littlechrome-passwords.csv")
+                },
                 onCopy = { label, value ->
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(ClipData.newPlainText(label, value))
@@ -258,6 +303,8 @@ private fun VaultUnlockPane(
 private fun VaultUnlockedPane(
     items: List<VaultItem>,
     statusMessage: String?,
+    onImportCsv: () -> Unit,
+    onExportCsv: () -> Unit,
     onCopy: (label: String, value: String) -> Unit,
     onDelete: (String) -> Unit,
 ) {
@@ -283,6 +330,28 @@ private fun VaultUnlockedPane(
                 fontSize = 12.sp,
                 modifier = Modifier.padding(bottom = 8.dp),
             )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = onImportCsv,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Импорт CSV", fontSize = 13.sp)
+            }
+            OutlinedButton(
+                onClick = onExportCsv,
+                enabled = items.isNotEmpty(),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Экспорт CSV", fontSize = 13.sp)
+            }
         }
         OutlinedTextField(
             value = search,

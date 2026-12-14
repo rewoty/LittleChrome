@@ -1,0 +1,739 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+//! Установщик LittleChrome для Windows x64 (`LittleChrome-Setup-x64.exe`).
+//!
+//! Возможности:
+//! - Установка без прав администратора в `%LOCALAPPDATA%\Programs\LittleChrome\`.
+//! - Разделение программы и данных пользователя: профиль, пароли и настройки хранятся в
+//!   `%LOCALAPPDATA%\LittleChrome\UserData\` (маркер `.installed`), поэтому любые обновления
+//!   устанавливаются поверх БЕЗ потери данных!
+//! - Автоматическая регистрация LittleChrome в Windows (Браузер по умолчанию, протоколы http/https,
+//!   .html/.pdf, Меню «Пуск» с AppUserModelID `LittleChrome.Browser`, ярлык на Рабочем столе и
+//!   запись в «Установленные приложения»).
+//! - Поддерживает режим самораспаковывающегося установщика (приклеенный ZIP-архив с 16-байтным
+//!   подвалом `LCSETUP1` + `u64 offset`), режим установки из локальной папки, `--silent` и `--uninstall`.
+
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+const PAYLOAD_MAGIC: &[u8; 8] = b"LCSETUP1";
+const FOOTER_LEN: u64 = 16;
+
+#[cfg(target_os = "windows")]
+mod win_ui {
+    use std::ffi::c_void;
+
+    pub const MB_OK: u32 = 0x0000_0000;
+    pub const MB_YESNO: u32 = 0x0000_0004;
+    pub const MB_ICONERROR: u32 = 0x0000_0010;
+    pub const MB_ICONQUESTION: u32 = 0x0000_0020;
+    pub const MB_ICONINFORMATION: u32 = 0x0000_0040;
+    pub const MB_DEFBUTTON2: u32 = 0x0000_0100;
+    pub const IDYES: i32 = 6;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut c_void,
+            text: *const u16,
+            caption: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            params: *const u16,
+            dir: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        let mut v: Vec<u16> = s.encode_utf16().collect();
+        v.push(0);
+        v
+    }
+
+    pub fn msg_box(title: &str, text: &str, flags: u32) -> i32 {
+        let t = to_wide(title);
+        let m = to_wide(text);
+        unsafe { MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), flags) }
+    }
+
+    pub fn open_shell_uri(uri: &str) {
+        let op = to_wide("open");
+        let target = to_wide(uri);
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod win_ui {
+    pub const MB_OK: u32 = 0;
+    pub const MB_YESNO: u32 = 4;
+    pub const MB_ICONERROR: u32 = 16;
+    pub const MB_ICONQUESTION: u32 = 32;
+    pub const MB_ICONINFORMATION: u32 = 64;
+    pub const MB_DEFBUTTON2: u32 = 256;
+    pub const IDYES: i32 = 6;
+
+    pub fn msg_box(_title: &str, _text: &str, _flags: u32) -> i32 {
+        IDYES
+    }
+    pub fn open_shell_uri(_uri: &str) {}
+}
+
+fn default_install_dir() -> Result<PathBuf, String> {
+    let local = std::env::var("LOCALAPPDATA")
+        .map_err(|_| "Не найдена переменная среды LOCALAPPDATA".to_string())?;
+    Ok(PathBuf::from(local).join("Programs").join("LittleChrome"))
+}
+
+fn default_user_data_dir() -> Result<PathBuf, String> {
+    let local = std::env::var("LOCALAPPDATA")
+        .map_err(|_| "Не найдена переменная среды LOCALAPPDATA".to_string())?;
+    Ok(PathBuf::from(local).join("LittleChrome").join("UserData"))
+}
+
+/// Проверяет наличие приклеенного ZIP-архива в конце текущего exe-файла (`LCSETUP1` + `u64 offset`).
+fn detect_embedded_payload_offset(exe_path: &Path) -> Option<u64> {
+    let mut f = File::open(exe_path).ok()?;
+    let total_len = f.metadata().ok()?.len();
+    if total_len <= FOOTER_LEN + 64 {
+        return None;
+    }
+    f.seek(SeekFrom::End(-(FOOTER_LEN as i64))).ok()?;
+    let mut footer = [0u8; 16];
+    f.read_exact(&mut footer).ok()?;
+    if &footer[0..8] != PAYLOAD_MAGIC {
+        return None;
+    }
+    let offset = u64::from_le_bytes(footer[8..16].try_into().ok()?);
+    if offset > 1024 && offset < total_len - FOOTER_LEN {
+        Some(offset)
+    } else {
+        None
+    }
+}
+
+/// Копирует чистый бинарник установщика (БЕЗ 100+ МБ приклеенного ZIP) в `Uninstall.exe`.
+fn write_clean_uninstaller_copy(self_exe: &Path, dst_uninstaller: &Path) -> Result<(), String> {
+    let stub_len = detect_embedded_payload_offset(self_exe);
+    let mut src = File::open(self_exe)
+        .map_err(|e| format!("Не удалось открыть установщик для копирования Uninstall.exe: {e}"))?;
+    let mut dst = File::create(dst_uninstaller)
+        .map_err(|e| format!("Не удалось создать Uninstall.exe: {e}"))?;
+
+    if let Some(limit) = stub_len {
+        let mut limited = src.take(limit);
+        std::io::copy(&mut limited, &mut dst)
+            .map_err(|e| format!("Ошибка записи Uninstall.exe: {e}"))?;
+    } else {
+        std::io::copy(&mut src, &mut dst)
+            .map_err(|e| format!("Ошибка копирования Uninstall.exe: {e}"))?;
+    }
+    let _ = dst.flush();
+    Ok(())
+}
+
+/// Извлекает встроенный ZIP-архив из хвоста exe во временную папку и возвращает путь к корню пакета.
+fn extract_embedded_payload(self_exe: &Path, offset: u64) -> Result<(PathBuf, PathBuf), String> {
+    let temp_root = std::env::temp_dir().join(format!("LittleChrome-Setup-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_root);
+    fs::create_dir_all(&temp_root)
+        .map_err(|e| format!("Не удалось создать временную папку распаковки: {e}"))?;
+
+    let zip_path = temp_root.join("payload.zip");
+    {
+        let mut src = File::open(self_exe)
+            .map_err(|e| format!("Не удалось открыть установщик: {e}"))?;
+        let total = src.metadata().map_err(|e| e.to_string())?.len();
+        let zip_len = total
+            .checked_sub(offset + FOOTER_LEN)
+            .ok_or_else(|| "Повреждённый архив установщика".to_string())?;
+        src.seek(SeekFrom::Start(offset))
+            .map_err(|e| e.to_string())?;
+        let mut dst = File::create(&zip_path)
+            .map_err(|e| format!("Не удалось создать временный ZIP: {e}"))?;
+        let mut limited = src.take(zip_len);
+        std::io::copy(&mut limited, &mut dst)
+            .map_err(|e| format!("Ошибка извлечения архива: {e}"))?;
+    }
+
+    let extract_dir = temp_root.join("extracted");
+    fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
+
+    // Windows 10/11 встроенный bsdtar (C:\Windows\System32\tar.exe) распаковывает ZIP в 5× быстрее Expand-Archive
+    let mut tar_cmd = Command::new("tar.exe");
+    tar_cmd
+        .arg("-xf")
+        .arg(&zip_path)
+        .arg("-C")
+        .arg(&extract_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    tar_cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let tar_ok = matches!(tar_cmd.status(), Ok(st) if st.success());
+    if !tar_ok {
+        let mut ps = Command::new("powershell.exe");
+        ps.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                zip_path.display().to_string().replace('\'', "''"),
+                extract_dir.display().to_string().replace('\'', "''"),
+            ),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        ps.creation_flags(CREATE_NO_WINDOW);
+
+        let st = ps
+            .status()
+            .map_err(|e| format!("Не удалось распаковать архив LittleChrome: {e}"))?;
+        if !st.success() {
+            return Err("Ошибка распаковки встроенного архива LittleChrome.".into());
+        }
+    }
+
+    let _ = fs::remove_file(&zip_path);
+
+    let payload_root = if extract_dir.join("LittleChrome").join("firefox-profile").is_dir() {
+        extract_dir.join("LittleChrome")
+    } else if extract_dir.join("firefox-profile").is_dir() {
+        extract_dir
+    } else {
+        return Err("В архиве установщика не найдены файлы LittleChrome.".into());
+    };
+
+    Ok((temp_root, payload_root))
+}
+
+fn locate_adjacent_source(self_exe: &Path) -> Option<PathBuf> {
+    let mut cur = self_exe.parent().map(Path::to_path_buf);
+    while let Some(d) = cur {
+        if d.join("firefox-profile").is_dir() && d.join("extension").is_dir() {
+            return Some(d);
+        }
+        cur = d.parent().map(Path::to_path_buf);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("firefox-profile").is_dir() && cwd.join("extension").is_dir() {
+            return Some(cwd);
+        }
+    }
+    None
+}
+
+/// Мягко завершает ТОЛЬКО процессы LittleChrome / Gecko, запущенные из `install_dir`
+/// (никогда не трогает чужие окна Firefox в системе!).
+fn stop_installed_processes(install_dir: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let escaped = install_dir
+            .to_string_lossy()
+            .replace('\'', "''")
+            .trim_end_matches('\\')
+            .to_string();
+        let script = format!(
+            "$root = '{escaped}'.ToLowerInvariant(); \
+             Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().StartsWith($root) -and $_.ProcessId -ne {pid} }} | \
+             ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
+            pid = std::process::id()
+        );
+        let mut ps = Command::new("powershell.exe");
+        ps.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = ps.status();
+        std::thread::sleep(std::time::Duration::from_millis(450));
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = install_dir;
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("Не удалось создать папку {}: {e}", dst.display()))?;
+    let entries = fs::read_dir(src)
+        .map_err(|e| format!("Не удалось прочитать папку {}: {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if from.is_file() {
+            copy_file_with_retry(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_file_with_retry(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    for attempt in 0..4 {
+        match fs::copy(src, dst) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                if attempt == 3 {
+                    // Запасной путь: переименовываем заблокированный файл в .old
+                    let old = dst.with_extension("old");
+                    let _ = fs::remove_file(&old);
+                    if fs::rename(dst, &old).is_ok() {
+                        fs::copy(src, dst).map_err(|e2| {
+                            format!("Не удалось обновить файл {}: {e2}", dst.display())
+                        })?;
+                        return Ok(());
+                    }
+                    return Err(format!("Не удалось скопировать {}: {e}", dst.display()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Устанавливает или обновляет файлы программы в `install_dir`, НИКОГДА не трогая `user_data_dir`!
+fn install_or_update_files(
+    source_root: &Path,
+    install_dir: &Path,
+    user_data_dir: &Path,
+    self_exe: &Path,
+) -> Result<bool, String> {
+    let is_update = install_dir.join("LittleChrome.exe").is_file();
+
+    if is_update {
+        stop_installed_processes(install_dir);
+    }
+
+    fs::create_dir_all(install_dir)
+        .map_err(|e| format!("Не удалось создать папку установки: {e}"))?;
+    fs::create_dir_all(install_dir.join("bin"))
+        .map_err(|e| format!("Не удалось создать папку bin: {e}"))?;
+    fs::create_dir_all(user_data_dir)
+        .map_err(|e| format!("Не удалось создать папку данных пользователя: {e}"))?;
+
+    // 1. Основные исполняемые файлы (LittleChrome.exe + bin/vault-server.exe)
+    let launcher_src = if source_root.join("LittleChrome.exe").is_file() {
+        source_root.join("LittleChrome.exe")
+    } else if source_root.join("bin").join("littlechrome.exe").is_file() {
+        source_root.join("bin").join("littlechrome.exe")
+    } else {
+        return Err("В источнике установки не найден LittleChrome.exe.".into());
+    };
+    let vault_src = source_root.join("bin").join("vault-server.exe");
+    if !vault_src.is_file() {
+        return Err("В источнике установки не найден bin/vault-server.exe.".into());
+    }
+
+    copy_file_with_retry(&launcher_src, &install_dir.join("LittleChrome.exe"))?;
+    copy_file_with_retry(&vault_src, &install_dir.join("bin").join("vault-server.exe"))?;
+
+    // 2. Ресурсы, шаблоны профиля и расширение (обновляются атомарно, НЕ затрагивая UserData!)
+    for dir_name in ["assets", "firefox-profile", "extension"] {
+        let src_dir = source_root.join(dir_name);
+        if src_dir.is_dir() {
+            copy_dir_recursive(&src_dir, &install_dir.join(dir_name))?;
+        }
+    }
+    if source_root.join("README.md").is_file() {
+        let _ = copy_file_with_retry(&source_root.join("README.md"), &install_dir.join("README.md"));
+    }
+
+    // 3. Встроенный подписанный движок Gecko + Tor (если входит в пакет)
+    let runtime_src = source_root.join("runtime");
+    if runtime_src.is_dir() {
+        copy_dir_recursive(&runtime_src, &install_dir.join("runtime"))?;
+    }
+
+    // 4. Маркер `.installed`: указывает LittleChrome.exe хранить профиль и пароли в `%LOCALAPPDATA%\LittleChrome\UserData`
+    fs::write(
+        install_dir.join(".installed"),
+        "LittleChrome System Installation — user data stored in %LOCALAPPDATA%\\LittleChrome\\UserData\n",
+    )
+    .map_err(|e| format!("Не удалось записать маркер .installed: {e}"))?;
+
+    // 5. Копируем чистый деинсталлятор (без приклеенного ZIP)
+    let _ = write_clean_uninstaller_copy(self_exe, &install_dir.join("Uninstall.exe"));
+
+    // 6. Однократная миграция из портативной папки `data/`, если UserData ещё пустая
+    let portable_data = source_root.join("data");
+    if !is_update && portable_data.is_dir() && !user_data_dir.join("vault.db").is_file() {
+        for item in ["profile", "vault.db", "vault.db-wal", "vault.db-shm", "vault_session.bin", "theme.json"] {
+            let p_src = portable_data.join(item);
+            let p_dst = user_data_dir.join(item);
+            if p_src.is_dir() && !p_dst.exists() {
+                let _ = copy_dir_recursive(&p_src, &p_dst);
+            } else if p_src.is_file() && !p_dst.exists() {
+                let _ = fs::copy(&p_src, &p_dst);
+            }
+        }
+    }
+
+    Ok(is_update)
+}
+
+fn create_desktop_shortcut(install_dir: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let Ok(user_profile) = std::env::var("USERPROFILE") else {
+            return;
+        };
+        let lnk = PathBuf::from(user_profile).join("Desktop").join("LittleChrome.lnk");
+        let exe = install_dir.join("LittleChrome.exe");
+        let ico = install_dir.join("assets").join("littlechrome.ico");
+        let script = format!(
+            "$ws = New-Object -ComObject WScript.Shell; \
+             $sc = $ws.CreateShortcut('{}'); \
+             $sc.TargetPath = '{}'; \
+             $sc.WorkingDirectory = '{}'; \
+             $sc.IconLocation = '{},0'; \
+             $sc.Description = 'LittleChrome'; \
+             $sc.Save()",
+            lnk.display().to_string().replace('\'', "''"),
+            exe.display().to_string().replace('\'', "''"),
+            install_dir.display().to_string().replace('\'', "''"),
+            ico.display().to_string().replace('\'', "''"),
+        );
+        let mut ps = Command::new("powershell.exe");
+        ps.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = ps.status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = install_dir;
+}
+
+fn run_uninstall(silent: bool) {
+    let Ok(install_dir) = default_install_dir() else {
+        return;
+    };
+    let Ok(user_data_dir) = default_user_data_dir() else {
+        return;
+    };
+
+    if !silent {
+        let confirm = win_ui::msg_box(
+            "Удаление LittleChrome",
+            "Удалить программу LittleChrome из системы?\n\nВы сможете выбрать, сохранить ли ваши пароли и профиль.",
+            win_ui::MB_YESNO | win_ui::MB_ICONQUESTION,
+        );
+        if confirm != win_ui::IDYES {
+            return;
+        }
+    }
+
+    let delete_data = if silent {
+        false
+    } else {
+        win_ui::msg_box(
+            "Сохранить данные пользователя?",
+            &format!(
+                "Удалить также ваш профиль, пароли и настройки в:\n{}\n\nНажмите «Нет», чтобы сохранить данные для будущей установки.",
+                user_data_dir.display()
+            ),
+            win_ui::MB_YESNO | win_ui::MB_ICONQUESTION | win_ui::MB_DEFBUTTON2,
+        ) == win_ui::IDYES
+    };
+
+    // 1. Отменяем регистрацию браузера по умолчанию и удаляем ярлык Меню «Пуск»
+    let lc_exe = install_dir.join("LittleChrome.exe");
+    if lc_exe.is_file() {
+        let mut cmd = Command::new(&lc_exe);
+        cmd.arg("--unregister-default-browser")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.status();
+    }
+
+    stop_installed_processes(&install_dir);
+
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        let _ = fs::remove_file(PathBuf::from(up).join("Desktop").join("LittleChrome.lnk"));
+    }
+
+    if delete_data {
+        let _ = fs::remove_dir_all(&user_data_dir);
+    }
+
+    // Планируем удаление папки установки через 1с (чтобы сам Uninstall.exe успел завершиться)
+    #[cfg(target_os = "windows")]
+    {
+        let escaped = install_dir.display().to_string().replace('"', "");
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args([
+            "/C",
+            &format!("ping 127.0.0.1 -n 2 >nul & rmdir /S /Q \"{escaped}\""),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.spawn();
+    }
+
+    if !silent {
+        win_ui::msg_box(
+            "LittleChrome удалён",
+            if delete_data {
+                "LittleChrome и все данные пользователя успешно удалены."
+            } else {
+                "LittleChrome удалён. Ваши пароли, профиль и настройки сохранены в UserData."
+            },
+            win_ui::MB_OK | win_ui::MB_ICONINFORMATION,
+        );
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let silent = args.iter().any(|a| a == "--silent" || a == "/S" || a == "-s");
+    let uninstall = args.iter().any(|a| a == "--uninstall" || a == "/uninstall");
+
+    if uninstall {
+        run_uninstall(silent);
+        return;
+    }
+
+    let self_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            if !silent {
+                win_ui::msg_box("Ошибка установщика LittleChrome", &e.to_string(), win_ui::MB_OK | win_ui::MB_ICONERROR);
+            }
+            std::process::exit(1);
+        }
+    };
+
+    let install_dir = match default_install_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            if !silent {
+                win_ui::msg_box("Ошибка установщика LittleChrome", &e, win_ui::MB_OK | win_ui::MB_ICONERROR);
+            }
+            std::process::exit(1);
+        }
+    };
+    let user_data_dir = match default_user_data_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            if !silent {
+                win_ui::msg_box("Ошибка установщика LittleChrome", &e, win_ui::MB_OK | win_ui::MB_ICONERROR);
+            }
+            std::process::exit(1);
+        }
+    };
+
+    let already_installed = install_dir.join("LittleChrome.exe").is_file();
+    if !silent {
+        let prompt = if already_installed {
+            format!(
+                "Обнаружена установленная версия LittleChrome.\n\n\
+                 Обновить LittleChrome без потери данных?\n\n\
+                 Папка программы: {}\n\
+                 Ваши данные (пароли, вкладки, настройки — НЕ будут затронуты):\n{}",
+                install_dir.display(),
+                user_data_dir.display()
+            )
+        } else {
+            format!(
+                "Установить LittleChrome в систему?\n\n\
+                 Папка программы: {}\n\
+                 Данные пользователя (сохраняются при всех обновлениях):\n{}\n\n\
+                 После установки LittleChrome появится в списке браузеров Windows по умолчанию.",
+                install_dir.display(),
+                user_data_dir.display()
+            )
+        };
+        let title = if already_installed {
+            "Обновление LittleChrome"
+        } else {
+            "Установка LittleChrome"
+        };
+        if win_ui::msg_box(title, &prompt, win_ui::MB_YESNO | win_ui::MB_ICONQUESTION) != win_ui::IDYES {
+            return;
+        }
+    }
+
+    let (temp_cleanup, source_root) = if let Some(offset) = detect_embedded_payload_offset(&self_exe) {
+        match extract_embedded_payload(&self_exe, offset) {
+            Ok((tmp, root)) => (Some(tmp), root),
+            Err(e) => {
+                if !silent {
+                    win_ui::msg_box("Ошибка распаковки LittleChrome", &e, win_ui::MB_OK | win_ui::MB_ICONERROR);
+                }
+                std::process::exit(1);
+            }
+        }
+    } else if let Some(adj) = locate_adjacent_source(&self_exe) {
+        (None, adj)
+    } else {
+        if !silent {
+            win_ui::msg_box(
+                "Ошибка установщика LittleChrome",
+                "Не найден встроенный архив и не найдены файлы LittleChrome рядом с установщиком.",
+                win_ui::MB_OK | win_ui::MB_ICONERROR,
+            );
+        }
+        std::process::exit(1);
+    };
+
+    let result = install_or_update_files(&source_root, &install_dir, &user_data_dir, &self_exe);
+    if let Some(tmp) = temp_cleanup {
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    let is_update = match result {
+        Ok(u) => u,
+        Err(e) => {
+            if !silent {
+                win_ui::msg_box("Ошибка установки LittleChrome", &e, win_ui::MB_OK | win_ui::MB_ICONERROR);
+            }
+            std::process::exit(1);
+        }
+    };
+
+    // Регистрируем LittleChrome как системный браузер Windows (Default Apps + Start Menu AUMID)
+    let installed_exe = install_dir.join("LittleChrome.exe");
+    let mut reg_cmd = Command::new(&installed_exe);
+    reg_cmd
+        .arg("--register-default-browser")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    reg_cmd.creation_flags(CREATE_NO_WINDOW);
+    let _ = reg_cmd.status();
+
+    create_desktop_shortcut(&install_dir);
+
+    if !silent {
+        let done_msg = if is_update {
+            "LittleChrome успешно обновлён! Все ваши пароли, вкладки и настройки сохранены.\n\n\
+             Открыть параметры Windows, чтобы проверить статус браузера по умолчанию?"
+        } else {
+            "LittleChrome успешно установлен в систему!\n\n\
+             Открыть «Приложения по умолчанию» Windows, чтобы назначить LittleChrome основным браузером в 1 клик?"
+        };
+        let open_defaults = win_ui::msg_box(
+            "Установка LittleChrome завершена",
+            done_msg,
+            win_ui::MB_YESNO | win_ui::MB_ICONINFORMATION,
+        );
+        if open_defaults == win_ui::IDYES {
+            win_ui::open_shell_uri("ms-settings:defaultapps?registeredAppUser=LittleChrome");
+        }
+        let _ = Command::new(&installed_exe).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_embedded_payload_footer_detection_and_clean_strip() {
+        let tmp = std::env::temp_dir().join(format!("lc_setup_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let fake_exe = tmp.join("setup.exe");
+        let stub = vec![0x5Au8; 4096];
+        let payload = b"PK\x03\x04fakezippayloaddata";
+        {
+            let mut f = File::create(&fake_exe).unwrap();
+            f.write_all(&stub).unwrap();
+            f.write_all(payload).unwrap();
+            f.write_all(PAYLOAD_MAGIC).unwrap();
+            f.write_all(&(stub.len() as u64).to_le_bytes()).unwrap();
+        }
+
+        assert_eq!(detect_embedded_payload_offset(&fake_exe), Some(4096));
+
+        let uninst = tmp.join("Uninstall.exe");
+        write_clean_uninstaller_copy(&fake_exe, &uninst).unwrap();
+        assert_eq!(fs::metadata(&uninst).unwrap().len(), 4096);
+        assert_eq!(detect_embedded_payload_offset(&uninst), None);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_update_preserves_user_data_untouched() {
+        let tmp = std::env::temp_dir().join(format!("lc_update_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let src = tmp.join("src");
+        let dst = tmp.join("installed");
+        let user_data = tmp.join("UserData");
+
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::create_dir_all(src.join("assets")).unwrap();
+        fs::create_dir_all(src.join("firefox-profile")).unwrap();
+        fs::create_dir_all(src.join("extension")).unwrap();
+        fs::create_dir_all(&user_data).unwrap();
+
+        fs::write(src.join("LittleChrome.exe"), b"v2-launcher").unwrap();
+        fs::write(src.join("bin/vault-server.exe"), b"v2-server").unwrap();
+        fs::write(src.join("firefox-profile/user.js"), b"// v2").unwrap();
+        fs::write(user_data.join("vault.db"), b"precious-user-passwords").unwrap();
+
+        let fake_self = tmp.join("self.exe");
+        fs::write(&fake_self, b"installer-stub").unwrap();
+
+        // First install
+        let was_update_1 = install_or_update_files(&src, &dst, &user_data, &fake_self).unwrap();
+        assert!(!was_update_1);
+        assert!(dst.join(".installed").is_file());
+        assert!(dst.join("Uninstall.exe").is_file());
+        assert_eq!(fs::read(user_data.join("vault.db")).unwrap(), b"precious-user-passwords");
+
+        // Second install (in-place update)
+        fs::write(src.join("LittleChrome.exe"), b"v3-launcher").unwrap();
+        let was_update_2 = install_or_update_files(&src, &dst, &user_data, &fake_self).unwrap();
+        assert!(was_update_2);
+        assert_eq!(fs::read(dst.join("LittleChrome.exe")).unwrap(), b"v3-launcher");
+        assert_eq!(fs::read(user_data.join("vault.db")).unwrap(), b"precious-user-passwords");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

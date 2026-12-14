@@ -26,11 +26,21 @@ data class BrowserSettingsState(
     val urlBarColorHex: String = DEFAULT_URL_BAR_HEX,
     val autoCleanEnabled: Boolean = true,
     val autoCleanIntervalSeconds: Int = 600,
+    val autoCleanOnTabClose: Boolean = true,
     val autoHibernateBackgroundTabs: Boolean = true,
+    val tabSleepIdleMinutes: Int = 2,
     val trackerBlockerEnabled: Boolean = true,
+    val httpsOnlyMode: Boolean = true,
+    val doNotTrackEnabled: Boolean = true,
+    val showMemoryPillInToolbar: Boolean = false,
+    val showHomeShortcuts: Boolean = false,
     val searchEngine: String = SEARCH_GOOGLE,
     val privateSearchEngine: String = SEARCH_DUCKDUCKGO,
     val dnsProvider: String = DNS_CLOUDFLARE,
+    val customDohUri: String = "",
+    val torOnionProxyEnabled: Boolean = false,
+    val torProxyHost: String = "127.0.0.1",
+    val torProxyPort: Int = 9050,
     val autoTranslateEnabled: Boolean = true,
     val translateTargetLang: String = "ru",
     val alwaysActiveHosts: Set<String> = emptySet(),
@@ -54,6 +64,7 @@ data class BrowserSettingsState(
         const val DNS_CLOUDFLARE = "cloudflare"
         const val DNS_GOOGLE = "google"
         const val DNS_OPENDNS = "opendns"
+        const val DNS_CUSTOM = "custom"
 
         const val DEFAULT_URL_BAR_HEX = "#303134"
 
@@ -96,9 +107,22 @@ data class BrowserSettingsState(
             }.joinToString(" ")
         }
 
-        fun resolveDns(providerId: String): DnsPreset =
-            DNS_PRESETS.firstOrNull { it.id.equals(providerId, ignoreCase = true) }
+        fun resolveDns(providerId: String, customUri: String = ""): DnsPreset {
+            if (providerId.equals(DNS_CUSTOM, ignoreCase = true) && customUri.trim().startsWith("https://")) {
+                return DnsPreset(DNS_CUSTOM, "Свой DoH", customUri.trim(), 3, customUri.trim(), "")
+            }
+            return DNS_PRESETS.firstOrNull { it.id.equals(providerId, ignoreCase = true) }
                 ?: DNS_PRESETS.last()
+        }
+
+        fun splitIntervalToUnit(totalSec: Int): Pair<Int, String> {
+            val s = totalSec.coerceIn(5, 86400)
+            return when {
+                s >= 3600 && s % 3600 == 0 -> (s / 3600) to "hour"
+                s >= 60 && s % 60 == 0 -> (s / 60) to "min"
+                else -> s to "sec"
+            }
+        }
 
         fun sanitizeNormalSearch(engine: String?): String = when (engine?.trim()?.lowercase()) {
             SEARCH_DUCKDUCKGO -> SEARCH_DUCKDUCKGO
@@ -135,9 +159,15 @@ class BrowserSettings(context: Context) {
             } else {
                 prefs.getInt(KEY_AUTO_CLEAN_INTERVAL, 10).coerceIn(1, 180) * 60
             }
-        ).coerceIn(10, 86400),
+        ).coerceIn(5, 86400),
+        autoCleanOnTabClose = prefs.getBoolean(KEY_AUTO_CLEAN_TAB_CLOSE, true),
         autoHibernateBackgroundTabs = prefs.getBoolean(KEY_AUTO_HIBERNATE, true),
+        tabSleepIdleMinutes = prefs.getInt(KEY_TAB_SLEEP_IDLE_MIN, 2).coerceIn(1, 60),
         trackerBlockerEnabled = prefs.getBoolean(KEY_TRACKER_BLOCKER, true),
+        httpsOnlyMode = prefs.getBoolean(KEY_HTTPS_ONLY, true),
+        doNotTrackEnabled = prefs.getBoolean(KEY_DO_NOT_TRACK, true),
+        showMemoryPillInToolbar = prefs.getBoolean(KEY_SHOW_MEM_PILL, false),
+        showHomeShortcuts = prefs.getBoolean(KEY_SHOW_HOME_SHORTCUTS, false),
         searchEngine = BrowserSettingsState.sanitizeNormalSearch(
             prefs.getString(KEY_SEARCH_ENGINE, BrowserSettingsState.SEARCH_GOOGLE)
         ),
@@ -146,6 +176,10 @@ class BrowserSettings(context: Context) {
         ),
         dnsProvider = prefs.getString(KEY_DNS_PROVIDER, BrowserSettingsState.DNS_CLOUDFLARE)
             ?: BrowserSettingsState.DNS_CLOUDFLARE,
+        customDohUri = prefs.getString(KEY_CUSTOM_DOH_URI, "") ?: "",
+        torOnionProxyEnabled = prefs.getBoolean(KEY_TOR_PROXY_ENABLED, false),
+        torProxyHost = prefs.getString(KEY_TOR_PROXY_HOST, "127.0.0.1")?.ifBlank { "127.0.0.1" } ?: "127.0.0.1",
+        torProxyPort = prefs.getInt(KEY_TOR_PROXY_PORT, 9050).coerceIn(1, 65535),
         autoTranslateEnabled = prefs.getBoolean(KEY_AUTO_TRANSLATE, true),
         translateTargetLang = prefs.getString(KEY_TRANSLATE_LANG, "ru") ?: "ru",
         alwaysActiveHosts = (prefs.getStringSet(KEY_ALWAYS_ACTIVE_HOSTS, emptySet()) ?: emptySet())
@@ -159,7 +193,10 @@ class BrowserSettings(context: Context) {
     fun update(transform: (BrowserSettingsState) -> BrowserSettingsState) {
         val next = transform(_state.value).let {
             it.copy(
-                autoCleanIntervalSeconds = it.autoCleanIntervalSeconds.coerceIn(10, 86400),
+                autoCleanIntervalSeconds = it.autoCleanIntervalSeconds.coerceIn(5, 86400),
+                tabSleepIdleMinutes = it.tabSleepIdleMinutes.coerceIn(1, 60),
+                torProxyPort = it.torProxyPort.coerceIn(1, 65535),
+                torProxyHost = it.torProxyHost.trim().ifEmpty { "127.0.0.1" },
                 searchEngine = BrowserSettingsState.sanitizeNormalSearch(it.searchEngine),
                 privateSearchEngine = BrowserSettingsState.sanitizePrivateSearch(it.privateSearchEngine),
             )
@@ -170,11 +207,21 @@ class BrowserSettings(context: Context) {
             .putString(KEY_URL_BAR_COLOR, next.urlBarColorHex)
             .putBoolean(KEY_AUTO_CLEAN_ENABLED, next.autoCleanEnabled)
             .putInt(KEY_AUTO_CLEAN_INTERVAL_SEC, next.autoCleanIntervalSeconds)
+            .putBoolean(KEY_AUTO_CLEAN_TAB_CLOSE, next.autoCleanOnTabClose)
             .putBoolean(KEY_AUTO_HIBERNATE, next.autoHibernateBackgroundTabs)
+            .putInt(KEY_TAB_SLEEP_IDLE_MIN, next.tabSleepIdleMinutes)
             .putBoolean(KEY_TRACKER_BLOCKER, next.trackerBlockerEnabled)
+            .putBoolean(KEY_HTTPS_ONLY, next.httpsOnlyMode)
+            .putBoolean(KEY_DO_NOT_TRACK, next.doNotTrackEnabled)
+            .putBoolean(KEY_SHOW_MEM_PILL, next.showMemoryPillInToolbar)
+            .putBoolean(KEY_SHOW_HOME_SHORTCUTS, next.showHomeShortcuts)
             .putString(KEY_SEARCH_ENGINE, next.searchEngine)
             .putString(KEY_PRIVATE_SEARCH_ENGINE, next.privateSearchEngine)
             .putString(KEY_DNS_PROVIDER, next.dnsProvider)
+            .putString(KEY_CUSTOM_DOH_URI, next.customDohUri.trim())
+            .putBoolean(KEY_TOR_PROXY_ENABLED, next.torOnionProxyEnabled)
+            .putString(KEY_TOR_PROXY_HOST, next.torProxyHost)
+            .putInt(KEY_TOR_PROXY_PORT, next.torProxyPort)
             .putBoolean(KEY_AUTO_TRANSLATE, next.autoTranslateEnabled)
             .putString(KEY_TRANSLATE_LANG, next.translateTargetLang)
             .putStringSet(
@@ -193,11 +240,21 @@ class BrowserSettings(context: Context) {
         private const val KEY_AUTO_CLEAN_ENABLED = "auto_clean_enabled"
         private const val KEY_AUTO_CLEAN_INTERVAL = "auto_clean_interval_min"
         private const val KEY_AUTO_CLEAN_INTERVAL_SEC = "auto_clean_interval_sec"
+        private const val KEY_AUTO_CLEAN_TAB_CLOSE = "auto_clean_tab_close"
         private const val KEY_AUTO_HIBERNATE = "auto_hibernate_bg_tabs"
+        private const val KEY_TAB_SLEEP_IDLE_MIN = "tab_sleep_idle_min"
         private const val KEY_TRACKER_BLOCKER = "tracker_blocker_enabled"
+        private const val KEY_HTTPS_ONLY = "https_only_mode"
+        private const val KEY_DO_NOT_TRACK = "do_not_track_enabled"
+        private const val KEY_SHOW_MEM_PILL = "show_memory_pill_toolbar"
+        private const val KEY_SHOW_HOME_SHORTCUTS = "show_home_shortcuts"
         private const val KEY_SEARCH_ENGINE = "search_engine"
         private const val KEY_PRIVATE_SEARCH_ENGINE = "private_search_engine"
         private const val KEY_DNS_PROVIDER = "dns_provider"
+        private const val KEY_CUSTOM_DOH_URI = "custom_doh_uri"
+        private const val KEY_TOR_PROXY_ENABLED = "tor_onion_proxy_enabled"
+        private const val KEY_TOR_PROXY_HOST = "tor_proxy_host"
+        private const val KEY_TOR_PROXY_PORT = "tor_proxy_port"
         private const val KEY_AUTO_TRANSLATE = "auto_translate_enabled"
         private const val KEY_TRANSLATE_LANG = "translate_target_lang"
         private const val KEY_ALWAYS_ACTIVE_HOSTS = "always_active_hosts"

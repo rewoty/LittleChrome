@@ -117,6 +117,7 @@ fn has_scheme(s: &str) -> bool {
 enum HostKind {
     NotHost,
     LocalOrIpv4,
+    Onion,
     Domain,
 }
 
@@ -193,6 +194,12 @@ fn classify_host(s: &str) -> HostKind {
     }
     if label_count >= 2
         && all_valid_labels
+        && last_label.eq_ignore_ascii_case("onion")
+    {
+        return HostKind::Onion;
+    }
+    if label_count >= 2
+        && all_valid_labels
         && last_label.len() >= 2
         && last_label.bytes().all(|b| b.is_ascii_alphabetic())
     {
@@ -200,6 +207,21 @@ fn classify_host(s: &str) -> HostKind {
     }
 
     HostKind::NotHost
+}
+
+/// Returns true if the input refers to a Tor `.onion` hidden service host (with or without scheme).
+#[inline]
+pub fn is_onion_input(raw_input: &str) -> bool {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    let without_scheme = if let Some(pos) = trimmed.find("://") {
+        &trimmed[pos + 3..]
+    } else {
+        trimmed
+    };
+    classify_host(without_scheme) == HostKind::Onion
 }
 
 /// Normalizes omnibox input into a navigable URL or search query URL using a single output allocation.
@@ -213,7 +235,7 @@ pub fn normalize_input_to_url(raw_input: &str, search_engine: &str, is_private: 
     }
 
     match classify_host(trimmed) {
-        HostKind::LocalOrIpv4 => {
+        HostKind::LocalOrIpv4 | HostKind::Onion => {
             let mut out = String::with_capacity(7 + trimmed.len());
             out.push_str("http://");
             out.push_str(trimmed);
@@ -230,7 +252,7 @@ pub fn normalize_input_to_url(raw_input: &str, search_engine: &str, is_private: 
 
     let prefix = match effective_search_engine(search_engine, is_private) {
         SEARCH_DUCKDUCKGO => "https://duckduckgo.com/?q=",
-        SEARCH_TOR => "https://search.brave.com/search?q=",
+        SEARCH_TOR => "https://ahmia.fi/search/?q=",
         _ => "https://www.google.com/search?q=",
     };
     let mut out = String::with_capacity(prefix.len() + trimmed.len() + 16);
@@ -350,8 +372,15 @@ mod tests {
 
         assert_eq!(
             normalize_input_to_url("rust browser", "tor", true),
-            "https://search.brave.com/search?q=rust+browser"
+            "https://ahmia.fi/search/?q=rust+browser"
         );
+        assert_eq!(
+            normalize_input_to_url("duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion", "tor", true),
+            "http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion"
+        );
+        assert!(is_onion_input("duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion"));
+        assert!(is_onion_input("http://example1234.onion/path"));
+        assert!(!is_onion_input("onion soup recipe"));
         assert_eq!(
             normalize_input_to_url("rust browser", "google", true),
             "https://duckduckgo.com/?q=rust+browser"

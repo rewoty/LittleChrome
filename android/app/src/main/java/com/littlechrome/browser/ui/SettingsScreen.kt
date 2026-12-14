@@ -20,6 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
@@ -32,6 +33,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -50,6 +52,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.littlechrome.browser.BuildConfig
@@ -69,6 +72,7 @@ fun SettingsScreen(
     onUpdateSettings: ((BrowserSettingsState) -> BrowserSettingsState) -> Unit,
     onCleanMemoryNow: () -> Unit,
     onClearAllData: (wipeLocalVault: Boolean) -> Unit,
+    onOpenVault: () -> Unit = {},
     onBack: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -199,7 +203,79 @@ fun SettingsScreen(
                             )
                         }
                     }
+
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "Свой интервал очистки (от 5 сек до 24 ч):",
+                        color = colors.onSurfaceVariant,
+                        fontSize = 12.sp,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    val (initVal, initUnit) = remember(settings.autoCleanIntervalSeconds) {
+                        BrowserSettingsState.splitIntervalToUnit(settings.autoCleanIntervalSeconds)
+                    }
+                    var customNumText by remember(settings.autoCleanIntervalSeconds) {
+                        mutableStateOf(initVal.toString())
+                    }
+                    var customUnit by remember(settings.autoCleanIntervalSeconds) {
+                        mutableStateOf(initUnit)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = customNumText,
+                            onValueChange = { raw -> customNumText = raw.filter { it.isDigit() }.take(5) },
+                            placeholder = { Text("10", fontSize = 13.sp) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.width(92.dp),
+                        )
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            for ((uKey, uLabel) in listOf("sec" to "Сек", "min" to "Мин", "hour" to "Час")) {
+                                FilterChip(
+                                    selected = customUnit == uKey,
+                                    onClick = { customUnit = uKey },
+                                    label = { Text(uLabel) },
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = {
+                            val num = customNumText.toIntOrNull()?.coerceAtLeast(1) ?: 1
+                            val mult = when (customUnit) {
+                                "hour" -> 3600
+                                "min" -> 60
+                                else -> 1
+                            }
+                            val totalSec = (num.toLong() * mult.toLong()).coerceIn(5L, 86400L).toInt()
+                            onUpdateSettings { it.copy(autoCleanIntervalSeconds = totalSec) }
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Применить свой интервал")
+                    }
                 }
+
+                Spacer(Modifier.height(10.dp))
+                SettingSwitchRow(
+                    title = "Автоочистка ОЗУ при закрытии вкладки",
+                    subtitle = "Сразу сжимает память после закрытия вкладки (как в Windows-версии)",
+                    checked = settings.autoCleanOnTabClose,
+                    onCheckedChange = { enabled ->
+                        onUpdateSettings { it.copy(autoCleanOnTabClose = enabled) }
+                    },
+                )
 
                 Spacer(Modifier.height(8.dp))
                 SettingSwitchRow(
@@ -208,6 +284,40 @@ fun SettingsScreen(
                     checked = settings.autoHibernateBackgroundTabs,
                     onCheckedChange = { enabled ->
                         onUpdateSettings { it.copy(autoHibernateBackgroundTabs = enabled) }
+                    },
+                )
+
+                if (settings.autoHibernateBackgroundTabs) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Таймер усыпления неактивных вкладок: ${settings.tabSleepIdleMinutes} мин",
+                        color = colors.onSurfaceVariant,
+                        fontSize = 12.sp,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        for (mins in listOf(1, 2, 5, 10, 15, 30)) {
+                            FilterChip(
+                                selected = settings.tabSleepIdleMinutes == mins,
+                                onClick = { onUpdateSettings { it.copy(tabSleepIdleMinutes = mins) } },
+                                label = { Text("$mins мин") },
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                SettingSwitchRow(
+                    title = "Показывать индикатор ОЗУ на верхней панели",
+                    subtitle = "Если выключено, кнопка очистки памяти находится в меню «трёх точек»",
+                    checked = settings.showMemoryPillInToolbar,
+                    onCheckedChange = { enabled ->
+                        onUpdateSettings { it.copy(showMemoryPillInToolbar = enabled) }
                     },
                 )
 
@@ -268,9 +378,9 @@ fun SettingsScreen(
                 }
             }
 
-            // 2. DNS-over-HTTPS (Cloudflare / Google / OpenDNS / System)
+            // 2. DNS-over-HTTPS (Cloudflare / Google / OpenDNS / Custom / System)
             SettingsCard(title = "DNS-сервер (DNS-over-HTTPS)") {
-                val activeDns = BrowserSettingsState.resolveDns(settings.dnsProvider)
+                val activeDns = BrowserSettingsState.resolveDns(settings.dnsProvider, settings.customDohUri)
                 Text(
                     text = "Активный сервер: ${activeDns.label} (${activeDns.subtitle})",
                     color = colors.onSurfaceVariant,
@@ -290,18 +400,54 @@ fun SettingsScreen(
                             label = { Text(preset.label) },
                         )
                     }
+                    FilterChip(
+                        selected = settings.dnsProvider.equals(BrowserSettingsState.DNS_CUSTOM, ignoreCase = true),
+                        onClick = { onUpdateSettings { it.copy(dnsProvider = BrowserSettingsState.DNS_CUSTOM) } },
+                        label = { Text("Свой URL") },
+                    )
+                }
+                if (settings.dnsProvider.equals(BrowserSettingsState.DNS_CUSTOM, ignoreCase = true)) {
+                    Spacer(Modifier.height(8.dp))
+                    var dohInput by remember(settings.customDohUri) { mutableStateOf(settings.customDohUri) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = dohInput,
+                            onValueChange = { dohInput = it },
+                            placeholder = { Text("https://dns.quad9.net/dns-query", fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            onClick = {
+                                val clean = dohInput.trim()
+                                if (clean.startsWith("https://")) {
+                                    onUpdateSettings {
+                                        it.copy(
+                                            dnsProvider = BrowserSettingsState.DNS_CUSTOM,
+                                            customDohUri = clean,
+                                        )
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                        ) { Text("ОК") }
+                    }
                 }
             }
 
-            // 3. Search Engines (Normal: Google / DuckDuckGo / Tor; Incognito: ONLY DuckDuckGo / Tor)
-            SettingsCard(title = "Поисковые системы") {
+            // 3. Search Engines & Real Tor .onion Support
+            SettingsCard(title = "Поисковые системы и сеть Tor (.onion)") {
                 Text("Обычный режим", color = colors.onSurfaceVariant, fontSize = 12.sp)
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val normalEngines = listOf(
                         BrowserSettingsState.SEARCH_GOOGLE to "Google",
                         BrowserSettingsState.SEARCH_DUCKDUCKGO to "DuckDuckGo",
-                        BrowserSettingsState.SEARCH_TOR to "Tor",
+                        BrowserSettingsState.SEARCH_TOR to "Tor (.onion)",
                     )
                     for ((value, label) in normalEngines) {
                         FilterChip(
@@ -318,7 +464,7 @@ fun SettingsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val privateEngines = listOf(
                         BrowserSettingsState.SEARCH_DUCKDUCKGO to "DuckDuckGo",
-                        BrowserSettingsState.SEARCH_TOR to "Tor",
+                        BrowserSettingsState.SEARCH_TOR to "Tor (.onion)",
                     )
                     for ((value, label) in privateEngines) {
                         FilterChip(
@@ -326,6 +472,54 @@ fun SettingsScreen(
                             onClick = { onUpdateSettings { it.copy(privateSearchEngine = value) } },
                             label = { Text(label) },
                         )
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                SettingSwitchRow(
+                    title = "Прокси Tor SOCKS5 для .onion сайтов",
+                    subtitle = "Включает прямое открытие *.onion и DuckDuckGo .onion через Orbot / локальный Tor (remote DNS включён)",
+                    checked = settings.torOnionProxyEnabled,
+                    onCheckedChange = { enabled ->
+                        onUpdateSettings { it.copy(torOnionProxyEnabled = enabled) }
+                    },
+                )
+                if (settings.torOnionProxyEnabled) {
+                    Spacer(Modifier.height(8.dp))
+                    var hostText by remember(settings.torProxyHost) { mutableStateOf(settings.torProxyHost) }
+                    var portText by remember(settings.torProxyPort) { mutableStateOf(settings.torProxyPort.toString()) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = hostText,
+                            onValueChange = { hostText = it },
+                            label = { Text("Хост SOCKS5", fontSize = 11.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedTextField(
+                            value = portText,
+                            onValueChange = { raw -> portText = raw.filter { it.isDigit() }.take(5) },
+                            label = { Text("Порт", fontSize = 11.sp) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.width(96.dp),
+                        )
+                        Button(
+                            onClick = {
+                                val p = portText.toIntOrNull()?.coerceIn(1, 65535) ?: 9050
+                                onUpdateSettings {
+                                    it.copy(
+                                        torProxyHost = hostText.trim().ifEmpty { "127.0.0.1" },
+                                        torProxyPort = p,
+                                    )
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                        ) { Text("ОК") }
                     }
                 }
             }
@@ -430,6 +624,51 @@ fun SettingsScreen(
                         }
                     }
                 }
+
+                Spacer(Modifier.height(10.dp))
+                var customHexText by remember(settings.urlBarColorHex) { mutableStateOf(settings.urlBarColorHex) }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = customHexText,
+                        onValueChange = { customHexText = it.take(9) },
+                        label = { Text("Свой HEX цвет адресной строки", fontSize = 11.sp) },
+                        placeholder = { Text("#243447", fontSize = 12.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = {
+                            val clean = customHexText.trim()
+                            if (clean.matches(Regex("^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$"))) {
+                                onUpdateSettings { it.copy(urlBarColorHex = clean) }
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                    ) { Text("ОК") }
+                }
+            }
+
+            // 5.5 Password Manager & CSV Import Shortcut
+            SettingsCard(title = "Пароли и импорт CSV", icon = LittleChromeIcons.Key) {
+                Text(
+                    text = "Хранилище AES-256-GCM с автозаполнением, синхронизацией с ПК и импортом/экспортом CSV (Chrome, Firefox, Bitwarden).",
+                    color = colors.onSurfaceVariant,
+                    fontSize = 12.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onOpenVault,
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(LittleChromeIcons.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Открыть менеджер паролей (Импорт CSV)")
+                }
             }
 
             // 6. Privacy, Incognito Hardening & Delete All Data
@@ -440,6 +679,26 @@ fun SettingsScreen(
                     checked = settings.trackerBlockerEnabled,
                     onCheckedChange = { enabled ->
                         onUpdateSettings { it.copy(trackerBlockerEnabled = enabled) }
+                    },
+                )
+
+                Spacer(Modifier.height(8.dp))
+                SettingSwitchRow(
+                    title = "Режим «Только HTTPS» (HTTPS-Only)",
+                    subtitle = "Автоматически переключает сайты на защищённое соединение HTTPS",
+                    checked = settings.httpsOnlyMode,
+                    onCheckedChange = { enabled ->
+                        onUpdateSettings { it.copy(httpsOnlyMode = enabled) }
+                    },
+                )
+
+                Spacer(Modifier.height(8.dp))
+                SettingSwitchRow(
+                    title = "Отправлять запрос «Не отслеживать» (DNT)",
+                    subtitle = "Сообщает сайтам о запрете отслеживания вашей активности",
+                    checked = settings.doNotTrackEnabled,
+                    onCheckedChange = { enabled ->
+                        onUpdateSettings { it.copy(doNotTrackEnabled = enabled) }
                     },
                 )
 

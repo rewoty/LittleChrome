@@ -60,7 +60,7 @@ class LittleChromeApp : Application() {
         memoryMonitor = MemoryMonitor(this)
         vaultManager = VaultManager(this)
 
-        val geckoConfigFile = memoryMonitor.ensureGeckoConfigFile(settings.current.dnsProvider)
+        val geckoConfigFile = memoryMonitor.ensureGeckoConfigFile(settings.current)
 
         val cbSettings = ContentBlocking.Settings.Builder()
             .antiTracking(ContentBlocking.AntiTracking.STRICT)
@@ -105,9 +105,9 @@ class LittleChromeApp : Application() {
         }
     }
 
-    fun applyDnsRuntime(dnsProviderId: String) {
+    fun applyNetworkAndPrivacyRuntime(state: BrowserSettingsState) {
         if (!mainProcess || !::memoryMonitor.isInitialized) return
-        memoryMonitor.applyDnsRuntime(dnsProviderId)
+        memoryMonitor.applyNetworkAndPrivacyRuntime(state)
     }
 
     fun pushTranslatorConfig(autoTranslate: Boolean, targetLang: String) {

@@ -189,6 +189,7 @@ class TabManager(
             rawInput = input,
             searchEngine = effectiveSearch,
             isPrivate = active.isPrivate,
+            torOnionProxyEnabled = settings.current.torOnionProxyEnabled,
         )
         if (UrlHelper.isHomeUrl(targetUrl)) {
             goHome()

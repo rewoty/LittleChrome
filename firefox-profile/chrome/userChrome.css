@@ -210,6 +210,85 @@ label span.accesskey {
   display: none !important;
 }
 
+/* Кнопка удаления локальных виджетов («Закладки», «Вкладки», «Журнал», «Действия»), «Вернуть скрытые виджеты» и «Настройки» в адресной строке */
+.searchmode-switcher-panel-list .searchmode-switcher-local,
+.searchmode-switcher-panel-list .searchmode-switcher-panel-search-settings-button {
+  position: relative !important;
+  padding-inline-end: 30px !important;
+}
+
+.searchmode-switcher-panel-list .lc-local-mode-del {
+  position: absolute !important;
+  right: 8px !important;
+  top: 50% !important;
+  transform: translateY(-50%) !important;
+  width: 20px !important;
+  height: 20px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  border-radius: 50% !important;
+  font-size: 14px !important;
+  line-height: 1 !important;
+  color: currentColor !important;
+  opacity: 0.65 !important;
+  cursor: pointer !important;
+  z-index: 4 !important;
+}
+
+.searchmode-switcher-panel-list .lc-local-mode-del:hover {
+  opacity: 1 !important;
+  background-color: rgba(234, 67, 53, 0.22) !important;
+  color: #f28b82 !important;
+}
+
+.searchmode-switcher-panel-list .lc-local-mode-restore {
+  position: relative !important;
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  padding: 6px 32px 6px 12px !important;
+  font-size: 12px !important;
+  opacity: 0.8 !important;
+  cursor: pointer !important;
+  border-radius: 6px !important;
+}
+
+.searchmode-switcher-panel-list .lc-local-mode-restore:hover {
+  opacity: 1 !important;
+  background-color: var(--lc-btn-hover) !important;
+}
+
+/* Заменяем синюю иконку Firefox Developer на минималистичный логотип LittleChrome на новых/системных вкладках и в бейдже «LittleChrome» адресной строки */
+#identity-box[pageproxystate="valid"].chromeUI #identity-icon,
+#identity-box.chromeUI #identity-icon {
+  list-style-image: var(--lc-brand-icon-url, url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAM9SURBVFhH7ZdLiM9RFMfHY8YjJTZEyYJSRJMNycJCIlIjZae8d7KwligLUeQRRSgLpSykbJSUYqa8hgyllAVZeOT9mPno+59z/p3/+d+f/6Rs5Fu3+597z/e87rnn/qat7V8AMMLm3cDpuPbXEYzvZRA/gPlx748ADNPI6xHB+FYz/s3mh8Bo7bfSUUSJlB0ChtvaNOAj8BMYsFk4Z3IjGxS1ghsx7yfb7yYlvgYcCal3+O9dLpsDKMKFgDHANWBHSPMUOWT7HbY2FngF9NuIcCc2ZDtFmGJF3Q5cNfJ221tnhuYlTlcwGNMf/9ZYCCwCxldmIkR63BSIeBRYHxROsizsAy4AV4BbwItgOGbCfz9WJoDz0VYTgCVG8PR9tdkLbDYwHdgCTA28cca9bPKC5J0rnASeAJsarRosNTcqUqlINPcAExKnIZ12XN9N3p3Q/A64DzwHRkWOExcEQ9G4w9P5yBuN8eSErqTuvTKzVtVvTuTC/GLzqkbrg4r222aMPsP3Ppv8DCtcOaChI3oGvAQ+Ja7gAZ7K9uXAzSBUQj4aQUfS4Q6YHl1XOeicCNfdm+2LqGsmZFJee2tneQmYaVw33m7zQZONzSnifbYvUpWwG38NbNZVzFyH935gmXFyxhz9mStyKfV+AxR1Z5Kvpz2u2dwZ+CUMRJ6TdU1qm0HQI7huMuqSzV3MEDKw2HiloIQPmSvyPduMJHfmDTCxFHVEeKB2Gi8fq+vry1yRYguO8L/3mJyqvikLFr2PPuPkDHhHPZv5UrDUhPK5eR2I3BXkZUjPrEa9twOHjZcDEdyh1XXDgajz7Q0GI7Tm6+py9XYc+Hojzph8lXHpeKqumfk1hJcvn50QM6NOdxE4AByy51tfRUJ23uE6t2W7NViBKa23TbAUhVC1LlTt+boamDLdXMjhDs/SNak4Cof2pFRRaXhxlSAdGnqI5pqNyu8B/yhZEbyuimooiNxaAVcad4S7vFI928iKsiobJUjWz1yv4pqouyWCE3PCKyl46r2i47pf1bje7S18yMYd4ThUnBuBu0FxKzywf1Y8kN+nvQqxWq3hLAeOAXesPXuB6bFSKz9hR1f7bM86/qOEX9zfzzu7NyaRAAAAAElFTkSuQmCC")) !important;
+  -moz-image-region: auto !important;
+  width: 16px !important;
+  height: 16px !important;
+  border-radius: 3px !important;
+}
+
+:root[data-lc-theme="light"]:not([data-lc-custom-icon="true"]) #identity-box[pageproxystate="valid"].chromeUI #identity-icon,
+:root[data-lc-theme="light"]:not([data-lc-custom-icon="true"]) #identity-box.chromeUI #identity-icon {
+  filter: invert(1) !important;
+}
+
+.tabbrowser-tab .tab-icon-image[src^="chrome://branding/"],
+.tabbrowser-tab .tab-icon-image[src*="firefox-dev"],
+.tabbrowser-tab[image^="chrome://branding/"] .tab-icon-image,
+.tabbrowser-tab[label="Новая вкладка"] .tab-icon-image:not([src^="http"]):not([src^="data:image/"]),
+.tabbrowser-tab[label="New Tab"] .tab-icon-image:not([src^="http"]):not([src^="data:image/"]) {
+  content: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAM9SURBVFhH7ZdLiM9RFMfHY8YjJTZEyYJSRJMNycJCIlIjZae8d7KwligLUeQRRSgLpSykbJSUYqa8hgyllAVZeOT9mPno+59z/p3/+d+f/6Rs5Fu3+597z/e87rnn/qat7V8AMMLm3cDpuPbXEYzvZRA/gPlx748ADNPI6xHB+FYz/s3mh8Bo7bfSUUSJlB0ChtvaNOAj8BMYsFk4Z3IjGxS1ghsx7yfb7yYlvgYcCal3+O9dLpsDKMKFgDHANWBHSPMUOWT7HbY2FngF9NuIcCc2ZDtFmGJF3Q5cNfJ221tnhuYlTlcwGNMf/9ZYCCwCxldmIkR63BSIeBRYHxROsizsAy4AV4BbwItgOGbCfz9WJoDz0VYTgCVG8PR9tdkLbDYwHdgCTA28cca9bPKC5J0rnASeAJsarRosNTcqUqlINPcAExKnIZ12XN9N3p3Q/A64DzwHRkWOExcEQ9G4w9P5yBuN8eSErqTuvTKzVtVvTuTC/GLzqkbrg4r222aMPsP3Ppv8DCtcOaChI3oGvAQ+Ja7gAZ7K9uXAzSBUQj4aQUfS4Q6YHl1XOeicCNfdm+2LqGsmZFJee2tneQmYaVw33m7zQZONzSnifbYvUpWwG38NbNZVzFyH935gmXFyxhz9mStyKfV+AxR1Z5Kvpz2u2dwZ+CUMRJ6TdU1qm0HQI7huMuqSzV3MEDKw2HiloIQPmSvyPduMJHfmDTCxFHVEeKB2Gi8fq+vry1yRYguO8L/3mJyqvikLFr2PPuPkDHhHPZv5UrDUhPK5eR2I3BXkZUjPrEa9twOHjZcDEdyh1XXDgajz7Q0GI7Tm6+py9XYc+Hojzph8lXHpeKqumfk1hJcvn50QM6NOdxE4AByy51tfRUJ23uE6t2W7NViBKa23TbAUhVC1LlTt+boamDLdXMjhDs/SNak4Cof2pFRRaXhxlSAdGnqI5pqNyu8B/yhZEbyuimooiNxaAVcad4S7vFI928iKsiobJUjWz1yv4pqouyWCE3PCKyl46r2i47pf1bje7S18yMYd4ThUnBuBu0FxKzywf1Y8kN+nvQqxWq3hLAeOAXesPXuB6bFSKz9hR1f7bM86/qOEX9zfzzu7NyaRAAAAAElFTkSuQmCC") !important;
+  width: 16px !important;
+  height: 16px !important;
+}
+
+:root[data-lc-theme="light"] .tabbrowser-tab .tab-icon-image[src^="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0"],
+:root[data-lc-theme="light"] .tabbrowser-tab .tab-icon-image[src^="chrome://branding/"] {
+  filter: invert(1) !important;
+}
+
 /* ============================================================================
  * 1. Главное окно и панель заголовка (Titlebar / Tab Strip)
  * ============================================================================ */
@@ -569,8 +648,9 @@ label span.accesskey {
   background-color: #ea4335 !important;
 }
 
-/* Спящая (выгруженная) вкладка Memory Saver */
+/* Спящая / мягко-замороженная вкладка Memory Saver */
 .tabbrowser-tab[lc-sleeping="true"] .tab-icon-image,
+.tabbrowser-tab[lc-soft-frozen="true"] .tab-icon-image,
 .tabbrowser-tab[pending="true"] .tab-icon-image {
   opacity: 0.55 !important;
   outline: 1.5px dashed color-mix(in srgb, var(--lc-tab-inactive-text) 75%, transparent) !important;
@@ -579,120 +659,47 @@ label span.accesskey {
 }
 
 .tabbrowser-tab[lc-sleeping="true"] .tab-label,
+.tabbrowser-tab[lc-soft-frozen="true"] .tab-label,
 .tabbrowser-tab[pending="true"] .tab-label {
   opacity: 0.72 !important;
 }
 
-/* Кнопка Memory Saver («🍃 XXX МБ») со встроенным SVG-спиннером и полосой прогресса */
-@keyframes lc-spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-}
-
-@keyframes lc-progress {
-  0% { transform: translateX(-100%); }
-  100% { transform: translateX(220%); }
-}
-
-#lc-memory-saver-btn {
-  appearance: none !important;
-  -moz-appearance: none !important;
-  -webkit-app-region: no-drag !important;
-  -moz-window-dragging: no-drag !important;
-  user-select: none !important;
+/* Индикатор «Всегда активная вкладка» (не усыпляется по таймеру) */
+.tabbrowser-tab[lc-always-active="true"] .tab-icon-stack {
   position: relative !important;
-  overflow: hidden !important;
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  align-self: center !important;
-  gap: 6px !important;
-  height: 28px !important;
-  min-width: 84px !important;
-  padding: 0 11px !important;
-  margin-block: auto !important;
-  margin-inline: 4px 6px !important;
-  border-radius: 9999px !important;
-  border: 1px solid color-mix(in srgb, var(--lc-tab-text) 16%, transparent) !important;
-  background-color: var(--lc-urlbar-bg) !important;
-  color: var(--lc-tab-text) !important;
-  font-family: "Segoe UI", "Roboto", system-ui, sans-serif !important;
-  font-size: 11.5px !important;
-  font-weight: 500 !important;
-  line-height: 1 !important;
-  white-space: nowrap !important;
-  flex-shrink: 0 !important;
-  cursor: pointer !important;
-  transition: background-color 140ms ease, border-color 140ms ease, transform 80ms ease !important;
 }
 
-#lc-memory-saver-btn * {
-  -webkit-app-region: no-drag !important;
-  -moz-window-dragging: no-drag !important;
+.tabbrowser-tab[lc-always-active="true"] .tab-icon-stack::after {
+  content: "" !important;
+  position: absolute !important;
+  right: -2px !important;
+  bottom: -2px !important;
+  width: 6px !important;
+  height: 6px !important;
+  border-radius: 50% !important;
+  background-color: #34a853 !important;
+  box-shadow: 0 0 0 1.5px var(--lc-toolbar-bg) !important;
   pointer-events: none !important;
 }
 
-#lc-memory-saver-btn .lc-mem-icon {
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  width: 14px !important;
-  height: 14px !important;
-  font-size: 12px !important;
-  line-height: 1 !important;
-  flex-shrink: 0 !important;
-}
-
-#lc-memory-saver-btn .lc-spinner-svg {
-  display: none !important;
-  width: 14px !important;
-  height: 14px !important;
-  flex-shrink: 0 !important;
-  color: var(--lc-accent) !important;
-}
-
-#lc-memory-saver-btn:hover {
-  background-color: var(--lc-urlbar-hover-bg) !important;
-  border-color: var(--lc-accent) !important;
-}
-
-#lc-memory-saver-btn:active {
-  transform: scale(0.96) !important;
-}
-
-/* Активный индикатор загрузки (яркий SVG-спиннер + бегущая полоска снизу) во время очистки ОЗУ */
-#lc-memory-saver-btn[data-busy="true"] {
-  border-color: var(--lc-accent) !important;
-  background-color: color-mix(in srgb, var(--lc-accent) 18%, var(--lc-urlbar-bg)) !important;
-  color: var(--lc-accent) !important;
-  cursor: wait !important;
-}
-
-#lc-memory-saver-btn[data-busy="true"] .lc-mem-icon {
+/* Кнопка очистки памяти перенесена в меню «трёх точек» (#appMenu-lc-memory-button) */
+#lc-memory-saver-btn {
   display: none !important;
 }
 
-#lc-memory-saver-btn[data-busy="true"] .lc-spinner-svg {
-  display: block !important;
-  animation: lc-spin 700ms linear infinite !important;
+#appMenu-lc-memory-button {
+  -moz-context-properties: fill, fill-opacity !important;
+  fill: currentColor !important;
 }
 
-#lc-memory-saver-btn[data-busy="true"]::after {
-  content: "" !important;
-  position: absolute !important;
-  left: 0 !important;
-  bottom: 0 !important;
-  height: 2px !important;
-  width: 45% !important;
-  background-color: var(--lc-accent) !important;
-  border-radius: 9999px !important;
-  animation: lc-progress 900ms ease-in-out infinite !important;
+#appMenu-lc-memory-button[data-busy="true"] {
+  color: var(--lc-accent) !important;
+  font-weight: 600 !important;
 }
 
-#lc-memory-saver-btn[data-flash="true"] {
-  background-color: color-mix(in srgb, #34a853 22%, var(--lc-urlbar-bg)) !important;
-  border-color: #34a853 !important;
+#appMenu-lc-memory-button[data-flash="true"] {
   color: #34a853 !important;
+  font-weight: 600 !important;
 }
 
 /* ============================================================================
@@ -881,8 +888,15 @@ label span.accesskey {
  * 7. Меню, всплывающие панели и поиск (Ctrl+F)
  * ============================================================================ */
 menupopup,
-panel {
+panel:not(#autoscroller) {
   --panel-border-radius: 12px !important;
+}
+
+#autoscroller {
+  --panel-border-radius: 50% !important;
+  --panel-padding: 0px !important;
+  border-radius: 50% !important;
+  pointer-events: none !important;
 }
 
 .panel-arrowcontent,

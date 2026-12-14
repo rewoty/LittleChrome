@@ -345,6 +345,56 @@ class VaultManager(context: Context) : Autocomplete.StorageDelegate {
         Result.success(Unit)
     }
 
+    /**
+     * Imports passwords from a Chrome / Firefox / Bitwarden / LittleChrome CSV file,
+     * deduplicating existing `(url, username, password)` entries, encrypting locally
+     * and syncing with desktop `vault-server` if configured.
+     */
+    suspend fun importCsv(csvText: String): Result<Int> = withContext(Dispatchers.IO) {
+        val key = encryptionKey
+            ?: return@withContext Result.failure(IllegalStateException("Сначала разблокируйте хранилище"))
+        val parsed = try {
+            VaultCsv.parseChromePasswordsCsv(csvText)
+        } catch (e: Exception) {
+            return@withContext Result.failure(e)
+        }
+        if (parsed.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("В CSV-файле не найдено ни одного пароля"))
+        }
+
+        val existingKeys = activeItems().mapTo(HashSet()) { item ->
+            "${item.url.trim().lowercase()}|${item.username.trim().lowercase()}|${item.password}"
+        }
+        val list = currentVault.items.toMutableList()
+        var added = 0
+        for (entry in parsed) {
+            val sig = "${entry.url.trim().lowercase()}|${entry.username.trim().lowercase()}|${entry.password}"
+            if (existingKeys.add(sig)) {
+                list.add(entry)
+                added++
+            }
+        }
+
+        if (added > 0) {
+            currentVault = currentVault.copy(items = list)
+            persistLocal(_state.value.email, key)
+            pushToServerIfConfigured(key)
+        }
+        val skipped = parsed.size - added
+        val msg = if (skipped > 0) {
+            "Импортировано паролей из CSV: $added (дубликатов пропущено: $skipped)"
+        } else {
+            "Импортировано паролей из CSV: $added"
+        }
+        _state.value = _state.value.copy(
+            items = activeItems(),
+            statusMessage = msg,
+        )
+        Result.success(added)
+    }
+
+    fun exportCsv(): String = VaultCsv.exportChromePasswordsCsv(activeItems())
+
     // ==================== GeckoView Autocomplete.StorageDelegate ====================
 
     override fun onLoginFetch(domain: String): GeckoResult<Array<Autocomplete.LoginEntry>> {

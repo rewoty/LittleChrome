@@ -3,6 +3,7 @@ members = [
     "engine",
     "vault-server",
     "launcher",
+    "installer",
 ]
 exclude = [
     "android-core",

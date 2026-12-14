@@ -163,8 +163,15 @@ class MainActivity : ComponentActivity() {
                 if (next.themeMode != prev.themeMode) {
                     app.applyThemeRuntime(next.themeMode)
                 }
-                if (next.dnsProvider != prev.dnsProvider) {
-                    app.applyDnsRuntime(next.dnsProvider)
+                if (next.dnsProvider != prev.dnsProvider ||
+                    next.customDohUri != prev.customDohUri ||
+                    next.torOnionProxyEnabled != prev.torOnionProxyEnabled ||
+                    next.torProxyHost != prev.torProxyHost ||
+                    next.torProxyPort != prev.torProxyPort ||
+                    next.httpsOnlyMode != prev.httpsOnlyMode ||
+                    next.doNotTrackEnabled != prev.doNotTrackEnabled
+                ) {
+                    app.applyNetworkAndPrivacyRuntime(next)
                 }
                 if (next.autoTranslateEnabled != prev.autoTranslateEnabled ||
                     next.translateTargetLang != prev.translateTargetLang
@@ -232,11 +239,21 @@ class MainActivity : ComponentActivity() {
                     autoCleanNextAtMs = 0L
                     return@LaunchedEffect
                 }
-                val intervalMs = settings.autoCleanIntervalSeconds.coerceIn(10, 86400) * 1_000L
+                val intervalMs = settings.autoCleanIntervalSeconds.coerceIn(5, 86400) * 1_000L
                 while (isActive) {
                     autoCleanNextAtMs = System.currentTimeMillis() + intervalMs
                     delay(intervalMs)
                     triggerMemoryClean(isAuto = true)
+                }
+            }
+
+            // Background tab sleep timer matching Windows `littlechrome.memorySaver.idleMinutes`
+            LaunchedEffect(settings.autoHibernateBackgroundTabs, settings.tabSleepIdleMinutes) {
+                if (!settings.autoHibernateBackgroundTabs) return@LaunchedEffect
+                val sleepMs = settings.tabSleepIdleMinutes.coerceIn(1, 60) * 60_000L
+                while (isActive) {
+                    delay(sleepMs)
+                    app.tabManager.hibernateInactiveTabs()
                 }
             }
 
@@ -280,7 +297,12 @@ class MainActivity : ComponentActivity() {
                                 app.tabManager.selectTab(id)
                                 activeScreenState.value = ActiveScreen.BROWSER
                             },
-                            onCloseTab = { id -> app.tabManager.closeTab(id) },
+                            onCloseTab = { id ->
+                                app.tabManager.closeTab(id)
+                                if (settings.autoCleanOnTabClose) {
+                                    triggerMemoryClean(isAuto = true)
+                                }
+                            },
                             onHibernateTab = { id ->
                                 app.tabManager.hibernateTab(id)
                                 scope.launch {
@@ -320,6 +342,7 @@ class MainActivity : ComponentActivity() {
                                     snackbarHostState.showSnackbar("Все данные браузера удалены")
                                 }
                             },
+                            onOpenVault = { activeScreenState.value = ActiveScreen.VAULT },
                             onBack = { activeScreenState.value = ActiveScreen.BROWSER },
                         )
                     }
@@ -536,39 +559,41 @@ private fun BrowserMainScreen(
                         }
                     }
 
-                    Spacer(Modifier.width(6.dp))
+                    if (settings.showMemoryPillInToolbar) {
+                        Spacer(Modifier.width(6.dp))
 
-                    // Live RAM pill with spinning indicator
-                    Row(
-                        modifier = Modifier
-                            .height(34.dp)
-                            .clip(RoundedCornerShape(17.dp))
-                            .background(colors.surfaceVariant)
-                            .clickable(enabled = !isCleaningMemory) { onCleanMemory() }
-                            .padding(horizontal = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (isCleaningMemory) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 2.dp,
-                                color = colors.secondary,
-                            )
-                        } else {
-                            Icon(
-                                imageVector = LittleChromeIcons.Eco,
-                                contentDescription = "Очистить ОЗУ",
-                                tint = colors.secondary,
-                                modifier = Modifier.size(14.dp),
+                        // Live RAM pill with spinning indicator (optional; also available in 3-dot menu)
+                        Row(
+                            modifier = Modifier
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(17.dp))
+                                .background(colors.surfaceVariant)
+                                .clickable(enabled = !isCleaningMemory) { onCleanMemory() }
+                                .padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (isCleaningMemory) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.secondary,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = LittleChromeIcons.Eco,
+                                    contentDescription = "Очистить ОЗУ",
+                                    tint = colors.secondary,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "${memorySnapshot.displayMb}",
+                                color = colors.onSurface,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
                             )
                         }
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = "${memorySnapshot.displayMb}",
-                            color = colors.onSurface,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
                     }
 
                     Spacer(Modifier.width(6.dp))
@@ -663,6 +688,20 @@ private fun BrowserMainScreen(
                                 onClick = {
                                     menuExpanded = false
                                     onNewTab(true)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (isCleaningMemory) "Очистка памяти…"
+                                        else "Очистить память · ${memorySnapshot.displayMb} МБ"
+                                    )
+                                },
+                                leadingIcon = { Icon(LittleChromeIcons.Broom, contentDescription = null) },
+                                enabled = !isCleaningMemory,
+                                onClick = {
+                                    menuExpanded = false
+                                    onCleanMemory()
                                 },
                             )
                             if (!isHome) {

@@ -13,6 +13,8 @@ data/
 # ============================================================================
 target/
 bin/
+runtime/
+vendor-dl/
 LittleChrome.lnk
 .cargo/config.toml
 

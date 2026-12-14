@@ -38,6 +38,6 @@ pub use governor::{
 };
 #[cfg(windows)]
 pub use metrics::{
-    read_current_process_memory, read_process_memory, ProcessMemoryCountersEx2,
-    ProcessMemoryMetrics,
+    read_current_process_memory, read_process_cpu_time_100ns, read_process_memory,
+    ProcessMemoryCountersEx2, ProcessMemoryMetrics,
 };

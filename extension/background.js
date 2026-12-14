@@ -16,11 +16,108 @@ const state = {
   recentUsernames: new Map(), // origin -> { username, ts } (для 2-шагового входа)
 };
 
+async function persistLocalSession() {
+  if (!state.encryptionKey || !state.token || !state.email) return;
+  try {
+    const keyB64 = await VaultCrypto.exportKeyBase64(state.encryptionKey);
+    await browser.storage.local.set({
+      serverUrl: state.serverUrl,
+      email: state.email,
+      token: state.token,
+      savedKeyB64: keyB64,
+    });
+    await fetch(`${state.serverUrl}/api/auth/local-session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: state.email,
+        token: state.token,
+        key_b64: keyB64,
+        server_url: state.serverUrl,
+      }),
+    }).catch(() => {});
+  } catch {}
+}
+
+async function clearPersistedLocalSession() {
+  await browser.storage.local.remove(["savedKeyB64"]).catch(() => {});
+  await fetch(`${state.serverUrl}/api/auth/local-session`, {
+    method: "DELETE",
+  }).catch(() => {});
+}
+
+async function ensureDefaultLocalVaultIfEmpty() {
+  try {
+    const resp = await fetch(`${state.serverUrl}/api/auth/has-users`, { cache: "no-store" });
+    if (!resp.ok) return false;
+    const data = await resp.json().catch(() => ({}));
+    if (data.has_users) return false;
+
+    const autoEmail = "local@littlechrome.local";
+    const autoPass = VaultCrypto.generatePassword(32);
+    const res = await handleLogin({
+      email: autoEmail,
+      password: autoPass,
+      serverUrl: state.serverUrl,
+      isRegister: true,
+    });
+    return Boolean(res && res.ok);
+  } catch {
+    return false;
+  }
+}
+
 async function initStorage() {
-  const saved = await browser.storage.local.get(["serverUrl", "email", "token"]);
+  const saved = await browser.storage.local.get(["serverUrl", "email", "token", "savedKeyB64"]);
   if (saved.serverUrl) state.serverUrl = saved.serverUrl.replace(/\/+$/, "");
   if (saved.email) state.email = saved.email;
   if (saved.token) state.token = saved.token;
+
+  let restored = false;
+  if (saved.savedKeyB64 && state.token && state.email) {
+    try {
+      state.encryptionKey = await VaultCrypto.importKeyBase64(saved.savedKeyB64);
+      await pullVault();
+      startVaultSyncInterval();
+      restored = true;
+    } catch {
+      state.encryptionKey = null;
+    }
+  }
+
+  // Если Firefox сбросил временное storage.local при перезапуске — восстанавливаем DPAPI-сессию из vault-server!
+  if (!restored) {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        const resp = await fetch(`${state.serverUrl}/api/auth/local-session`, { cache: "no-store" });
+        if (resp.ok) {
+          const data = await resp.json().catch(() => ({}));
+          if (data && data.active && data.token && data.email && data.key_b64) {
+            if (data.server_url) state.serverUrl = data.server_url.replace(/\/+$/, "");
+            state.email = data.email;
+            state.token = data.token;
+            state.encryptionKey = await VaultCrypto.importKeyBase64(data.key_b64);
+            await browser.storage.local.set({
+              serverUrl: state.serverUrl,
+              email: state.email,
+              token: state.token,
+              savedKeyB64: data.key_b64,
+            }).catch(() => {});
+            await pullVault();
+            startVaultSyncInterval();
+            restored = true;
+          }
+          break;
+        }
+      } catch {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    }
+  }
+
+  if (!restored) {
+    await ensureDefaultLocalVaultIfEmpty();
+  }
   updateAllTabBadges();
 }
 
@@ -183,6 +280,7 @@ async function handleLogin({ email, password, serverUrl, isRegister }) {
       email: state.email,
       token: state.token,
     });
+    await persistLocalSession();
     startVaultSyncInterval();
     updateAllTabBadges();
     return { ok: true, status: getPublicStatus() };
@@ -382,11 +480,14 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       return handleLogin({ ...msg, isRegister: true });
 
     case "LOCK":
-      state.encryptionKey = null;
-      state.vault = { schema: 1, items: [], neverSave: [] };
-      stopVaultSyncInterval();
-      updateAllTabBadges();
-      return Promise.resolve({ ok: true, status: getPublicStatus() });
+      return (async () => {
+        state.encryptionKey = null;
+        state.vault = { schema: 1, items: [], neverSave: [] };
+        stopVaultSyncInterval();
+        await clearPersistedLocalSession();
+        updateAllTabBadges();
+        return { ok: true, status: getPublicStatus() };
+      })();
 
     case "LOGOUT":
       return (async () => {
@@ -397,7 +498,8 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         state.encryptionKey = null;
         state.vault = { schema: 1, items: [], neverSave: [] };
         stopVaultSyncInterval();
-        await browser.storage.local.remove(["token", "cachedVault"]);
+        await clearPersistedLocalSession();
+        await browser.storage.local.remove(["token", "cachedVault", "savedKeyB64"]);
         updateAllTabBadges();
         return { ok: true, status: getPublicStatus() };
       })();
@@ -553,8 +655,8 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   }
 });
 
-// ==================== БЫСТРЫЙ ПЕРЕВОДЧИК СТРАНИЦ (GOOGLE-SPEED BATCH + LRU) ====================
-const TRANSLATE_CACHE_MAX = 4000;
+// ==================== БЫСТРЫЙ ПОЛНОСТРАНИЧНЫЙ ПЕРЕВОДЧИК (POST BATCH + LRU + RETRY) ====================
+const TRANSLATE_CACHE_MAX = 6000;
 const translateCache = new Map();
 const translateConfig = { autoTranslate: true, targetLang: "ru" };
 
@@ -585,9 +687,49 @@ function tCacheSet(key, val) {
   translateCache.set(key, val);
 }
 
+function parseClients5Response(data, expectedLen) {
+  if (!Array.isArray(data)) return null;
+  // Когда в батче 1 элемент и sl=auto, clients5 может вернуть ["Перевод", "en"] или [["Перевод", "en"]]
+  if (expectedLen === 1) {
+    if (typeof data[0] === "string") return [data[0]];
+    if (Array.isArray(data[0]) && typeof data[0][0] === "string") return [data[0][0]];
+    return null;
+  }
+  const out = new Array(expectedLen).fill(null);
+  for (let j = 0; j < expectedLen; j++) {
+    const entry = data[j];
+    if (Array.isArray(entry) && typeof entry[0] === "string") {
+      out[j] = entry[0];
+    } else if (typeof entry === "string") {
+      out[j] = entry;
+    }
+  }
+  return out;
+}
+
+async function fetchTranslateChunk(chunk, tl) {
+  const params = new URLSearchParams();
+  for (const item of chunk) params.append("q", item.text);
+  const url = `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${encodeURIComponent(tl)}`;
+  try {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded; charset=utf-8" },
+      body: params.toString(),
+      credentials: "omit",
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      const parsed = parseClients5Response(data, chunk.length);
+      if (parsed) return parsed;
+    }
+  } catch {}
+  return null;
+}
+
 async function translateBatchFast(texts, targetLang) {
   const tl = targetLang || "ru";
-  const result = new Array(texts.length);
+  const result = new Array(texts.length).fill(null);
   const miss = [];
   for (let i = 0; i < texts.length; i++) {
     const hit = tCacheGet(`${tl}|${texts[i]}`);
@@ -596,13 +738,17 @@ async function translateBatchFast(texts, targetLang) {
   }
   if (!miss.length) return result;
 
+  // POST не ограничен длиной GET-URL (нет HTTP 414) — пакуем до 25 сегментов / 2400 символов
   const chunks = [];
   let cur = [], curLen = 0;
   for (const item of miss) {
-    if (cur.length >= 28 || (cur.length > 0 && curLen + item.text.length > 1800)) {
-      chunks.push(cur); cur = []; curLen = 0;
+    if (cur.length >= 25 || (cur.length > 0 && curLen + item.text.length > 2400)) {
+      chunks.push(cur);
+      cur = [];
+      curLen = 0;
     }
-    cur.push(item); curLen += item.text.length;
+    cur.push(item);
+    curLen += item.text.length;
   }
   if (cur.length) chunks.push(cur);
 
@@ -610,36 +756,35 @@ async function translateBatchFast(texts, targetLang) {
   async function worker() {
     while (cursor < chunks.length) {
       const chunk = chunks[cursor++];
-      const params = new URLSearchParams();
-      params.set("client", "dict-chrome-ex");
-      params.set("sl", "auto");
-      params.set("tl", tl);
-      for (const item of chunk) params.append("q", item.text);
-      try {
-        const resp = await fetch(`https://clients5.google.com/translate_a/t?${params.toString()}`, {
-          method: "GET",
-          credentials: "omit",
-        });
-        if (!resp.ok) continue;
-        const data = await resp.json();
-        if (Array.isArray(data)) {
-          for (let j = 0; j < chunk.length; j++) {
-            const entry = data[j];
-            const tr = Array.isArray(entry) ? entry[0] : (typeof entry === "string" ? entry : null);
-            if (tr) {
-              result[chunk[j].idx] = tr;
-              tCacheSet(`${tl}|${chunk[j].text}`, tr);
-            }
+      let parsed = await fetchTranslateChunk(chunk, tl);
+      if (!parsed && chunk.length > 1) {
+        // Повторная попытка с разбиением пополам, если отдельный чанк получил временный сбой/429
+        await new Promise((r) => setTimeout(r, 220));
+        const mid = Math.ceil(chunk.length / 2);
+        const left = await fetchTranslateChunk(chunk.slice(0, mid), tl);
+        const right = await fetchTranslateChunk(chunk.slice(mid), tl);
+        parsed = [
+          ...(left || new Array(mid).fill(null)),
+          ...(right || new Array(chunk.length - mid).fill(null)),
+        ];
+      } else if (!parsed) {
+        await new Promise((r) => setTimeout(r, 220));
+        parsed = await fetchTranslateChunk(chunk, tl);
+      }
+      if (parsed) {
+        for (let j = 0; j < chunk.length; j++) {
+          const tr = parsed[j];
+          if (typeof tr === "string" && tr.length > 0) {
+            result[chunk[j].idx] = tr;
+            tCacheSet(`${tl}|${chunk[j].text}`, tr);
           }
         }
-      } catch {}
+      }
     }
   }
+
   const lanes = Math.min(4, chunks.length);
   await Promise.all(Array.from({ length: lanes }, () => worker()));
-  for (let i = 0; i < result.length; i++) {
-    if (result[i] === undefined) result[i] = texts[i];
-  }
   return result;
 }
 
@@ -665,5 +810,120 @@ function stopVaultSyncInterval() {
   }
 }
 
+// Мост команд от меню «трёх точек» LittleChrome (кнопка «Перевести страницу») — 0% CPU long-poll
+async function startCommandSyncLoop() {
+  let seq = 0;
+  try {
+    const initResp = await fetch(`${state.serverUrl}/api/system/command/wait`, { cache: "no-store" });
+    if (initResp.ok) {
+      const initCmd = await initResp.json().catch(() => null);
+      if (initCmd && typeof initCmd.seq === "number") seq = initCmd.seq;
+    }
+  } catch {}
+  while (true) {
+    try {
+      const resp = await fetch(`${state.serverUrl}/api/system/command/wait?seq=${seq}`, { cache: "no-store" });
+      if (resp.ok) {
+        const cmd = await resp.json().catch(() => null);
+        if (cmd && typeof cmd.seq === "number" && cmd.seq > seq) {
+          seq = cmd.seq;
+          if (cmd.action === "translate_active_tab") {
+            const tabs = await browser.tabs.query({ active: true, currentWindow: true });
+            if (tabs[0] && tabs[0].id != null) {
+              await browser.tabs.sendMessage(tabs[0].id, {
+                type: "LC_TRANSLATE_NOW",
+                targetLang: cmd.arg || translateConfig.targetLang || "ru",
+              }).catch(() => {});
+            }
+          }
+        }
+      } else {
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    } catch {
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+}
+
 initStorage();
+startCommandSyncLoop();
 LiteBlocker.init();
+
+// ==================== ПОДДЕРЖКА .ONION САЙТОВ ЧЕРЕЗ TOR SOCKS5 (proxyDNS: true) ====================
+const torProxyState = {
+  port: 9150,
+  ready: false,
+  lastCheckAt: 0,
+  ensurePromise: null,
+};
+
+async function ensureTorSocksReady() {
+  const now = Date.now();
+  if (torProxyState.ready && now - torProxyState.lastCheckAt < 15000) {
+    return torProxyState.port;
+  }
+  if (torProxyState.ensurePromise) {
+    return torProxyState.ensurePromise;
+  }
+  torProxyState.ensurePromise = (async () => {
+    try {
+      const resp = await fetch(`${state.serverUrl}/api/system/tor/ensure`, {
+        method: "POST",
+        cache: "no-store",
+      });
+      if (resp.ok) {
+        const st = await resp.json().catch(() => null);
+        if (st && st.port) torProxyState.port = Number(st.port) || 9150;
+        if (st && st.ready) {
+          torProxyState.ready = true;
+          torProxyState.lastCheckAt = Date.now();
+          return torProxyState.port;
+        }
+        // Если Tor только стартует — ждём до 22с готовности цепочки Tor, чтобы .onion открылся с первой попытки
+        if (st && st.running) {
+          for (let i = 0; i < 44; i++) {
+            await new Promise((r) => setTimeout(r, 500));
+            const pr = await fetch(`${state.serverUrl}/api/system/tor/status`, { cache: "no-store" });
+            if (pr.ok) {
+              const cur = await pr.json().catch(() => null);
+              if (cur && cur.port) torProxyState.port = Number(cur.port) || 9150;
+              if (cur && cur.ready) {
+                torProxyState.ready = true;
+                torProxyState.lastCheckAt = Date.now();
+                return torProxyState.port;
+              }
+              if (cur && !cur.running) break;
+            }
+          }
+        }
+      }
+    } catch {}
+    torProxyState.lastCheckAt = Date.now();
+    return torProxyState.port;
+  })().finally(() => {
+    torProxyState.ensurePromise = null;
+  });
+  return torProxyState.ensurePromise;
+}
+
+if (typeof browser !== "undefined" && browser.proxy && browser.proxy.onRequest) {
+  browser.proxy.onRequest.addListener(
+    async (requestInfo) => {
+      try {
+        const u = new URL(requestInfo.url);
+        if (u.hostname && u.hostname.toLowerCase().endsWith(".onion")) {
+          const port = await ensureTorSocksReady();
+          return {
+            type: "socks",
+            host: "127.0.0.1",
+            port,
+            proxyDNS: true,
+          };
+        }
+      } catch {}
+      return { type: "direct" };
+    },
+    { urls: ["<all_urls>"] }
+  );
+}

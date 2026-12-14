@@ -1,4 +1,4 @@
-name: Publish Windows Release (Portable ZIP)
+name: Publish Windows Release (Self-Contained ZIP + Installer)
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.1.3)"
+        description: "Release tag (e.g. v1.2.0)"
         required: true
-        default: "v1.1.3"
+        default: "v1.2.0"
         type: string
 
 permissions:
@@ -18,7 +18,7 @@ permissions:
 jobs:
   release-windows:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     steps:
       - name: Checkout clean repository (zero personal data)
@@ -27,31 +27,74 @@ jobs:
       - name: Set up Rust stable (MSVC x86_64)
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Run Cargo workspace tests
+      - name: Run Cargo workspace tests (engine + vault-server + launcher + installer)
         run: cargo test --workspace
 
       - name: Build Windows release binaries
         run: cargo build --workspace --release
 
-      - name: Verify LittleChrome PE metadata (Task Manager name)
+      - name: Verify LittleChrome & Setup PE metadata
         shell: pwsh
         run: |
           $exe = Get-Item "target\release\littlechrome.exe"
-          $fd = $exe.VersionInfo.FileDescription
-          $pn = $exe.VersionInfo.ProductName
-          Write-Host "littlechrome.exe: $($exe.Length) bytes | FileDescription='$fd' | ProductName='$pn'"
-          if ($fd -ne "LittleChrome") {
-            throw "Expected FileDescription='LittleChrome', got '$fd'"
+          $setup = Get-Item "target\release\littlechrome-setup.exe"
+          Write-Host "littlechrome.exe: $($exe.Length) bytes | FileDescription='$($exe.VersionInfo.FileDescription)'"
+          Write-Host "littlechrome-setup.exe: $($setup.Length) bytes | FileDescription='$($setup.VersionInfo.FileDescription)'"
+          if ($exe.VersionInfo.FileDescription -ne "LittleChrome") {
+            throw "Expected FileDescription='LittleChrome', got '$($exe.VersionInfo.FileDescription)'"
           }
 
-      - name: Assemble clean portable Windows package & verify zero personal data
+      - name: Download & extract official signed Gecko engine (Widevine DRM intact) + Tor Expert Bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "vendor-dl\gecko", "vendor-dl\tor" -Force | Out-Null
+
+          # 1. Official Mozilla Firefox Win64 installer (unmodified signed core/ for Widevine DRM!)
+          $ffUrl = "https://download.mozilla.org/?product=firefox-latest-ssl&os=win64&lang=ru"
+          $ffInst = "vendor-dl\firefox-installer.exe"
+          Write-Host "Downloading official Mozilla Gecko runtime..."
+          Invoke-WebRequest -Uri $ffUrl -OutFile $ffInst -UseBasicParsing
+          7z x $ffInst "-ovendor-dl\gecko" -y | Out-Null
+          $coreDir = "vendor-dl\gecko\core"
+          if (-not (Test-Path "$coreDir\firefox.exe")) {
+            throw "Failed to extract official Gecko core/firefox.exe"
+          }
+          $sig = Get-AuthenticodeSignature "$coreDir\firefox.exe"
+          Write-Host "Gecko firefox.exe Authenticode: $($sig.Status)"
+          if ($sig.Status -ne "Valid") {
+            throw "Gecko Authenticode signature must be Valid for Widevine DRM!"
+          }
+          if (-not (Test-Path "$coreDir\firefox.exe.sig")) {
+            Write-Warning "firefox.exe.sig not present in archive (checking xul.dll.sig)"
+          }
+
+          # 2. Official Tor Expert Bundle Win64 (for native .onion support — 0 MB RAM until .onion is opened)
+          try {
+            $page = (Invoke-WebRequest -Uri "https://www.torproject.org/download/tor/" -UseBasicParsing).Content
+            $m = [regex]::Match($page, 'https://archive\.torproject\.org/tor-package-archive/torbrowser/[^"''\s]+/tor-expert-bundle-windows-x86_64-[^"''\s]+\.tar\.gz')
+            if ($m.Success) {
+              $torUrl = $m.Value
+              Write-Host "Downloading Tor Expert Bundle: $torUrl"
+              Invoke-WebRequest -Uri $torUrl -OutFile "vendor-dl\tor-bundle.tar.gz" -UseBasicParsing
+              tar.exe -xzf "vendor-dl\tor-bundle.tar.gz" -C "vendor-dl\tor"
+              if (Test-Path "vendor-dl\tor\tor\tor.exe") {
+                Write-Host "Tor binary extracted successfully!"
+              }
+            } else {
+              Write-Warning "Could not locate Tor Expert Bundle URL on torproject.org"
+            }
+          } catch {
+            Write-Warning "Optional Tor Expert Bundle download skipped: $_"
+          }
+
+      - name: Assemble self-contained ZIP + self-extracting Installer & verify zero personal data
         shell: pwsh
         run: |
           $stage = Join-Path $PWD "dist-windows\LittleChrome"
           if (Test-Path "dist-windows") { Remove-Item "dist-windows" -Recurse -Force }
-          New-Item -ItemType Directory -Path "$stage\bin", "$stage\assets" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$stage\bin", "$stage\assets", "$stage\runtime" -Force | Out-Null
 
-          # 1. Freshly compiled binaries (LittleChrome.exe at root for 1-click launch!)
+          # 1. Freshly compiled binaries
           Copy-Item "target\release\littlechrome.exe" "$stage\LittleChrome.exe" -Force
           Copy-Item "target\release\vault-server.exe" "$stage\bin\vault-server.exe" -Force
 
@@ -61,7 +104,25 @@ jobs:
           Copy-Item "extension" "$stage\extension" -Recurse -Force
           Copy-Item "README.md" "$stage\README.md" -Force
 
-          # 3. Strict privacy audit: fail build if ANY personal/runtime file somehow exists
+          # 3. Bundled unmodified signed Gecko engine (so users never need to download Firefox separately!)
+          $skipNames = @("uninstall", "install.log", "installation_telemetry.json", "updater.exe", "updater.ini", "update-settings.ini", "maintenanceservice.exe", "maintenanceservice_installer.exe", "defaultagent.exe", "default-browser-agent.exe", "defaultagent_localized.ini", "pingsender.exe", "crashreporter.exe")
+          Get-ChildItem "vendor-dl\gecko\core" -Force | Where-Object { $skipNames -notcontains $_.Name.ToLowerInvariant() } | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path "$stage\runtime" $_.Name) -Recurse -Force
+          }
+          if (Test-Path "firefox-profile\policies.json") {
+            New-Item -ItemType Directory -Path "$stage\runtime\distribution" -Force | Out-Null
+            Copy-Item "firefox-profile\policies.json" "$stage\runtime\distribution\policies.json" -Force
+          }
+
+          # 4. Bundled Tor Expert Bundle (if downloaded)
+          if (Test-Path "vendor-dl\tor\tor\tor.exe") {
+            New-Item -ItemType Directory -Path "$stage\runtime\tor" -Force | Out-Null
+            Copy-Item "vendor-dl\tor\tor\*" "$stage\runtime\tor\" -Recurse -Force
+            if (Test-Path "vendor-dl\tor\data\geoip") { Copy-Item "vendor-dl\tor\data\geoip" "$stage\runtime\tor\" -Force }
+            if (Test-Path "vendor-dl\tor\data\geoip6") { Copy-Item "vendor-dl\tor\data\geoip6" "$stage\runtime\tor\" -Force }
+          }
+
+          # 5. Strict privacy audit & Authenticode verification
           $forbidden = Get-ChildItem $stage -Recurse -Force | Where-Object {
             $_.Name -match '\.(db|db-shm|db-wal|sqlite|log|p12|pfx|keystore|jks|pem|lnk|old)$' -or
             $_.FullName -match '\\data(\\|$)|vault_session|theme\.json|logins\.|cookies\.|places\.sqlite'
@@ -70,32 +131,63 @@ jobs:
             $forbidden | Select-Object FullName | Format-Table
             throw "Privacy audit failed: forbidden personal/runtime file detected in package!"
           }
+          $sig = Get-AuthenticodeSignature "$stage\runtime\firefox.exe"
+          if ($sig.Status -ne "Valid") {
+            throw "Bundled runtime\firefox.exe Authenticode verification failed!"
+          }
 
-          Write-Host "Privacy audit passed: 0 personal files. Packaged files:"
-          Get-ChildItem $stage -Recurse -File | Select-Object FullName, Length | Format-Table -AutoSize
-
+          # 6. Create self-contained portable ZIP
           $zipPath = Join-Path $PWD "dist-windows\LittleChrome-windows-x64.zip"
-          Compress-Archive -Path $stage -DestinationPath $zipPath -CompressionLevel Optimal
-          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          Write-Host "Archive: $zipPath ($( (Get-Item $zipPath).Length ) bytes)"
-          Write-Host "SHA-256: $hash"
-          "WIN_SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Push-Location "dist-windows"
+          tar.exe -a -cf $zipPath "LittleChrome"
+          Pop-Location
+          if (-not (Test-Path $zipPath)) {
+            Compress-Archive -Path $stage -DestinationPath $zipPath -CompressionLevel Optimal
+          }
 
-      - name: Upload Windows portable ZIP artifact
+          # 7. Create self-extracting system installer (LittleChrome-Setup-x64.exe)
+          $setupOut = Join-Path $PWD "dist-windows\LittleChrome-Setup-x64.exe"
+          $stubBytes = [System.IO.File]::ReadAllBytes((Resolve-Path "target\release\littlechrome-setup.exe").Path)
+          $offset = [uint64]$stubBytes.Length
+          $magic = [System.Text.Encoding]::ASCII.GetBytes("LCSETUP1")
+          $offsetBytes = [System.BitConverter]::GetBytes($offset)
+          $outStream = [System.IO.File]::Create($setupOut)
+          try {
+            $outStream.Write($stubBytes, 0, $stubBytes.Length)
+            $zipStream = [System.IO.File]::OpenRead($zipPath)
+            try { $zipStream.CopyTo($outStream) } finally { $zipStream.Dispose() }
+            $outStream.Write($magic, 0, $magic.Length)
+            $outStream.Write($offsetBytes, 0, $offsetBytes.Length)
+          } finally {
+            $outStream.Dispose()
+          }
+
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupHash = (Get-FileHash $setupOut -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "ZIP  : $zipPath ($([math]::Round((Get-Item $zipPath).Length / 1MB, 1)) MB) | SHA-256: $zipHash"
+          Write-Host "SETUP: $setupOut ($([math]::Round((Get-Item $setupOut).Length / 1MB, 1)) MB) | SHA-256: $setupHash"
+          "WIN_ZIP_SHA256=$zipHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "WIN_SETUP_SHA256=$setupHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Upload Windows ZIP & Installer artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: LittleChrome-Windows-x64-Portable
-          path: dist-windows/LittleChrome-windows-x64.zip
+          name: LittleChrome-Windows-x64
+          path: |
+            dist-windows/LittleChrome-windows-x64.zip
+            dist-windows/LittleChrome-Setup-x64.exe
           retention-days: 30
 
-      - name: Attach Windows portable ZIP to GitHub Release
+      - name: Attach Windows ZIP & Installer to GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           $zip = "dist-windows\LittleChrome-windows-x64.zip"
-          $winSha = $env:WIN_SHA256
+          $setup = "dist-windows\LittleChrome-Setup-x64.exe"
+          $zipSha = $env:WIN_ZIP_SHA256
+          $setupSha = $env:WIN_SETUP_SHA256
 
           $exists = $true
           try {
@@ -109,28 +201,21 @@ jobs:
           $winSection = @(
             "## LittleChrome для Windows x64 ($tag)"
             ""
-            "Портативная чистая сборка (без личных данных, профиля, паролей и истории)."
+            "Полностью автономная сборка со встроенным подписанным движком Gecko + Tor (без личных данных)."
             ""
-            "### Новое в $tag (Windows)"
-            "- **Низкое ОЗУ на базе v1.1.1 + Tier-First Budgeted Trim**: домашняя вкладка ~70 МБ, Spotify при выходе из трея <= 102 МБ (без скачков 150–400 МБ)."
-            "- **Нулевой инпут-лаг и 165 Гц**: защита активных процессов от сбросов ОЗУ во время ввода (${bt}GetLastInputInfo${bt}), фикс ловушки ${bt}EcoQoS${bt} при навигации, UI 165.6 FPS, скролл Spotify 125.5 FPS."
-            "- **Мгновенная загрузка картинок**: декодер 512 КБ/тик, surface cache 12 МБ / 15 с, DNS prefetch, 48 сетевых буферов, быстрый таймаут DoH 600 мс, убран сброс кэша картинок после загрузки."
-            "- **Быстрый запуск и API**: конвейерный RDP (запуск runtime в 4× быстрее — ~1.0 с), кэш топологии процессов в Rust-губернаторе (API ${bt}/api/engine/memory${bt} быстрее в 10×), исправлена потеря темы при 0 подписчиков и DoH по умолчанию на чистом профиле."
+            "### Варианты установки"
+            "1. **Установщик (${bt}LittleChrome-Setup-x64.exe${bt})** — устанавливает браузер в систему, регистрирует LittleChrome в «Приложения по умолчанию» Windows (можно назначить основным браузером!) и при всех будущих обновлениях сохраняет пароли, вкладки и настройки в ${bt}%LOCALAPPDATA%\LittleChrome\UserData${bt}."
+            "2. **Портативный архив (${bt}LittleChrome-windows-x64.zip${bt})** — распакуйте и запустите ${bt}LittleChrome.exe${bt}, скачивать Firefox отдельно больше не нужно!"
             ""
-            "### Установка и запуск на Windows"
-            "1. Убедитесь, что в системе установлен движок Gecko (**Firefox Developer Edition** или **Mozilla Firefox**)."
-            "2. Скачайте и распакуйте ${bt}LittleChrome-windows-x64.zip${bt} в любую папку."
-            "3. Запустите ${bt}LittleChrome.exe${bt} двойным кликом (чистый профиль и локальное E2E-хранилище создадутся автоматически в папке ${bt}data\${bt} рядом с программой)."
-            ""
-            "**Windows ZIP SHA-256:** ${bt}$winSha${bt}"
+            "**Setup EXE SHA-256:** ${bt}$setupSha${bt}"
+            "**Portable ZIP SHA-256:** ${bt}$zipSha${bt}"
           ) -join "`n"
 
           if ($exists) {
-            gh release upload $tag $zip --clobber
+            gh release upload $tag $zip $setup --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
-
             $curNotes = ((gh release view $tag --json body --jq ".body") -join "`n")
-            if ($curNotes -notmatch "LittleChrome-windows-x64\.zip") {
+            if ($curNotes -notmatch "LittleChrome-Setup-x64\.exe") {
               $merged = $curNotes.TrimEnd() + "`n`n---`n`n" + $winSection
               Set-Content -Path "win_release_notes.md" -Value $merged -Encoding UTF8
               gh release edit $tag --title "LittleChrome $tag (Windows + Android)" --notes-file "win_release_notes.md"
@@ -138,6 +223,6 @@ jobs:
             }
           } else {
             Set-Content -Path "win_release_notes.md" -Value $winSection -Encoding UTF8
-            gh release create $tag $zip --title "LittleChrome $tag (Windows + Android)" --notes-file "win_release_notes.md" --target main
+            gh release create $tag $zip $setup --title "LittleChrome $tag (Windows + Android)" --notes-file "win_release_notes.md" --target main
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           }

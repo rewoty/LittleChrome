@@ -185,6 +185,15 @@ impl Database {
         Ok(user)
     }
 
+    pub fn has_any_users(&self) -> Result<bool, DbError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DbError::Internal("DB mutex poisoned".into()))?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
+        Ok(count > 0)
+    }
+
     pub fn create_session(&self, token_hash: &str, user_id: &str, days: i64) -> Result<(), DbError> {
         let conn = self
             .conn

@@ -1,0 +1,150 @@
+﻿<#
+.SYNOPSIS
+  Локальная сборка чистых дистрибутивов LittleChrome для Windows x64:
+  1. dist-windows\LittleChrome-windows-x64.zip (полностью автономный ZIP со встроенным подписанным движком Gecko + Tor, БЕЗ личных данных)
+  2. dist-windows\LittleChrome-Setup-x64.exe (самораспаковывающийся установщик с регистрацией браузера по умолчанию и обновлением без потери данных)
+#>
+param(
+    [string]$GeckoSourceDir = "",
+    [string]$TorDir = "",
+    [switch]$SkipCargoBuild
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+Set-Location $root
+
+$env:PATH = "C:\Program Files\Rust stable GNU 1.100\bin;" + $env:PATH
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "C:\Users\rewot\AppData\Local\geckochrome-target" }
+$env:CARGO_TARGET_DIR = $targetDir
+
+if (-not $SkipCargoBuild) {
+    Write-Host "[1/5] Сборка всех бинарников Windows (release)..." -ForegroundColor Cyan
+    cargo build --workspace --release
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+}
+
+$releaseDir = Join-Path $targetDir "release"
+$launcherExe = Join-Path $releaseDir "littlechrome.exe"
+$serverExe = Join-Path $releaseDir "vault-server.exe"
+$setupStubExe = Join-Path $releaseDir "littlechrome-setup.exe"
+
+foreach ($f in @($launcherExe, $serverExe, $setupStubExe)) {
+    if (-not (Test-Path $f)) { throw "Не найден бинарник: $f" }
+}
+
+# Находим оригинальный ПОДПИСАННЫЙ движок Gecko (для 100% работы Widevine DRM)
+if (-not $GeckoSourceDir) {
+    $candidates = @(
+        (Join-Path $root "runtime"),
+        "C:\Program Files\Firefox Developer Edition",
+        "C:\Program Files\Mozilla Firefox"
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path (Join-Path $c "firefox.exe")) {
+            $GeckoSourceDir = $c
+            break
+        }
+    }
+}
+if (-not $GeckoSourceDir -or -not (Test-Path (Join-Path $GeckoSourceDir "firefox.exe"))) {
+    throw "Не найден движок Gecko (firefox.exe). Укажите -GeckoSourceDir."
+}
+
+$sig = Get-AuthenticodeSignature (Join-Path $GeckoSourceDir "firefox.exe")
+if ($sig.Status -ne "Valid") {
+    throw "firefox.exe не имеет валидной цифровой подписи Mozilla ($($sig.Status)) — Widevine DRM не будет работать!"
+}
+Write-Host "[2/5] Движок Gecko подтверждён (Authenticode: Valid): $GeckoSourceDir" -ForegroundColor Green
+
+$distRoot = Join-Path $root "dist-windows"
+$stage = Join-Path $distRoot "LittleChrome"
+if (Test-Path $distRoot) { Remove-Item $distRoot -Recurse -Force }
+New-Item -ItemType Directory -Path "$stage\bin", "$stage\assets", "$stage\runtime" -Force | Out-Null
+
+# 1. Исполняемые файлы LittleChrome
+Copy-Item $launcherExe "$stage\LittleChrome.exe" -Force
+Copy-Item $serverExe "$stage\bin\vault-server.exe" -Force
+
+# 2. Чистые ресурсы, профиль-шаблон и расширение (БЕЗ data/ и личных данных!)
+Copy-Item "$root\assets\littlechrome.ico" "$stage\assets\littlechrome.ico" -Force
+Copy-Item "$root\firefox-profile" "$stage\firefox-profile" -Recurse -Force
+Copy-Item "$root\extension" "$stage\extension" -Recurse -Force
+Copy-Item "$root\README.md" "$stage\README.md" -Force
+
+# 3. Копируем оригинальный подписанный движок Gecko в runtime/ (исключая установщики и телеметрию обновления)
+Write-Host "[3/5] Копирование подписанного движка Gecko в runtime\..." -ForegroundColor Cyan
+$skipNames = @("uninstall", "install.log", "installation_telemetry.json", "updater.exe", "updater.ini", "update-settings.ini", "maintenanceservice.exe", "maintenanceservice_installer.exe", "defaultagent.exe", "default-browser-agent.exe", "defaultagent_localized.ini", "pingsender.exe", "crashreporter.exe")
+Get-ChildItem $GeckoSourceDir -Force | Where-Object { $skipNames -notcontains $_.Name.ToLowerInvariant() } | ForEach-Object {
+    Copy-Item $_.FullName (Join-Path "$stage\runtime" $_.Name) -Recurse -Force
+}
+if (Test-Path "$root\firefox-profile\policies.json") {
+    New-Item -ItemType Directory -Path "$stage\runtime\distribution" -Force | Out-Null
+    Copy-Item "$root\firefox-profile\policies.json" "$stage\runtime\distribution\policies.json" -Force
+}
+
+# 4. Копируем tor.exe (если есть) в runtime\tor\
+if (-not $TorDir -and (Test-Path "$root\runtime\tor\tor.exe")) {
+    $TorDir = "$root\runtime\tor"
+}
+if ($TorDir -and (Test-Path (Join-Path $TorDir "tor.exe"))) {
+    New-Item -ItemType Directory -Path "$stage\runtime\tor" -Force | Out-Null
+    Copy-Item "$TorDir\*" "$stage\runtime\tor\" -Recurse -Force
+    Write-Host "Включён встроенный Tor: $TorDir" -ForegroundColor Green
+}
+
+# 5. Строгий аудит приватности: НИ ОДНОГО личного файла!
+$forbidden = Get-ChildItem $stage -Recurse -Force | Where-Object {
+    $_.Name -match '\.(db|db-shm|db-wal|sqlite|log|p12|pfx|keystore|jks|pem|lnk|old)$' -or
+    $_.FullName -match '\\data(\\|$)|vault_session|theme\.json|logins\.|cookies\.|places\.sqlite'
+}
+if ($forbidden) {
+    $forbidden | Select-Object FullName | Format-Table
+    throw "Аудит приватности провален: обнаружены личные файлы!"
+}
+$stageSig = Get-AuthenticodeSignature "$stage\runtime\firefox.exe"
+if ($stageSig.Status -ne "Valid") {
+    throw "Цифровая подпись runtime\firefox.exe нарушена после копирования!"
+}
+
+# 6. Упаковка портативного ZIP (через tar.exe -a -cf для высокой скорости на 100+ МБ)
+Write-Host "[4/5] Сборка LittleChrome-windows-x64.zip..." -ForegroundColor Cyan
+$zipPath = Join-Path $distRoot "LittleChrome-windows-x64.zip"
+Push-Location $distRoot
+tar.exe -a -cf $zipPath "LittleChrome"
+$tarCode = $LASTEXITCODE
+Pop-Location
+if ($tarCode -ne 0 -or -not (Test-Path $zipPath)) {
+    Compress-Archive -Path $stage -DestinationPath $zipPath -CompressionLevel Optimal
+}
+
+# 7. Сборка самораспаковывающегося установщика LittleChrome-Setup-x64.exe (stub + ZIP + 16B footer)
+Write-Host "[5/5] Сборка LittleChrome-Setup-x64.exe..." -ForegroundColor Cyan
+$setupOut = Join-Path $distRoot "LittleChrome-Setup-x64.exe"
+$stubBytes = [System.IO.File]::ReadAllBytes($setupStubExe)
+$offset = [uint64]$stubBytes.Length
+$magic = [System.Text.Encoding]::ASCII.GetBytes("LCSETUP1")
+$offsetBytes = [System.BitConverter]::GetBytes($offset)
+
+$outStream = [System.IO.File]::Create($setupOut)
+try {
+    $outStream.Write($stubBytes, 0, $stubBytes.Length)
+    $zipStream = [System.IO.File]::OpenRead($zipPath)
+    try {
+        $zipStream.CopyTo($outStream)
+    } finally {
+        $zipStream.Dispose()
+    }
+    $outStream.Write($magic, 0, $magic.Length)
+    $outStream.Write($offsetBytes, 0, $offsetBytes.Length)
+} finally {
+    $outStream.Dispose()
+}
+
+$zipSizeMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 1)
+$setupSizeMb = [math]::Round((Get-Item $setupOut).Length / 1MB, 1)
+$zipSha = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$setupSha = (Get-FileHash $setupOut -Algorithm SHA256).Hash.ToLowerInvariant()
+Write-Host "ГОТОВО!" -ForegroundColor Green
+Write-Host "  Portable ZIP : $zipPath ($zipSizeMb МБ) | SHA-256: $zipSha"
+Write-Host "  Installer EXE: $setupOut ($setupSizeMb МБ) | SHA-256: $setupSha"

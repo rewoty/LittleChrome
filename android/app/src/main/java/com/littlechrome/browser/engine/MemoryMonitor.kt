@@ -37,8 +37,11 @@ class MemoryMonitor(private val context: Context) {
      * Writes LittleChrome's ultra-low-RAM + DNS-over-HTTPS + zero-cookie Incognito
      * GeckoView YAML configuration read by GeckoRuntimeSettings.Builder.configFilePath(...).
      */
-    fun ensureGeckoConfigFile(dnsProviderId: String = BrowserSettingsState.DNS_CLOUDFLARE): File {
-        val dns = BrowserSettingsState.resolveDns(dnsProviderId)
+    fun ensureGeckoConfigFile(settings: BrowserSettingsState = BrowserSettingsState()): File {
+        val dns = BrowserSettingsState.resolveDns(settings.dnsProvider, settings.customDohUri)
+        val proxyType = if (settings.torOnionProxyEnabled) 1 else 0
+        val proxyHost = settings.torProxyHost.replace("\"", "").trim().ifEmpty { "127.0.0.1" }
+        val proxyPort = settings.torProxyPort.coerceIn(1, 65535)
         val cfgFile = File(context.filesDir, "littlechrome-gecko.yaml")
         val yaml = """
             prefs:
@@ -124,19 +127,67 @@ class MemoryMonitor(private val context: Context) {
               # Strict Incognito: reject 100% of cookies in Private Mode
               network.cookie.cookieBehavior.pbmode: 2
               browser.privatebrowsing.forceMediaMemoryCache: true
-              # DNS-over-HTTPS (Cloudflare / Google / OpenDNS / System)
+              # DNS-over-HTTPS (Cloudflare / Google / OpenDNS / Custom / System)
               network.trr.mode: ${dns.trrMode}
               network.trr.uri: "${dns.dohUri}"
-              network.trr.custom_uri: " "
+              network.trr.custom_uri: "${if (settings.dnsProvider == BrowserSettingsState.DNS_CUSTOM) dns.dohUri else " "}"
               network.trr.bootstrapAddr: "${dns.bootstrapAddr}"
-              # Zero AI, zero local 80MB WASM translator bloat, zero telemetry
+              # Tor .onion support (remote DNS over SOCKS5 when Tor/Orbot proxy enabled)
+              network.dns.blockDotOnion: false
+              network.proxy.socks_remote_dns: true
+              browser.fixup.domainsuffixwhitelist.onion: true
+              network.proxy.type: $proxyType
+              network.proxy.socks: "$proxyHost"
+              network.proxy.socks_port: $proxyPort
+              network.proxy.socks_version: 5
+              # Privacy parity with Windows
+              dom.security.https_only_mode: ${settings.httpsOnlyMode}
+              dom.security.https_only_mode_pbm: ${settings.httpsOnlyMode}
+              dom.security.https_only_mode_ever_enabled: ${settings.httpsOnlyMode}
+              privacy.donottrackheader.enabled: ${settings.doNotTrackEnabled}
+              # Zero AI, zero local 80MB WASM translator bloat, 100% zero telemetry (Glean, Usage Ping, DAP, PPA, Crash Reports, Studies)
               browser.translations.enable: false
               browser.ml.enable: false
               browser.ml.chat.enabled: false
+              datareporting.usage.uploadEnabled: false
               datareporting.healthreport.uploadEnabled: false
+              datareporting.policy.dataSubmissionEnabled: false
               toolkit.telemetry.enabled: false
               toolkit.telemetry.unified: false
+              toolkit.telemetry.server: "data:,"
+              toolkit.telemetry.archive.enabled: false
+              toolkit.telemetry.bhrPing.enabled: false
+              toolkit.telemetry.newProfilePing.enabled: false
+              toolkit.telemetry.shutdownPingSender.enabled: false
+              toolkit.telemetry.shutdownPingSender.enabledFirstSession: false
+              toolkit.telemetry.firstShutdownPing.enabled: false
+              toolkit.telemetry.updatePing.enabled: false
+              toolkit.telemetry.user_characteristics_ping.opt-out: true
+              toolkit.telemetry.dap_enabled: false
+              toolkit.telemetry.dap.leader.url: ""
+              toolkit.telemetry.dap.helper.url: ""
+              toolkit.telemetry.coverage.opt-out: true
+              toolkit.coverage.opt-out: true
+              toolkit.coverage.endpoint.base: ""
+              dom.private-attribution.submission.enabled: false
+              browser.ping-centre.telemetry: false
+              browser.search.serpEventTelemetry.enabled: false
+              browser.search.serpEventTelemetryCategorization.enabled: false
+              browser.discovery.enabled: false
+              browser.send_pings: false
+              beacon.enabled: false
               app.shield.optoutstudies.enabled: false
+              app.normandy.enabled: false
+              app.normandy.api_url: ""
+              nimbus.rollouts.enabled: false
+              nimbus.telemetry.targetingContextEnabled: false
+              browser.crashReports.unsubmittedCheck.enabled: false
+              browser.crashReports.unsubmittedCheck.autoSubmit2: false
+              browser.tabs.crashReporting.sendReport: false
+              breakpad.reportURL: ""
+              browser.safebrowsing.provider.google4.dataSharing.enabled: false
+              browser.safebrowsing.provider.google4.dataSharingURL: ""
+              browser.safebrowsing.provider.google4.reportURL: ""
         """.trimIndent() + "\n"
 
         runCatching {
@@ -148,21 +199,39 @@ class MemoryMonitor(private val context: Context) {
     }
 
     /**
-     * Applies DNS-over-HTTPS live to the running GeckoRuntime without requiring restart,
-     * AND updates `littlechrome-gecko.yaml` for persistence across launches.
+     * Applies DNS-over-HTTPS, Tor .onion SOCKS5 proxy, HTTPS-Only & Do Not Track live
+     * to the running GeckoRuntime AND updates `littlechrome-gecko.yaml`.
      */
     @OptIn(ExperimentalGeckoViewApi::class)
-    fun applyDnsRuntime(dnsProviderId: String) {
-        ensureGeckoConfigFile(dnsProviderId)
-        val dns = BrowserSettingsState.resolveDns(dnsProviderId)
+    fun applyNetworkAndPrivacyRuntime(settings: BrowserSettingsState) {
+        ensureGeckoConfigFile(settings)
+        val dns = BrowserSettingsState.resolveDns(settings.dnsProvider, settings.customDohUri)
+        val proxyType = if (settings.torOnionProxyEnabled) 1 else 0
+        val proxyHost = settings.torProxyHost.trim().ifEmpty { "127.0.0.1" }
+        val proxyPort = settings.torProxyPort.coerceIn(1, 65535)
         runCatching {
             val branch = GeckoPreferenceController.PREF_BRANCH_USER
             GeckoPreferenceController.setGeckoPrefs(
                 listOf(
                     GeckoPreferenceController.SetGeckoPreference.setIntPref("network.trr.mode", dns.trrMode, branch),
                     GeckoPreferenceController.SetGeckoPreference.setStringPref("network.trr.uri", dns.dohUri, branch),
-                    GeckoPreferenceController.SetGeckoPreference.setStringPref("network.trr.custom_uri", " ", branch),
+                    GeckoPreferenceController.SetGeckoPreference.setStringPref(
+                        "network.trr.custom_uri",
+                        if (settings.dnsProvider == BrowserSettingsState.DNS_CUSTOM) dns.dohUri else " ",
+                        branch,
+                    ),
                     GeckoPreferenceController.SetGeckoPreference.setStringPref("network.trr.bootstrapAddr", dns.bootstrapAddr, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("network.dns.blockDotOnion", false, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("network.proxy.socks_remote_dns", true, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setIntPref("network.proxy.type", proxyType, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setStringPref("network.proxy.socks", proxyHost, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setIntPref("network.proxy.socks_port", proxyPort, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setIntPref("network.proxy.socks_version", 5, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode", settings.httpsOnlyMode, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode_pbm", settings.httpsOnlyMode, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("privacy.donottrackheader.enabled", settings.doNotTrackEnabled, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("datareporting.usage.uploadEnabled", false, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("datareporting.policy.dataSubmissionEnabled", false, branch),
                 )
             )
         }

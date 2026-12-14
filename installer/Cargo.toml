@@ -1,0 +1,11 @@
+[package]
+name = "littlechrome-setup"
+version.workspace = true
+edition.workspace = true
+description = "LittleChrome Windows System Installer with Default-Browser registration and data-preserving updates"
+
+[[bin]]
+name = "littlechrome-setup"
+path = "src/main.rs"
+
+[dependencies]
