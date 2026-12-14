@@ -1,0 +1,26 @@
+[package]
+name = "littlechrome-blocker-wasm"
+version = "1.1.0"
+edition = "2021"
+
+# WebAssembly build of engine::filter for the WebExtension tracker blocker
+# (extension/lib/blocker.js -> Gecko webRequest.onBeforeRequest, blocking).
+# Kept outside the root workspace (like android-core) so Windows CI is unaffected.
+# Build: cargo build --manifest-path blocker-wasm/Cargo.toml --target wasm32-unknown-unknown --release
+
+# Standalone package: not a member of the root workspace.
+[workspace]
+
+[lib]
+name = "littlechrome_blocker"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+littlechrome-engine = { path = "../engine" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

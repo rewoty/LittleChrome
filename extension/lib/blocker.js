@@ -95,6 +95,48 @@ const LiteBlocker = (() => {
   let enabled = true;
   let blockedTotal = 0;
 
+  // Rust engine::filter, compiled to WebAssembly (blocker-wasm/ -> lib/littlechrome_blocker.wasm).
+  // null until loaded (or when WebAssembly is unavailable): the JS path below is then used.
+  let native = null;
+  const encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+
+  function attachNative(instance) {
+    const ex = instance.exports;
+    if (!ex || typeof ex.lc_is_blocked !== "function" || !ex.memory || !encoder) return null;
+    const ptr = ex.lc_buf_ptr();
+    const cap = ex.lc_buf_cap();
+    return { ex, ptr, cap, view: new Uint8Array(ex.memory.buffer, ptr, cap) };
+  }
+
+  async function loadNativeFromBytes(bytes) {
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    native = attachNative(instance);
+    return native !== null;
+  }
+
+  async function loadNative() {
+    try {
+      if (typeof WebAssembly !== "object" || typeof fetch !== "function") return false;
+      const res = await fetch(browser.runtime.getURL("lib/littlechrome_blocker.wasm"));
+      if (!res.ok) return false;
+      return await loadNativeFromBytes(await res.arrayBuffer());
+    } catch {
+      native = null;
+      return false;
+    }
+  }
+
+  // true/false from Rust, or null when the native path cannot decide (fallback to JS).
+  function nativeShouldBlock(url) {
+    if (!native) return null;
+    if (native.view.byteLength === 0) {
+      native.view = new Uint8Array(native.ex.memory.buffer, native.ptr, native.cap);
+    }
+    const { read, written } = encoder.encodeInto(url, native.view);
+    if (read < url.length) return null; // longer than the 8 KB buffer
+    return native.ex.lc_is_blocked(written, 0) === 1;
+  }
+
   function matchesBlockedHost(host) {
     if (!host) return false;
     if (BLOCKED_HOST_SET.has(host)) return true;
@@ -117,27 +159,41 @@ const LiteBlocker = (() => {
     return patterns;
   }
 
+  // Original JS decision (kept as fallback and as the reference for tests).
+  function jsShouldBlock(url) {
+    try {
+      const u = new URL(url);
+      const host = u.hostname.toLowerCase();
+      if (host === "127.0.0.1" || host === "localhost") return false;
+      return (
+        matchesBlockedHost(host) ||
+        (host.endsWith("spotify.com") &&
+          (u.pathname.includes("/ads/") || u.pathname.includes("/ad-logic/")))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function shouldBlock(url) {
+    const r = nativeShouldBlock(url);
+    return r === null ? jsShouldBlock(url) : r;
+  }
+
   function onBeforeRequest(details) {
     if (!enabled) return {};
     // Никогда не блокируем основные навигации верхнего уровня и локальный vault-server
     if (details.type === "main_frame") return {};
-    try {
-      const u = new URL(details.url);
-      const host = u.hostname.toLowerCase();
-      if (host === "127.0.0.1" || host === "localhost") return {};
-      if (
-        matchesBlockedHost(host) ||
-        (host.endsWith("spotify.com") &&
-          (u.pathname.includes("/ads/") || u.pathname.includes("/ad-logic/")))
-      ) {
-        blockedTotal++;
-        return { cancel: true };
-      }
-    } catch {}
+    if (shouldBlock(details.url)) {
+      blockedTotal++;
+      return { cancel: true };
+    }
     return {};
   }
 
   async function init() {
+    // Load the Rust filter in parallel; requests use the JS path until it is ready.
+    loadNative();
     const saved = await browser.storage.local.get("blockerEnabled");
     if (typeof saved.blockerEnabled === "boolean") {
       enabled = saved.blockerEnabled;
@@ -161,8 +217,14 @@ const LiteBlocker = (() => {
   }
 
   function getStats() {
-    return { enabled, blockedTotal };
+    return { enabled, blockedTotal, engine: native ? "rust-wasm" : "js" };
   }
 
-  return { init, setEnabled, getStats };
+  return {
+    init,
+    setEnabled,
+    getStats,
+    // For tests/benchmarks only (tools/blocker-bench.mjs); not used by background.js.
+    _internals: { jsShouldBlock, nativeShouldBlock, loadNativeFromBytes, buildBlockedUrlPatterns },
+  };
 })();
