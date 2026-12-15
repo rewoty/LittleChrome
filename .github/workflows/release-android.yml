@@ -70,14 +70,20 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/src/main/assets/tor /tmp/tor-android
-          PAGE="$(curl -fsSL --retry 4 --retry-delay 5 --retry-all-errors https://www.torproject.org/download/tor/)"
-          TOR_URL="$(printf '%s' "$PAGE" | grep -Eo 'https://(archive|dist|www)\.torproject\.org/(tor-package-archive/|dist/)?torbrowser/[A-Za-z0-9._/-]+/tor-expert-bundle-android-aarch64-[A-Za-z0-9._-]+\.tar\.gz' | head -n 1 || true)"
-          if [ -z "$TOR_URL" ]; then
-            REL_PATH="$(printf '%s' "$PAGE" | grep -Eo '/dist/torbrowser/[A-Za-z0-9._/-]+/tor-expert-bundle-android-aarch64-[A-Za-z0-9._-]+\.tar\.gz' | head -n 1 || true)"
-            if [ -n "$REL_PATH" ]; then
-              TOR_URL="https://www.torproject.org${REL_PATH}"
-            fi
-          fi
+          # Последняя стабильная версия Tor Expert Bundle берётся напрямую из индекса dist.torproject.org
+          # (страница /download/tor/ больше не содержит ссылок на Android-сборки).
+          TOR_URL=""
+          for BASE in https://dist.torproject.org/torbrowser https://archive.torproject.org/tor-package-archive/torbrowser; do
+            INDEX="$(curl -fsSL --retry 4 --retry-delay 5 --retry-all-errors "$BASE/" || true)"
+            VERSIONS="$(printf '%s' "$INDEX" | grep -Eo 'href="[0-9]+(\.[0-9]+)+/"' | grep -Eo '[0-9]+(\.[0-9]+)+' | sort -Vru | head -n 8 || true)"
+            for V in $VERSIONS; do
+              CAND="$BASE/$V/tor-expert-bundle-android-aarch64-$V.tar.gz"
+              if curl -fsIL --retry 2 "$CAND" >/dev/null 2>&1; then
+                TOR_URL="$CAND"
+                break 2
+              fi
+            done
+          done
           if [ -z "$TOR_URL" ]; then
             echo "::error::Could not locate tor-expert-bundle-android-aarch64-*.tar.gz on torproject.org"
             exit 1
@@ -88,7 +94,7 @@ jobs:
           find /tmp/tor-android -maxdepth 3 -ls
 
           TOR_BIN=""
-          for cand in /tmp/tor-android/tor/tor /tmp/tor-android/tor/libtor.so; do
+          for cand in /tmp/tor-android/tor/tor /tmp/tor-android/tor/libTor.so /tmp/tor-android/tor/libtor.so; do
             if [ -f "$cand" ]; then
               TOR_BIN="$cand"
               break
@@ -118,7 +124,7 @@ jobs:
           for sofile in /tmp/tor-android/tor/*.so; do
             if [ -f "$sofile" ]; then
               base="$(basename "$sofile")"
-              if [ "$base" != "libtor.so" ]; then
+              if [ "$base" != "libtor.so" ] && [ "$base" != "libTor.so" ]; then
                 cp "$sofile" "android/app/src/main/jniLibs/arm64-v8a/$base"
               fi
             fi
