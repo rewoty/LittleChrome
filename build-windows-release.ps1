@@ -33,17 +33,40 @@ foreach ($f in @($launcherExe, $serverExe, $setupStubExe)) {
     if (-not (Test-Path $f)) { throw "Не найден бинарник: $f" }
 }
 
+# Синхронизируем локальную папку bin\ репозитория, чтобы запуск из корня репо всегда использовал свежие бинарники
+$repoBinDir = Join-Path $root "bin"
+New-Item -ItemType Directory -Path $repoBinDir -Force | Out-Null
+foreach ($syncItem in @(
+    @{ Src = $launcherExe; Dst = (Join-Path $repoBinDir "littlechrome.exe") },
+    @{ Src = $serverExe;   Dst = (Join-Path $repoBinDir "vault-server.exe") }
+)) {
+    try {
+        Copy-Item $syncItem.Src $syncItem.Dst -Force -ErrorAction Stop
+    } catch {
+        Write-Warning "Не удалось обновить $($syncItem.Dst) (возможно, файл занят запущенным dev-экземпляром): $($_.Exception.Message)"
+    }
+}
+
 # Находим оригинальный ПОДПИСАННЫЙ движок Gecko (для 100% работы Widevine DRM)
 if (-not $GeckoSourceDir) {
     $candidates = @(
         (Join-Path $root "runtime"),
-        "C:\Program Files\Firefox Developer Edition",
-        "C:\Program Files\Mozilla Firefox"
+        "C:\Program Files\Mozilla Firefox",
+        "C:\Program Files\Firefox Developer Edition"
     )
+    # Предпочитаем полную сборку с updater.exe (чтобы работали инкрементальные обновления Gecko)
     foreach ($c in $candidates) {
-        if (Test-Path (Join-Path $c "firefox.exe")) {
+        if ((Test-Path (Join-Path $c "firefox.exe")) -and (Test-Path (Join-Path $c "updater.exe"))) {
             $GeckoSourceDir = $c
             break
+        }
+    }
+    if (-not $GeckoSourceDir) {
+        foreach ($c in $candidates) {
+            if (Test-Path (Join-Path $c "firefox.exe")) {
+                $GeckoSourceDir = $c
+                break
+            }
         }
     }
 }
@@ -72,16 +95,14 @@ Copy-Item "$root\firefox-profile" "$stage\firefox-profile" -Recurse -Force
 Copy-Item "$root\extension" "$stage\extension" -Recurse -Force
 Copy-Item "$root\README.md" "$stage\README.md" -Force
 
-# 3. Копируем оригинальный подписанный движок Gecko в runtime/ (исключая установщики и телеметрию обновления)
+# 3. Копируем оригинальный подписанный движок Gecko в runtime/ (сохраняем updater.exe, uninstall/helper.exe и др. для частичных .mar обновлений)
 Write-Host "[3/5] Копирование подписанного движка Gecko в runtime\..." -ForegroundColor Cyan
-$skipNames = @("uninstall", "install.log", "installation_telemetry.json", "updater.exe", "updater.ini", "update-settings.ini", "maintenanceservice.exe", "maintenanceservice_installer.exe", "defaultagent.exe", "default-browser-agent.exe", "defaultagent_localized.ini", "pingsender.exe", "crashreporter.exe")
+$skipNames = @("install.log", "installation_telemetry.json")
 Get-ChildItem $GeckoSourceDir -Force | Where-Object { $skipNames -notcontains $_.Name.ToLowerInvariant() } | ForEach-Object {
     Copy-Item $_.FullName (Join-Path "$stage\runtime" $_.Name) -Recurse -Force
 }
-if (Test-Path "$root\firefox-profile\policies.json") {
-    New-Item -ItemType Directory -Path "$stage\runtime\distribution" -Force | Out-Null
-    Copy-Item "$root\firefox-profile\policies.json" "$stage\runtime\distribution\policies.json" -Force
-}
+# Удаляем локальные install/uninstall-логи внутри runtime\uninstall (сохраняя helper.exe для частичных MAR-обновлений)
+Get-ChildItem "$stage\runtime\uninstall" -Filter "*.log" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
 # 4. Копируем tor.exe (если есть) в runtime\tor\
 if (-not $TorDir -and (Test-Path "$root\runtime\tor\tor.exe")) {

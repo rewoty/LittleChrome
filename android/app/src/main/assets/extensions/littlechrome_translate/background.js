@@ -4,6 +4,7 @@
 
 const MAX_CACHE = 5000;
 const cache = new Map();
+const NATIVE_PLAN_TIMEOUT_MS = 250;
 
 const config = {
   autoTranslate: true,
@@ -11,6 +12,59 @@ const config = {
 };
 
 let nativePort = null;
+let planReqSeq = 0;
+const pendingPlanRequests = new Map();
+
+function settlePendingPlan(reqId, plan) {
+  const entry = pendingPlanRequests.get(reqId);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  pendingPlanRequests.delete(reqId);
+  entry.resolve(plan);
+}
+
+function rejectAllPendingPlans() {
+  for (const [reqId, entry] of pendingPlanRequests.entries()) {
+    clearTimeout(entry.timer);
+    pendingPlanRequests.delete(reqId);
+    entry.resolve(null);
+  }
+}
+
+function requestNativePlanBatch(texts, targetLang) {
+  if (!nativePort || !Array.isArray(texts) || texts.length === 0) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const reqId = ++planReqSeq;
+    const timer = setTimeout(() => {
+      pendingPlanRequests.delete(reqId);
+      resolve(null);
+    }, NATIVE_PLAN_TIMEOUT_MS);
+    pendingPlanRequests.set(reqId, { resolve, timer });
+    try {
+      nativePort.postMessage({
+        type: "plan_batch",
+        reqId,
+        texts,
+        targetLang,
+      });
+    } catch (_) {
+      settlePendingPlan(reqId, null);
+    }
+  });
+}
+
+function commitNativeBatch(targetLang, pairs) {
+  if (!nativePort || !Array.isArray(pairs) || pairs.length === 0) return;
+  try {
+    nativePort.postMessage({
+      type: "commit_batch",
+      targetLang,
+      pairs,
+    });
+  } catch (_) {}
+}
 
 function connectToApp() {
   try {
@@ -28,10 +82,21 @@ function connectToApp() {
         });
       } else if (msg.type === "restore_original") {
         broadcastToTabs({ type: "lc_translate_restore" });
+      } else if (msg.type === "plan_batch_result") {
+        let parsed = null;
+        if (typeof msg.planJson === "string" && msg.planJson.length > 0) {
+          try {
+            parsed = JSON.parse(msg.planJson);
+          } catch (_) {
+            parsed = null;
+          }
+        }
+        settlePendingPlan(msg.reqId, parsed);
       }
     });
     nativePort.onDisconnect.addListener(() => {
       nativePort = null;
+      rejectAllPendingPlans();
     });
     nativePort.postMessage({ type: "ready" });
   } catch (_) {
@@ -110,35 +175,58 @@ async function fetchTranslateChunk(chunk, tl) {
 
 async function translateBatch(texts, targetLang) {
   const tl = targetLang || config.targetLang || "ru";
-  const result = new Array(texts.length).fill(null);
-  const miss = [];
+  let result = new Array(texts.length).fill(null);
+  let chunks = null;
 
-  for (let i = 0; i < texts.length; i++) {
-    const t = texts[i];
-    const hit = cacheGet(`${tl}|${t}`);
-    if (hit !== undefined) {
-      result[i] = hit;
-    } else {
-      miss.push({ idx: i, text: t });
-    }
+  // Prefer Rust JNI O(1) LRU cache + deduplicating batch planner when native port is ready.
+  const nativePlan = await requestNativePlanBatch(texts, tl);
+  if (
+    nativePlan &&
+    Array.isArray(nativePlan.resolved) &&
+    nativePlan.resolved.length === texts.length &&
+    Array.isArray(nativePlan.chunks)
+  ) {
+    result = nativePlan.resolved.map((v) => (typeof v === "string" ? v : null));
+    chunks = nativePlan.chunks;
+    if (chunks.length === 0) return result;
   }
 
-  if (miss.length === 0) return result;
+  // Seamless JS fallback when nativePort is unavailable or times out.
+  if (!chunks) {
+    const uniqueMisses = [];
+    const missByText = new Map();
 
-  const chunks = [];
-  let cur = [];
-  let curLen = 0;
-  for (const item of miss) {
-    if (cur.length >= 25 || (cur.length > 0 && curLen + item.text.length > 2400)) {
-      chunks.push(cur);
-      cur = [];
-      curLen = 0;
+    for (let i = 0; i < texts.length; i++) {
+      const t = texts[i];
+      const hit = cacheGet(`${tl}|${t}`);
+      if (hit !== undefined) {
+        result[i] = hit;
+      } else if (missByText.has(t)) {
+        uniqueMisses[missByText.get(t)].indices.push(i);
+      } else {
+        missByText.set(t, uniqueMisses.length);
+        uniqueMisses.push({ indices: [i], text: t });
+      }
     }
-    cur.push(item);
-    curLen += item.text.length;
-  }
-  if (cur.length > 0) chunks.push(cur);
 
+    if (uniqueMisses.length === 0) return result;
+
+    chunks = [];
+    let cur = [];
+    let curLen = 0;
+    for (const item of uniqueMisses) {
+      if (cur.length >= 25 || (cur.length > 0 && curLen + item.text.length > 2400)) {
+        chunks.push(cur);
+        cur = [];
+        curLen = 0;
+      }
+      cur.push(item);
+      curLen += item.text.length;
+    }
+    if (cur.length > 0) chunks.push(cur);
+  }
+
+  const newlyTranslatedPairs = [];
   const CONCURRENCY = 4;
   let cursor = 0;
   async function worker() {
@@ -162,8 +250,13 @@ async function translateBatch(texts, targetLang) {
         for (let j = 0; j < chunk.length; j++) {
           const translated = parsed[j];
           if (typeof translated === "string" && translated.length > 0) {
-            result[chunk[j].idx] = translated;
-            cacheSet(`${tl}|${chunk[j].text}`, translated);
+            const item = chunk[j];
+            const indices = Array.isArray(item.indices) ? item.indices : [item.idx];
+            for (const idx of indices) {
+              result[idx] = translated;
+            }
+            cacheSet(`${tl}|${item.text}`, translated);
+            newlyTranslatedPairs.push([item.text, translated]);
           }
         }
       }
@@ -175,6 +268,10 @@ async function translateBatch(texts, targetLang) {
     workers.push(worker());
   }
   await Promise.all(workers);
+
+  if (newlyTranslatedPairs.length > 0) {
+    commitNativeBatch(tl, newlyTranslatedPairs);
+  }
   return result;
 }
 

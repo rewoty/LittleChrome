@@ -51,6 +51,48 @@ object LittleChromeNative {
     @JvmStatic
     private external fun nativeGovernorTick(pssMb: Int, privateDirtyMb: Int, activeTabs: Int): Int
 
+    @JvmStatic
+    private external fun nativeTranslatePlanBatch(textsJson: String, targetLang: String): String
+
+    @JvmStatic
+    private external fun nativeTranslateCommitBatch(targetLang: String, pairsJson: String): Int
+
+    @JvmStatic
+    private external fun nativeTranslateParseClients5(rawJson: String, expectedLen: Int): String
+
+    @JvmStatic
+    private external fun nativeTranslateClearCache(): Int
+
+    @JvmStatic
+    private external fun nativeVaultDeriveKeysJson(email: String, masterPassword: String): String
+
+    @JvmStatic
+    private external fun nativeVaultEncryptJson(keyB64: String, plaintextJson: String): String
+
+    @JvmStatic
+    private external fun nativeVaultDecryptJson(keyB64: String, ivB64: String, ciphertextB64: String): String
+
+    @JvmStatic
+    private external fun nativeVaultMergeJson(localJson: String, remoteJson: String): String
+
+    @JvmStatic
+    private external fun nativeVaultGeneratePassword(
+        length: Int,
+        upper: Boolean,
+        lower: Boolean,
+        digits: Boolean,
+        symbols: Boolean,
+    ): String
+
+    @JvmStatic
+    private external fun nativeVaultEvaluateStrengthJson(password: String): String
+
+    @JvmStatic
+    private external fun nativeVaultParseCsvJson(csvText: String, nowMs: Long): String
+
+    @JvmStatic
+    private external fun nativeVaultExportCsv(itemsJson: String): String
+
     fun engineVersion(): String =
         if (isLoaded) runCatching { nativeEngineVersion() }.getOrDefault("rust-core-loaded")
         else "kotlin-fallback"
@@ -117,5 +159,115 @@ object LittleChromeNative {
                 .getOrDefault(GOVERNOR_ACTION_NONE)
         } else {
             GOVERNOR_ACTION_NONE
+        }
+
+    fun translatePlanBatch(textsJson: String, targetLang: String): String? =
+        if (isLoaded) {
+            runCatching { nativeTranslatePlanBatch(textsJson, targetLang) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun translateCommitBatch(targetLang: String, pairsJson: String): Int? =
+        if (isLoaded) {
+            runCatching { nativeTranslateCommitBatch(targetLang, pairsJson) }.getOrNull()
+        } else {
+            null
+        }
+
+    fun translateParseClients5(rawJson: String, expectedLen: Int): String? =
+        if (isLoaded) {
+            runCatching { nativeTranslateParseClients5(rawJson, expectedLen) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun translateClearCache(): Int? =
+        if (isLoaded) {
+            runCatching { nativeTranslateClearCache() }.getOrNull()
+        } else {
+            null
+        }
+
+    fun vaultDeriveKeysJson(email: String, masterPassword: String): String? =
+        if (isLoaded) {
+            runCatching { nativeVaultDeriveKeysJson(email, masterPassword) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun vaultEncryptJson(keyB64: String, plaintextJson: String): String? =
+        if (isLoaded) {
+            runCatching { nativeVaultEncryptJson(keyB64, plaintextJson) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun vaultDecryptJson(keyB64: String, ivB64: String, ciphertextB64: String): String? =
+        if (isLoaded) {
+            runCatching { nativeVaultDecryptJson(keyB64, ivB64, ciphertextB64) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun vaultMergeJson(localJson: String, remoteJson: String): String? =
+        if (isLoaded) {
+            runCatching { nativeVaultMergeJson(localJson, remoteJson) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun vaultGeneratePassword(
+        length: Int,
+        upper: Boolean,
+        lower: Boolean,
+        digits: Boolean,
+        symbols: Boolean,
+    ): String? =
+        if (isLoaded) {
+            runCatching { nativeVaultGeneratePassword(length, upper, lower, digits, symbols) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun vaultEvaluateStrengthJson(password: String): String? =
+        if (isLoaded) {
+            runCatching { nativeVaultEvaluateStrengthJson(password) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun vaultParseCsv(csvText: String, nowMs: Long): String? =
+        if (isLoaded) {
+            runCatching { nativeVaultParseCsvJson(csvText, nowMs) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun vaultExportCsv(itemsJson: String): String? =
+        if (isLoaded) {
+            runCatching { nativeVaultExportCsv(itemsJson) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
         }
 }

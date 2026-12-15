@@ -46,9 +46,9 @@ pub fn find_firefox_binary(explicit: Option<&str>, project_root: Option<&Path>) 
             std::env::var("LOCALAPPDATA").ok(),
         ];
         let rels = [
+            r"Mozilla Firefox\firefox.exe",
             r"Firefox Developer Edition\firefox.exe",
             r"Firefox Nightly\firefox.exe",
-            r"Mozilla Firefox\firefox.exe",
             r"LibreWolf\librewolf.exe",
             r"Waterfox\waterfox.exe",
         ];
@@ -173,7 +173,7 @@ pub fn sync_profile(
         let _ = fs::write(profile_dir.join(".littlechrome_initialized"), "1\n");
     }
 
-    // Создаём Fluent-переопределение branding/brand.ftl для L10nRegistry до старта Gecko
+    // Создаём Fluent-переопределения branding/brand.ftl, browser/branding/brandings.ftl и toolkit/branding/brandings.ftl для L10nRegistry до старта Gecko
     let brand_ftl = "\
 -brand-shorter-name = LittleChrome\n\
 -brand-short-name = LittleChrome\n\
@@ -183,15 +183,42 @@ pub fn sync_profile(
 -vendor-short-name = LittleChrome\n\
 trademarkInfo = { \" \" }\n";
 
+    let brandings_ftl = "\
+-profiler-brand-name = LittleChrome\n\
+-firefoxlabs-brand-name = LittleChrome\n\
+-firefox-brand-name = LittleChrome\n\
+-firefox-home-brand-name = LittleChrome\n\
+-firefox-enterprise-brand-name = LittleChrome\n\
+-firefoxview-brand-name = LittleChrome\n\
+-smart-window-brand-name = LittleChrome\n\
+-fxaccount-brand-name = LittleChrome\n\
+-mozilla-brand-name = LittleChrome\n\
+-mozilla-vpn-brand-name = LittleChrome\n\
+-lockwise-brand-name = LittleChrome\n\
+-monitor-brand-name = LittleChrome\n\
+-relay-brand-name = LittleChrome\n\
+-relay-brand-short-name = LittleChrome\n\
+-mdn-brand-name = MDN\n\
+-thunderbird-brand-name = Thunderbird\n\
+-thunderbird-brand-short-name = Thunderbird\n\
+-vpn-product-name = LittleChrome\n";
+
     for locale in ["ru", "en-US"] {
-        let dir = profile_dir
-            .join("littlechrome-l10n")
-            .join(locale)
-            .join("branding");
+        let locale_root = profile_dir.join("littlechrome-l10n").join(locale);
+        let dir = locale_root.join("branding");
         if fs::create_dir_all(&dir).is_ok() {
             let brand_path = dir.join("brand.ftl");
             if fs::read(&brand_path).ok().as_deref() != Some(brand_ftl.as_bytes()) {
                 let _ = fs::write(&brand_path, brand_ftl);
+            }
+        }
+        for sub_root in ["browser", "toolkit"] {
+            let brandings_dir = locale_root.join(sub_root).join("branding");
+            if fs::create_dir_all(&brandings_dir).is_ok() {
+                let brandings_path = brandings_dir.join("brandings.ftl");
+                if fs::read(&brandings_path).ok().as_deref() != Some(brandings_ftl.as_bytes()) {
+                    let _ = fs::write(&brandings_path, brandings_ftl);
+                }
             }
         }
     }
@@ -227,7 +254,7 @@ pub fn prepare_branded_runtime(
 
     let src_dir = firefox_bin
         .parent()
-        .ok_or_else(|| "Не удалось определить директорию Firefox".to_string())?;
+        .ok_or_else(|| "Не удалось определить директорию движка браузера".to_string())?;
     let lc_exe = runtime_dir.join("LittleChrome.exe");
     let stamp_path = runtime_dir.join(".lc_runtime_stamp");
 
@@ -249,7 +276,7 @@ pub fn prepare_branded_runtime(
         .map_err(|e| format!("Не удалось создать runtime_dir {}: {e}", runtime_dir.display()))?;
 
     let entries = fs::read_dir(src_dir)
-        .map_err(|e| format!("Не удалось прочитать директорию Firefox {}: {e}", src_dir.display()))?;
+        .map_err(|e| format!("Не удалось прочитать директорию движка браузера {}: {e}", src_dir.display()))?;
 
     for entry in entries.flatten() {
         let src_path = entry.path();
@@ -297,7 +324,7 @@ pub fn prepare_branded_runtime(
                 if is_main_exe {
                     let tmp_exe = runtime_dir.join("LittleChrome.exe.tmp");
                     fs::copy(&src_path, &tmp_exe)
-                        .map_err(|e| format!("Не удалось скопировать firefox.exe: {e}"))?;
+                        .map_err(|e| format!("Не удалось скопировать движок браузера: {e}"))?;
                     crate::win_brand::patch_exe_brand_resources(&tmp_exe, ico_path)?;
                     if dst_file.exists() {
                         let _ = fs::remove_file(&dst_file);

@@ -287,6 +287,22 @@ pub fn apply_custom_icon(data_dir: &Path, req: &ApplyIconRequest) -> Result<Appl
     )
 }
 
+/// Применяет встроенный пресет иконки, отрендеренный в Rust (`engine::bootstrap_core::build_preset_frames`),
+/// через тот же конвейер `.ico` + `LittleChrome.exe` + ярлыки + реестр + живые окна, что и `apply_custom_icon`.
+pub fn apply_preset_icon(
+    data_dir: &Path,
+    payload: &engine::bootstrap_core::RenderedPresetPayload,
+) -> Result<ApplyIconReport, String> {
+    let ico_bytes = build_multi_size_ico(&payload.frames, Some(&payload.png256_bytes))?;
+    install_ico_bytes_everywhere(
+        data_dir,
+        &ico_bytes,
+        &payload.icon_id,
+        &payload.label,
+        &payload.preview_data_url,
+    )
+}
+
 pub fn reset_to_default_icon(data_dir: &Path) -> Result<ApplyIconReport, String> {
     let root = resolve_install_root().ok_or_else(|| "Не найдена папка установки LittleChrome".to_string())?;
     let backup = root.join("assets").join("littlechrome-default.ico");

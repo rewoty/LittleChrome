@@ -237,7 +237,7 @@ fn parse_cli() -> CliOptions {
                 win_brand::show_error_dialog(
                     "LittleChrome — Справка",
                     "Использование: littlechrome.exe [опции] [URL...]\n\n\
-                     --firefox <путь>            Явный путь к firefox.exe\n\
+                     --firefox <путь>            Явный путь к движку браузера\n\
                      --server <host:p>           Адрес vault-server (по умолчанию 127.0.0.1:8765)\n\
                      --perf-log <путь.csv>       Тестовый лог ОЗУ/ЦП каждые 250 мс\n\
                      --open-vault                Сразу открыть веб-менеджер паролей\n\
@@ -431,6 +431,316 @@ fn spawn_vault_server(
     Ok(Some(child))
 }
 
+/// Реализация Mozilla CityHash64 v1.0.3 (идентична `toolkit/mozapps/update/common/cityhash.cpp`),
+/// вычисляющая точный хэш директории установки для `%PROGRAMDATA%\Mozilla-1de4eec8-1241-4177-a864-e594e8d1fb38\updates\<HASH>`.
+mod cityhash_v103 {
+    const K0: u64 = 0xc3a5_c85c_97cb_3127;
+    const K1: u64 = 0xb492_b66f_be98_f273;
+    const K2: u64 = 0x9ae1_6a3b_2f90_404f;
+    const K3: u64 = 0xc949_d7c7_509e_6557;
+
+    #[inline]
+    fn fetch64(s: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes(s[off..off + 8].try_into().unwrap())
+    }
+
+    #[inline]
+    fn fetch32(s: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(s[off..off + 4].try_into().unwrap())
+    }
+
+    #[inline]
+    fn rotate(val: u64, shift: u32) -> u64 {
+        if shift == 0 {
+            val
+        } else {
+            val.rotate_right(shift)
+        }
+    }
+
+    #[inline]
+    fn rotate_by_at_least_1(val: u64, shift: u32) -> u64 {
+        (val >> shift) | (val << (64 - shift))
+    }
+
+    #[inline]
+    fn shift_mix(val: u64) -> u64 {
+        val ^ (val >> 47)
+    }
+
+    #[inline]
+    fn hash_len_16(u: u64, v: u64) -> u64 {
+        const K_MUL: u64 = 0x9ddf_ea08_eb38_2d69;
+        let mut a = (u ^ v).wrapping_mul(K_MUL);
+        a ^= a >> 47;
+        let mut b = (v ^ a).wrapping_mul(K_MUL);
+        b ^= b >> 47;
+        b = b.wrapping_mul(K_MUL);
+        b
+    }
+
+    fn hash_len_0_to_16(s: &[u8]) -> u64 {
+        let len = s.len();
+        if len > 8 {
+            let a = fetch64(s, 0);
+            let b = fetch64(s, len - 8);
+            hash_len_16(
+                a,
+                rotate_by_at_least_1(b.wrapping_add(len as u64), len as u32),
+            ) ^ b
+        } else if len >= 4 {
+            let a = fetch32(s, 0) as u64;
+            hash_len_16((len as u64).wrapping_add(a << 3), fetch32(s, len - 4) as u64)
+        } else if len > 0 {
+            let a = s[0] as u32;
+            let b = s[len >> 1] as u32;
+            let c = s[len - 1] as u32;
+            let y = a.wrapping_add(b << 8) as u64;
+            let z = (len as u32).wrapping_add(c << 2) as u64;
+            shift_mix(y.wrapping_mul(K2) ^ z.wrapping_mul(K3)).wrapping_mul(K2)
+        } else {
+            K2
+        }
+    }
+
+    fn hash_len_17_to_32(s: &[u8]) -> u64 {
+        let len = s.len();
+        let a = fetch64(s, 0).wrapping_mul(K1);
+        let b = fetch64(s, 8);
+        let c = fetch64(s, len - 8).wrapping_mul(K2);
+        let d = fetch64(s, len - 16).wrapping_mul(K0);
+        hash_len_16(
+            rotate(a.wrapping_sub(b), 43)
+                .wrapping_add(rotate(c, 30))
+                .wrapping_add(d),
+            a.wrapping_add(rotate(b ^ K3, 20))
+                .wrapping_sub(c)
+                .wrapping_add(len as u64),
+        )
+    }
+
+    #[inline]
+    fn weak_hash_len_32_with_seeds(
+        w: u64,
+        x: u64,
+        y: u64,
+        z: u64,
+        mut a: u64,
+        mut b: u64,
+    ) -> (u64, u64) {
+        a = a.wrapping_add(w);
+        b = rotate(b.wrapping_add(a).wrapping_add(z), 21);
+        let c = a;
+        a = a.wrapping_add(x);
+        a = a.wrapping_add(y);
+        b = b.wrapping_add(rotate(a, 44));
+        (a.wrapping_add(z), b.wrapping_add(c))
+    }
+
+    #[inline]
+    fn weak_hash_len_32_slice(s: &[u8], off: usize, a: u64, b: u64) -> (u64, u64) {
+        weak_hash_len_32_with_seeds(
+            fetch64(s, off),
+            fetch64(s, off + 8),
+            fetch64(s, off + 16),
+            fetch64(s, off + 24),
+            a,
+            b,
+        )
+    }
+
+    fn hash_len_33_to_64(s: &[u8]) -> u64 {
+        let len = s.len();
+        let mut z = fetch64(s, 24);
+        let mut a = fetch64(s, 0)
+            .wrapping_add((len as u64).wrapping_add(fetch64(s, len - 16)).wrapping_mul(K0));
+        let mut b = rotate(a.wrapping_add(z), 52);
+        let mut c = rotate(a, 37);
+        a = a.wrapping_add(fetch64(s, 8));
+        c = c.wrapping_add(rotate(a, 7));
+        a = a.wrapping_add(fetch64(s, 16));
+        let vf = a.wrapping_add(z);
+        let vs = b.wrapping_add(rotate(a, 31)).wrapping_add(c);
+        a = fetch64(s, 16).wrapping_add(fetch64(s, len - 32));
+        z = fetch64(s, len - 8);
+        b = rotate(a.wrapping_add(z), 52);
+        c = rotate(a, 37);
+        a = a.wrapping_add(fetch64(s, len - 24));
+        c = c.wrapping_add(rotate(a, 7));
+        a = a.wrapping_add(fetch64(s, len - 16));
+        let wf = a.wrapping_add(z);
+        let ws = b.wrapping_add(rotate(a, 31)).wrapping_add(c);
+        let r = shift_mix(
+            vf.wrapping_add(ws)
+                .wrapping_mul(K2)
+                .wrapping_add(wf.wrapping_add(vs).wrapping_mul(K0)),
+        );
+        shift_mix(r.wrapping_mul(K0).wrapping_add(vs)).wrapping_mul(K2)
+    }
+
+    pub fn city_hash_64(s: &[u8]) -> u64 {
+        let len = s.len();
+        if len <= 32 {
+            if len <= 16 {
+                return hash_len_0_to_16(s);
+            } else {
+                return hash_len_17_to_32(s);
+            }
+        } else if len <= 64 {
+            return hash_len_33_to_64(s);
+        }
+
+        let mut x = fetch64(s, 0);
+        let mut y = fetch64(s, len - 16) ^ K1;
+        let mut z = fetch64(s, len - 56) ^ K0;
+        let mut v = weak_hash_len_32_slice(s, len - 64, len as u64, y);
+        let mut w = weak_hash_len_32_slice(s, len - 32, (len as u64).wrapping_mul(K1), K0);
+        z = z.wrapping_add(shift_mix(v.1).wrapping_mul(K1));
+        x = rotate(z.wrapping_add(x), 39).wrapping_mul(K1);
+        y = rotate(y, 33).wrapping_mul(K1);
+
+        let mut rem = (len - 1) & !63usize;
+        let mut off = 0usize;
+        loop {
+            x = rotate(
+                x.wrapping_add(y)
+                    .wrapping_add(v.0)
+                    .wrapping_add(fetch64(s, off + 16)),
+                37,
+            )
+            .wrapping_mul(K1);
+            y = rotate(
+                y.wrapping_add(v.1).wrapping_add(fetch64(s, off + 48)),
+                42,
+            )
+            .wrapping_mul(K1);
+            x ^= w.1;
+            y ^= v.0;
+            z = rotate(z ^ w.0, 33);
+            v = weak_hash_len_32_slice(s, off, v.1.wrapping_mul(K1), x.wrapping_add(w.0));
+            w = weak_hash_len_32_slice(s, off + 32, z.wrapping_add(w.1), y);
+            std::mem::swap(&mut z, &mut x);
+            off += 64;
+            rem -= 64;
+            if rem == 0 {
+                break;
+            }
+        }
+        hash_len_16(
+            hash_len_16(v.0, w.0)
+                .wrapping_add(shift_mix(y).wrapping_mul(K1))
+                .wrapping_add(z),
+            hash_len_16(v.1, w.1).wrapping_add(x),
+        )
+    }
+
+    pub fn mozilla_install_hash_utf16le(path_str: &str) -> String {
+        let trimmed = path_str
+            .strip_prefix(r"\\?\")
+            .unwrap_or(path_str)
+            .trim_end_matches(['\\', '/']);
+        let mut bytes = Vec::with_capacity(trimmed.len() * 2);
+        for unit in trimmed.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        format!("{:016X}", city_hash_64(&bytes))
+    }
+}
+
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = canon.to_string_lossy();
+        s.strip_prefix(r"\\?\")
+            .unwrap_or(&s)
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+fn remove_stale_policies_json(runtime_dir: &Path) {
+    let dist_dir = runtime_dir.join("distribution");
+    let stale_policies = dist_dir.join("policies.json");
+    if stale_policies.exists() {
+        let _ = std::fs::remove_file(&stale_policies);
+    }
+    if dist_dir.is_dir() {
+        if std::fs::read_dir(&dist_dir).map_or(false, |mut d| d.next().is_none()) {
+            let _ = std::fs::remove_dir(&dist_dir);
+        }
+    }
+}
+
+/// Автоисправление зависшего обновления Gecko со статусом `pending-service` -> `pending`
+/// строго для каталога `runtime_dir` самого LittleChrome (по точному CityHash64 v1.0.3,
+/// никогда не затрагивая системный Firefox).
+fn heal_pending_service_updates(runtime_dir: &Path, logger: &Logger) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut hashes: Vec<String> = Vec::new();
+        let mut push_path_hashes = |p: &Path| {
+            let raw = p.to_string_lossy().to_string();
+            let h_orig = cityhash_v103::mozilla_install_hash_utf16le(&raw);
+            if !hashes.contains(&h_orig) {
+                hashes.push(h_orig);
+            }
+            let h_lower = cityhash_v103::mozilla_install_hash_utf16le(&raw.to_lowercase());
+            if !hashes.contains(&h_lower) {
+                hashes.push(h_lower);
+            }
+        };
+        if let Ok(canon) = std::fs::canonicalize(runtime_dir) {
+            push_path_hashes(&canon);
+        }
+        push_path_hashes(runtime_dir);
+
+        let mut base_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(pd) = std::env::var("PROGRAMDATA") {
+            base_dirs.push(
+                PathBuf::from(pd)
+                    .join("Mozilla-1de4eec8-1241-4177-a864-e594e8d1fb38")
+                    .join("updates"),
+            );
+        }
+        if let Ok(la) = std::env::var("LOCALAPPDATA") {
+            base_dirs.push(PathBuf::from(la).join("Mozilla").join("updates"));
+        }
+
+        for base in base_dirs {
+            for hash in &hashes {
+                let update_dir = base.join(hash);
+                let status_path = update_dir.join("updates").join("0").join("update.status");
+                let Ok(status_raw) = std::fs::read_to_string(&status_path) else {
+                    continue;
+                };
+                if status_raw.trim().starts_with("pending-service") {
+                    if std::fs::write(&status_path, "pending\n").is_ok() {
+                        let active_xml = update_dir.join("active-update.xml");
+                        if let Ok(xml) = std::fs::read_to_string(&active_xml) {
+                            if xml.contains("state=\"pending-service\"") {
+                                let fixed = xml.replace(
+                                    "state=\"pending-service\"",
+                                    "state=\"pending\"",
+                                );
+                                let _ = std::fs::write(&active_xml, fixed);
+                            }
+                        }
+                        logger.log(&format!(
+                            "[littlechrome] Исправлен статус обновления pending-service -> pending ({})",
+                            update_dir.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (runtime_dir, logger);
+    }
+}
+
 fn fatal_exit(logger: Option<&Logger>, msg: &str) -> ! {
     if let Some(l) = logger {
         l.log(&format!("[ошибка] {msg}"));
@@ -467,7 +777,7 @@ fn main() {
             &project_root,
             &current_exe,
             &ico_path,
-            "1.1.4",
+            "1.1.5",
         ) {
             fatal_exit(None, &format!("Ошибка регистрации браузера по умолчанию: {e}"));
         }
@@ -491,8 +801,8 @@ fn main() {
         Some(p) => p,
         None => fatal_exit(
             Some(&logger),
-            "Движок Gecko (Firefox) не найден ни в папке runtime/, ни в системе.\n\n\
-             Скачайте полную сборку LittleChrome со встроенным движком или установите Firefox Developer Edition.",
+            "Движок браузера не найден ни в папке runtime/, ни в системе.\n\n\
+             Скачайте полную сборку LittleChrome со встроенным движком.",
         ),
     };
 
@@ -535,6 +845,14 @@ fn main() {
     //     Имя «LittleChrome» в Windows/Диспетчере задач и на панели задач обеспечивается через MuiCache,
     //     ярлык Меню «Пуск» с AppUserModelID `LittleChrome.Browser` + `win_brand.rs` + `main-window.ico`!
     win_brand::sync_all_muicache_names(&project_root, &current_exe, Some(&firefox_bin));
+    let bundled_runtime_dir = project_root.join("runtime");
+    let is_bundled_runtime = firefox_bin
+        .parent()
+        .map_or(false, |p| paths_refer_to_same_dir(p, &bundled_runtime_dir));
+    if is_bundled_runtime {
+        remove_stale_policies_json(&bundled_runtime_dir);
+        heal_pending_service_updates(&bundled_runtime_dir, &logger);
+    }
     let launch_bin = firefox_bin.clone();
 
     // Дожидаемся готовности vault-server ТОЛЬКО если сразу открываем веб-интерфейс хранилища;
@@ -566,6 +884,8 @@ fn main() {
         .arg("-wait-for-browser")
         .arg("--start-debugger-server")
         .arg(rdp_port.to_string())
+        .env("MOZ_CRASHREPORTER_DISABLE", "1")
+        .env("MOZ_DISABLE_CONTENT_SANDBOX_TELEMETRY", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -608,14 +928,16 @@ fn main() {
             src
         }
     });
+    let ext_dir_init = extension_dir.clone();
+    let bootstrap_js_init = bootstrap_js.clone();
     let ext_logger = logger.clone();
 
     let ext_thread = std::thread::spawn(move || {
         let rt_logger = ext_logger.clone();
         match rdp::setup_browser_via_rdp(
             rdp_port,
-            &extension_dir,
-            bootstrap_js.as_deref(),
+            &ext_dir_init,
+            bootstrap_js_init.as_deref(),
             close_rdp_after_init,
             Duration::from_secs(20),
             move |runtime_status| match runtime_status {
@@ -640,16 +962,16 @@ fn main() {
     });
 
     // 5. Фоновое переименование заголовка, иконка «Минимализм» и AppUserModelID/RelaunchCommand
-    //    (Condvar обеспечивает мгновенное пробуждение < 0.1мс при выходе вместо 5с блокировки sleep!)
-    let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
-    let brand_stop = Arc::clone(&stop_signal);
+    //    (Condvar обеспечивает мгновенное пробуждение < 0.1мс при выходе или перезапуске после обновления!)
+    let brand_signal = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let brand_stop = Arc::clone(&brand_signal);
     let brand_ico_path = ico_path.clone();
     let brand_root = project_root.clone();
     let exe_path = current_exe.clone();
     let brand_thread = std::thread::spawn(move || {
         win_brand::init_com_for_thread();
         // Обновляем ярлык Меню «Пуск» с PKEY_AppUserModel_ID = "LittleChrome.Browser",
-        // чтобы панель задач Windows всегда отображала «LittleChrome» вместо «Firefox Developer Edition»!
+        // чтобы панель задач Windows всегда отображала «LittleChrome»!
         win_brand::ensure_start_menu_shortcut(&exe_path, &brand_root, &brand_ico_path);
         let mut icons = win_brand::WindowIconHandles::load(&brand_ico_path);
         let mut last_ico_mtime = std::fs::metadata(&brand_ico_path)
@@ -671,9 +993,14 @@ fn main() {
         let mut fast_polls: u32 = 0;
         loop {
             {
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if *guard {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.0 {
                     break;
+                }
+                if guard.1 {
+                    guard.1 = false;
+                    seen.clear();
+                    fast_polls = 0;
                 }
             }
             // Если пользователь сменил иконку браузера в настройках — мгновенно перечитываем .ico!
@@ -692,7 +1019,7 @@ fn main() {
                 win_brand::trim_current_process_ws();
             }
             let sleep_ms = if all_branded {
-                2000
+                5000
             } else if fast_polls < 150 {
                 fast_polls += 1;
                 25
@@ -701,34 +1028,86 @@ fn main() {
             };
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let (guard, _) = cvar
-                .wait_timeout_while(guard, Duration::from_millis(sleep_ms), |stopped| !*stopped)
+                .wait_timeout_while(guard, Duration::from_millis(sleep_ms), |st| !st.0 && !st.1)
                 .unwrap_or_else(|e| e.into_inner());
-            if *guard {
+            if guard.0 {
                 break;
             }
         }
     });
 
     // Ждём завершения браузера: в продакшн-режиме (где DevToolsServer закрывается после init)
-    // отслеживаем активные процессы через Win32 Job Object (50мс опрос ради чистого выхода < 0.7с).
+    // отслеживаем активные процессы через Win32 Job Object и при перезапуске движка после установки
+    // обновления автоматически переподключаем bootstrap + расширение LittleChrome!
     let _ = ff_child.wait();
     let _ = ext_thread.join();
 
+    let rdp_addr = format!("127.0.0.1:{rdp_port}");
     if close_rdp_after_init && browser_job.is_attached() {
+        let mut last_reinject_at: Option<Instant> = None;
         while browser_job.active_processes() > 0 {
-            std::thread::sleep(Duration::from_millis(50));
+            let cooldown_ok = last_reinject_at
+                .map_or(true, |t| t.elapsed() >= Duration::from_secs(3));
+            if cooldown_ok && is_port_open(&rdp_addr) {
+                logger.log(
+                    "[littlechrome] Обнаружен перезапуск движка (установка обновления) — повторное подключение LittleChrome...",
+                );
+                if is_bundled_runtime {
+                    remove_stale_policies_json(&bundled_runtime_dir);
+                }
+                let _ = firefox::sync_profile(&template_dir, &profile_dir, Some(&ico_path));
+                win_brand::sync_all_muicache_names(&project_root, &current_exe, Some(&firefox_bin));
+                {
+                    let (lock, cvar) = &*brand_signal;
+                    if let Ok(mut st) = lock.lock() {
+                        st.1 = true;
+                    }
+                    cvar.notify_all();
+                }
+                let rt_logger = logger.clone();
+                match rdp::setup_browser_via_rdp(
+                    rdp_port,
+                    &extension_dir,
+                    bootstrap_js.as_deref(),
+                    close_rdp_after_init,
+                    Duration::from_secs(20),
+                    move |runtime_status| match runtime_status {
+                        Ok(status) => rt_logger.log(&format!(
+                            "[littlechrome] Runtime-модуль переподключён после обновления ({status})"
+                        )),
+                        Err(e) => rt_logger.log(&format!(
+                            "[предупреждение] Runtime-модуль после обновления: {e}"
+                        )),
+                    },
+                ) {
+                    Ok(res) => {
+                        logger.log(&format!(
+                            "[littlechrome] Встроенный модуль переподключён после обновления ({})",
+                            res.addon_id
+                        ));
+                    }
+                    Err(e) => {
+                        logger.log(&format!(
+                            "[предупреждение] Ошибка RDP-переподключения после обновления: {e}"
+                        ));
+                    }
+                }
+                last_reinject_at = Some(Instant::now());
+                std::thread::sleep(Duration::from_millis(1500));
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(80));
         }
     } else {
-        let rdp_addr = format!("127.0.0.1:{rdp_port}");
         while is_port_open(&rdp_addr) || browser_job.active_processes() > 0 {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
 
     {
-        let (lock, cvar) = &*stop_signal;
-        if let Ok(mut stopped) = lock.lock() {
-            *stopped = true;
+        let (lock, cvar) = &*brand_signal;
+        if let Ok(mut st) = lock.lock() {
+            st.0 = true;
         }
         cvar.notify_all();
     }
@@ -768,5 +1147,28 @@ mod tests {
         assert!(!job.handle.is_null());
         assert!(!job.is_attached());
         assert_eq!(job.active_processes(), 0);
+    }
+
+    #[test]
+    fn test_mozilla_cityhash64_v103_install_hashes() {
+        assert_eq!(
+            cityhash_v103::mozilla_install_hash_utf16le(
+                r"C:\Users\rewot\AppData\Local\Programs\LittleChrome\runtime"
+            ),
+            "EDD23A5D540DA57A"
+        );
+        assert_eq!(
+            cityhash_v103::mozilla_install_hash_utf16le(
+                r"C:\Program Files\Firefox Developer Edition"
+            ),
+            "CA9422711AE1A81C"
+        );
+        // Trailing backslash and verbatim \\?\ prefix are normalized cleanly
+        assert_eq!(
+            cityhash_v103::mozilla_install_hash_utf16le(
+                r"\\?\C:\Users\rewot\AppData\Local\Programs\LittleChrome\runtime\"
+            ),
+            "EDD23A5D540DA57A"
+        );
     }
 }

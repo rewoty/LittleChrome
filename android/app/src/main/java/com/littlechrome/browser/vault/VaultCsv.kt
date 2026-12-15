@@ -1,6 +1,9 @@
 package com.littlechrome.browser.vault
 
+import com.littlechrome.browser.engine.LittleChromeNative
 import com.littlechrome.browser.engine.UrlHelper
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.UUID
 
 /**
@@ -66,6 +69,44 @@ object VaultCsv {
     }
 
     fun parseChromePasswordsCsv(text: String): List<VaultItem> {
+        val now = System.currentTimeMillis()
+        if (LittleChromeNative.isLoaded) {
+            val nativeJson = LittleChromeNative.vaultParseCsv(text, now)
+            if (nativeJson != null) {
+                val root = runCatching { JSONObject(nativeJson) }.getOrNull()
+                if (root != null) {
+                    if (!root.optBoolean("ok", false)) {
+                        val err = root.optString(
+                            "error",
+                            "Не найдены колонки url / password. Выберите CSV-файл паролей (Chrome, Firefox, Bitwarden или LittleChrome).",
+                        )
+                        throw IllegalArgumentException(err)
+                    }
+                    val itemsArr = root.optJSONArray("items")
+                    if (itemsArr != null) {
+                        val parsed = ArrayList<VaultItem>(itemsArr.length())
+                        for (i in 0 until itemsArr.length()) {
+                            val obj = itemsArr.optJSONObject(i) ?: continue
+                            parsed.add(
+                                VaultItem(
+                                    id = obj.optString("id", UUID.randomUUID().toString()),
+                                    name = obj.optString("name", ""),
+                                    url = obj.optString("url", ""),
+                                    username = obj.optString("username", ""),
+                                    password = obj.optString("password", ""),
+                                    notes = obj.optString("note", "").ifEmpty { obj.optString("notes", "") },
+                                    createdAt = obj.optLong("createdAt", now),
+                                    updatedAt = obj.optLong("updatedAt", now),
+                                    deleted = obj.optBoolean("deleted", false),
+                                )
+                            )
+                        }
+                        return parsed
+                    }
+                }
+            }
+        }
+
         val rows = parseCsvRows(text)
         if (rows.size < 2) return emptyList()
 
@@ -85,7 +126,6 @@ object VaultCsv {
             )
         }
 
-        val now = System.currentTimeMillis()
         val imported = mutableListOf<VaultItem>()
         for (rIdx in 1 until rows.size) {
             val r = rows[rIdx]
@@ -124,6 +164,25 @@ object VaultCsv {
     }
 
     fun exportChromePasswordsCsv(items: List<VaultItem>): String {
+        if (LittleChromeNative.isLoaded) {
+            val arr = JSONArray()
+            for (item in items) {
+                val obj = JSONObject()
+                obj.put("id", item.id)
+                obj.put("name", item.name)
+                obj.put("url", item.url)
+                obj.put("username", item.username)
+                obj.put("password", item.password)
+                obj.put("note", item.notes)
+                obj.put("createdAt", item.createdAt)
+                obj.put("updatedAt", item.updatedAt)
+                obj.put("deleted", item.deleted)
+                arr.put(obj)
+            }
+            val nativeCsv = LittleChromeNative.vaultExportCsv(arr.toString())
+            if (!nativeCsv.isNullOrEmpty()) return nativeCsv
+        }
+
         val sb = StringBuilder()
         sb.append("name,url,username,password,note")
         for (item in items) {

@@ -8,6 +8,7 @@ pub struct ProcessMemoryMetrics {
     pub working_set_bytes: u64,
     pub commit_bytes: u64,
     pub page_fault_count: u32,
+    pub cpu_time_100ns: u64,
 }
 
 /// Win32 `PROCESS_MEMORY_COUNTERS_EX2` (96 байт на x64).
@@ -133,6 +134,21 @@ mod win_impl {
         })
     }
 
+    /// Читает суммарное CPU-время процесса (Kernel + User, 100 нс) по уже открытому дескриптору
+    /// (`PROCESS_QUERY_LIMITED_INFORMATION`) без лишних OpenProcess/CloseHandle.
+    #[inline]
+    unsafe fn read_cpu_time_by_handle(h_proc: *mut c_void) -> u64 {
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        if GetProcessTimes(h_proc, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+            filetime_to_u64(kernel).saturating_add(filetime_to_u64(user))
+        } else {
+            0
+        }
+    }
+
     /// Читает точные метрики памяти процесса по уже открытому дескриптору
     /// (достаточно `PROCESS_QUERY_LIMITED_INFORMATION`).
     pub(crate) unsafe fn read_process_memory_by_handle(
@@ -159,6 +175,7 @@ mod win_impl {
                 working_set_bytes: pmc2.working_set_size as u64,
                 commit_bytes: pmc2.private_usage as u64,
                 page_fault_count: pmc2.page_fault_count,
+                cpu_time_100ns: read_cpu_time_by_handle(h_proc),
             });
         }
 
@@ -179,6 +196,7 @@ mod win_impl {
                     working_set_bytes: vm2.working_set_size as u64,
                     commit_bytes: vm2.private_usage as u64,
                     page_fault_count: vm2.page_fault_count,
+                    cpu_time_100ns: read_cpu_time_by_handle(h_proc),
                 });
             }
         }
@@ -199,6 +217,7 @@ mod win_impl {
                 working_set_bytes: pmc.working_set_size as u64,
                 commit_bytes: pmc.private_usage as u64,
                 page_fault_count: pmc.page_fault_count,
+                cpu_time_100ns: read_cpu_time_by_handle(h_proc),
             });
         }
 

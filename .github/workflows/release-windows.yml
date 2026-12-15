@@ -33,15 +33,20 @@ jobs:
       - name: Build Windows release binaries
         run: cargo build --workspace --release
 
-      - name: Verify LittleChrome & Setup PE metadata
+      - name: Verify LittleChrome, Engine & Setup PE metadata
         shell: pwsh
         run: |
           $exe = Get-Item "target\release\littlechrome.exe"
+          $server = Get-Item "target\release\vault-server.exe"
           $setup = Get-Item "target\release\littlechrome-setup.exe"
           Write-Host "littlechrome.exe: $($exe.Length) bytes | FileDescription='$($exe.VersionInfo.FileDescription)'"
+          Write-Host "vault-server.exe: $($server.Length) bytes | FileDescription='$($server.VersionInfo.FileDescription)'"
           Write-Host "littlechrome-setup.exe: $($setup.Length) bytes | FileDescription='$($setup.VersionInfo.FileDescription)'"
           if ($exe.VersionInfo.FileDescription -ne "LittleChrome") {
             throw "Expected FileDescription='LittleChrome', got '$($exe.VersionInfo.FileDescription)'"
+          }
+          if ($server.VersionInfo.FileDescription -ne "LittleChrome Engine") {
+            throw "Expected FileDescription='LittleChrome Engine', got '$($server.VersionInfo.FileDescription)'"
           }
 
       - name: Download & extract official signed Gecko engine (Widevine DRM intact) + Tor Expert Bundle
@@ -68,7 +73,7 @@ jobs:
             Write-Warning "firefox.exe.sig not present in archive (checking xul.dll.sig)"
           }
 
-          # 2. Official Tor Expert Bundle Win64 (for native .onion support — 0 MB RAM until .onion is opened)
+          # 2. Official Tor Expert Bundle Win64 (on-demand Tor engine — 0 MB RAM in normal browsing)
           try {
             $page = (Invoke-WebRequest -Uri "https://www.torproject.org/download/tor/" -UseBasicParsing).Content
             $m = [regex]::Match($page, 'https://archive\.torproject\.org/tor-package-archive/torbrowser/[^"''\s]+/tor-expert-bundle-windows-x86_64-[^"''\s]+\.tar\.gz')
@@ -104,15 +109,12 @@ jobs:
           Copy-Item "extension" "$stage\extension" -Recurse -Force
           Copy-Item "README.md" "$stage\README.md" -Force
 
-          # 3. Bundled unmodified signed Gecko engine (so users never need to download Firefox separately!)
-          $skipNames = @("uninstall", "install.log", "installation_telemetry.json", "updater.exe", "updater.ini", "update-settings.ini", "maintenanceservice.exe", "maintenanceservice_installer.exe", "defaultagent.exe", "default-browser-agent.exe", "defaultagent_localized.ini", "pingsender.exe", "crashreporter.exe")
+          # 3. Bundled unmodified signed Gecko engine (preserve all core/ files for partial .mar updates!)
+          $skipNames = @("install.log", "installation_telemetry.json")
           Get-ChildItem "vendor-dl\gecko\core" -Force | Where-Object { $skipNames -notcontains $_.Name.ToLowerInvariant() } | ForEach-Object {
             Copy-Item $_.FullName (Join-Path "$stage\runtime" $_.Name) -Recurse -Force
           }
-          if (Test-Path "firefox-profile\policies.json") {
-            New-Item -ItemType Directory -Path "$stage\runtime\distribution" -Force | Out-Null
-            Copy-Item "firefox-profile\policies.json" "$stage\runtime\distribution\policies.json" -Force
-          }
+          Get-ChildItem "$stage\runtime\uninstall" -Filter "*.log" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
           # 4. Bundled Tor Expert Bundle (if downloaded)
           if (Test-Path "vendor-dl\tor\tor\tor.exe") {

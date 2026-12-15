@@ -196,6 +196,12 @@ label span.accesskey {
 #appMenu-library-bookmarks-button,
 #PanelUI-fxa-menu-setup-sync-button,
 #sync-button,
+#appMenu-managed-notice,
+[data-l10n-id="appmenu-managed-by-organization"],
+.panel-banner-item[data-l10n-id*="managed"],
+#feedbackPage,
+#helpShowTour2,
+#menu_HelpPopup_reportPhishingtoolmenu,
 #context-ask-chat,
 #menu_askChat,
 [data-l10n-id*="ai-chatbot"],
@@ -211,10 +217,31 @@ label span.accesskey {
 }
 
 /* Кнопка удаления локальных виджетов («Закладки», «Вкладки», «Журнал», «Действия»), «Вернуть скрытые виджеты» и «Настройки» в адресной строке */
-.searchmode-switcher-panel-list .searchmode-switcher-local,
-.searchmode-switcher-panel-list .searchmode-switcher-panel-search-settings-button {
+.searchmode-switcher-panel-list {
+  min-width: 268px !important;
+}
+
+.searchmode-switcher-panel-list .searchmode-switcher-local:not([hidden]):not(.lc-urlbar-hidden),
+.searchmode-switcher-panel-list .searchmode-switcher-panel-search-settings-button:not([hidden]):not(.lc-urlbar-hidden) {
+  display: block !important;
+  width: 100% !important;
+  align-self: stretch !important;
+  box-sizing: border-box !important;
   position: relative !important;
-  padding-inline-end: 30px !important;
+  padding-inline-end: 0 !important;
+}
+
+.searchmode-switcher-panel-list .searchmode-switcher-local::part(button),
+.searchmode-switcher-panel-list .searchmode-switcher-panel-search-settings-button::part(button) {
+  width: 100% !important;
+  box-sizing: border-box !important;
+  padding-inline-end: 36px !important;
+  justify-content: flex-start !important;
+}
+
+.searchmode-switcher-panel-list .searchmode-switcher-local::part(label),
+.searchmode-switcher-panel-list .searchmode-switcher-panel-search-settings-button::part(label) {
+  position: static !important;
 }
 
 .searchmode-switcher-panel-list .lc-local-mode-del {
@@ -242,21 +269,46 @@ label span.accesskey {
   color: #f28b82 !important;
 }
 
-.searchmode-switcher-panel-list .lc-local-mode-restore {
+.searchmode-switcher-panel-list .lc-local-mode-restore:not([hidden]):not(.lc-urlbar-hidden) {
   position: relative !important;
   display: flex !important;
   align-items: center !important;
+  justify-content: space-between !important;
   gap: 8px !important;
-  padding: 6px 32px 6px 12px !important;
+  width: 100% !important;
+  box-sizing: border-box !important;
+  padding: 6px 8px 6px 12px !important;
   font-size: 12px !important;
   opacity: 0.8 !important;
   cursor: pointer !important;
   border-radius: 6px !important;
 }
 
+.searchmode-switcher-panel-list .lc-local-mode-restore .lc-local-mode-restore-label {
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+
+.searchmode-switcher-panel-list .lc-local-mode-restore .lc-local-mode-del {
+  position: static !important;
+  top: auto !important;
+  right: auto !important;
+  transform: none !important;
+  flex: 0 0 20px !important;
+  margin-inline-start: auto !important;
+}
+
 .searchmode-switcher-panel-list .lc-local-mode-restore:hover {
   opacity: 1 !important;
   background-color: var(--lc-btn-hover) !important;
+}
+
+.searchmode-switcher-panel-list [hidden],
+.searchmode-switcher-panel-list .lc-urlbar-hidden {
+  display: none !important;
 }
 
 /* Заменяем синюю иконку Firefox Developer на минималистичный логотип LittleChrome на новых/системных вкладках и в бейдже «LittleChrome» адресной строки */

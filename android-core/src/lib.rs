@@ -8,10 +8,17 @@ use std::sync::{Mutex, OnceLock};
 
 use littlechrome_engine::{
     android_governor::{AndroidMemoryGovernor, ACTION_NONE},
-    filter, linux_mem, url_core,
+    filter, linux_mem,
+    translator::{parse_clients5_response, TranslateEngine},
+    url_core, vault_crypto, vault_csv,
 };
 
 static ANDROID_GOVERNOR: OnceLock<Mutex<AndroidMemoryGovernor>> = OnceLock::new();
+static ANDROID_TRANSLATOR: OnceLock<TranslateEngine> = OnceLock::new();
+
+fn translator() -> &'static TranslateEngine {
+    ANDROID_TRANSLATOR.get_or_init(|| TranslateEngine::new(5000))
+}
 
 fn get_string(env: &mut JNIEnv, s: JString) -> String {
     env.get_string(&s)
@@ -31,7 +38,7 @@ pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_n
     _class: JClass,
 ) -> jstring {
     let ver = format!(
-        "littlechrome-rust-core/1.1.2 (rules={})",
+        "littlechrome-rust-core/1.1.5 (rules={})",
         filter::blocked_domain_count()
     );
     new_jstring(&mut env, &ver)
@@ -171,4 +178,208 @@ pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_n
         Err(_) => ACTION_NONE,
     };
     action as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeTranslatePlanBatch(
+    mut env: JNIEnv,
+    _class: JClass,
+    texts_json: JString,
+    target_lang: JString,
+) -> jstring {
+    let texts_str = get_string(&mut env, texts_json);
+    let target_str = get_string(&mut env, target_lang);
+    let texts: Vec<String> = match serde_json::from_str(&texts_str) {
+        Ok(v) => v,
+        Err(_) => return new_jstring(&mut env, ""),
+    };
+    let plan = translator().plan_batch(&texts, &target_str, 25, 2400);
+    let json = serde_json::to_string(&plan).unwrap_or_default();
+    new_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeTranslateCommitBatch(
+    mut env: JNIEnv,
+    _class: JClass,
+    target_lang: JString,
+    pairs_json: JString,
+) -> jint {
+    let target_str = get_string(&mut env, target_lang);
+    let pairs_str = get_string(&mut env, pairs_json);
+    let pairs: Vec<(String, String)> = match serde_json::from_str(&pairs_str) {
+        Ok(v) => v,
+        Err(_) => return 0,
+    };
+    translator().commit_results(&target_str, &pairs) as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeTranslateParseClients5(
+    mut env: JNIEnv,
+    _class: JClass,
+    raw_json: JString,
+    expected_len: jint,
+) -> jstring {
+    let raw = get_string(&mut env, raw_json);
+    let expected = expected_len.max(0) as usize;
+    match parse_clients5_response(&raw, expected) {
+        Some(items) => {
+            let json = serde_json::to_string(&items).unwrap_or_default();
+            new_jstring(&mut env, &json)
+        }
+        None => new_jstring(&mut env, ""),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeTranslateClearCache(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    let cleared = translator().stats().entries;
+    translator().clear();
+    cleared as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeVaultDeriveKeysJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    email: JString,
+    master_password: JString,
+) -> jstring {
+    let email_str = get_string(&mut env, email);
+    let password_str = get_string(&mut env, master_password);
+    let keys = vault_crypto::derive_keys(&email_str, &password_str);
+    let json = serde_json::json!({
+        "encryptionKeyB64": keys.encryption_key_b64,
+        "authHash": keys.auth_hash,
+    })
+    .to_string();
+    new_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeVaultEncryptJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    key_b64: JString,
+    plaintext_json: JString,
+) -> jstring {
+    let key_str = get_string(&mut env, key_b64);
+    let plain_str = get_string(&mut env, plaintext_json);
+    match vault_crypto::encrypt_json(&key_str, &plain_str) {
+        Ok(payload) => {
+            let json = serde_json::json!({
+                "iv": payload.iv,
+                "ciphertext": payload.ciphertext,
+            })
+            .to_string();
+            new_jstring(&mut env, &json)
+        }
+        Err(_) => new_jstring(&mut env, ""),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeVaultDecryptJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    key_b64: JString,
+    iv_b64: JString,
+    ciphertext_b64: JString,
+) -> jstring {
+    let key_str = get_string(&mut env, key_b64);
+    let iv_str = get_string(&mut env, iv_b64);
+    let ct_str = get_string(&mut env, ciphertext_b64);
+    match vault_crypto::decrypt_json(&key_str, &iv_str, &ct_str) {
+        Ok(plain) => new_jstring(&mut env, &plain),
+        Err(_) => new_jstring(&mut env, ""),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeVaultMergeJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    local_json: JString,
+    remote_json: JString,
+) -> jstring {
+    let local_str = get_string(&mut env, local_json);
+    let remote_str = get_string(&mut env, remote_json);
+    match vault_crypto::merge_vaults(&local_str, &remote_str) {
+        Ok(merged) => new_jstring(&mut env, &merged),
+        Err(_) => new_jstring(&mut env, ""),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeVaultGeneratePassword(
+    mut env: JNIEnv,
+    _class: JClass,
+    length: jint,
+    upper: jboolean,
+    lower: jboolean,
+    digits: jboolean,
+    symbols: jboolean,
+) -> jstring {
+    let len = length.max(0) as usize;
+    let pwd = vault_crypto::generate_password(
+        len,
+        upper != JNI_FALSE,
+        lower != JNI_FALSE,
+        digits != JNI_FALSE,
+        symbols != JNI_FALSE,
+    );
+    new_jstring(&mut env, &pwd)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeVaultEvaluateStrengthJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    password: JString,
+) -> jstring {
+    let pwd = get_string(&mut env, password);
+    let strength = vault_crypto::evaluate_strength(&pwd);
+    let json = serde_json::json!({
+        "score": strength.score,
+        "label": strength.label,
+        "level": strength.level,
+    })
+    .to_string();
+    new_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeVaultParseCsvJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    csv_text: JString,
+    now_ms: jlong,
+) -> jstring {
+    let csv_str = get_string(&mut env, csv_text);
+    let now = now_ms.max(0) as u64;
+    let json = match vault_csv::parse_chrome_passwords_csv(&csv_str, now) {
+        Ok(items) => serde_json::json!({ "ok": true, "items": items }).to_string(),
+        Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+    };
+    new_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeVaultExportCsv(
+    mut env: JNIEnv,
+    _class: JClass,
+    items_json: JString,
+) -> jstring {
+    let json_str = get_string(&mut env, items_json);
+    match serde_json::from_str::<Vec<vault_csv::CsvVaultItem>>(&json_str) {
+        Ok(items) => {
+            let csv = vault_csv::export_chrome_passwords_csv(&items);
+            new_jstring(&mut env, &csv)
+        }
+        Err(_) => new_jstring(&mut env, ""),
+    }
 }

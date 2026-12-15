@@ -38,9 +38,6 @@ data class BrowserSettingsState(
     val privateSearchEngine: String = SEARCH_DUCKDUCKGO,
     val dnsProvider: String = DNS_CLOUDFLARE,
     val customDohUri: String = "",
-    val torOnionProxyEnabled: Boolean = false,
-    val torProxyHost: String = "127.0.0.1",
-    val torProxyPort: Int = 9050,
     val autoTranslateEnabled: Boolean = true,
     val translateTargetLang: String = "ru",
     val alwaysActiveHosts: Set<String> = emptySet(),
@@ -144,8 +141,28 @@ class BrowserSettings(context: Context) {
     private val _state = MutableStateFlow(load())
     val state: StateFlow<BrowserSettingsState> = _state.asStateFlow()
 
+    init {
+        cleanupLegacyTorProxyPrefs()
+        // Forcibly enable HTTPS-Only in all windows (normal + private) on every launch,
+        // including upgraded installs.
+        prefs.edit().putBoolean(KEY_HTTPS_ONLY, true).apply()
+    }
+
     val current: BrowserSettingsState
         get() = _state.value
+
+    private fun cleanupLegacyTorProxyPrefs() {
+        if (prefs.contains(KEY_LEGACY_TOR_PROXY_ENABLED) ||
+            prefs.contains(KEY_LEGACY_TOR_PROXY_HOST) ||
+            prefs.contains(KEY_LEGACY_TOR_PROXY_PORT)
+        ) {
+            prefs.edit()
+                .remove(KEY_LEGACY_TOR_PROXY_ENABLED)
+                .remove(KEY_LEGACY_TOR_PROXY_HOST)
+                .remove(KEY_LEGACY_TOR_PROXY_PORT)
+                .apply()
+        }
+    }
 
     private fun load(): BrowserSettingsState = BrowserSettingsState(
         themeMode = prefs.getString(KEY_THEME_MODE, BrowserSettingsState.THEME_DARK)
@@ -164,7 +181,7 @@ class BrowserSettings(context: Context) {
         autoHibernateBackgroundTabs = prefs.getBoolean(KEY_AUTO_HIBERNATE, true),
         tabSleepIdleMinutes = prefs.getInt(KEY_TAB_SLEEP_IDLE_MIN, 2).coerceIn(1, 60),
         trackerBlockerEnabled = prefs.getBoolean(KEY_TRACKER_BLOCKER, true),
-        httpsOnlyMode = prefs.getBoolean(KEY_HTTPS_ONLY, true),
+        httpsOnlyMode = true,
         doNotTrackEnabled = prefs.getBoolean(KEY_DO_NOT_TRACK, true),
         showMemoryPillInToolbar = prefs.getBoolean(KEY_SHOW_MEM_PILL, false),
         showHomeShortcuts = prefs.getBoolean(KEY_SHOW_HOME_SHORTCUTS, false),
@@ -177,9 +194,6 @@ class BrowserSettings(context: Context) {
         dnsProvider = prefs.getString(KEY_DNS_PROVIDER, BrowserSettingsState.DNS_CLOUDFLARE)
             ?: BrowserSettingsState.DNS_CLOUDFLARE,
         customDohUri = prefs.getString(KEY_CUSTOM_DOH_URI, "") ?: "",
-        torOnionProxyEnabled = prefs.getBoolean(KEY_TOR_PROXY_ENABLED, false),
-        torProxyHost = prefs.getString(KEY_TOR_PROXY_HOST, "127.0.0.1")?.ifBlank { "127.0.0.1" } ?: "127.0.0.1",
-        torProxyPort = prefs.getInt(KEY_TOR_PROXY_PORT, 9050).coerceIn(1, 65535),
         autoTranslateEnabled = prefs.getBoolean(KEY_AUTO_TRANSLATE, true),
         translateTargetLang = prefs.getString(KEY_TRANSLATE_LANG, "ru") ?: "ru",
         alwaysActiveHosts = (prefs.getStringSet(KEY_ALWAYS_ACTIVE_HOSTS, emptySet()) ?: emptySet())
@@ -195,8 +209,7 @@ class BrowserSettings(context: Context) {
             it.copy(
                 autoCleanIntervalSeconds = it.autoCleanIntervalSeconds.coerceIn(5, 86400),
                 tabSleepIdleMinutes = it.tabSleepIdleMinutes.coerceIn(1, 60),
-                torProxyPort = it.torProxyPort.coerceIn(1, 65535),
-                torProxyHost = it.torProxyHost.trim().ifEmpty { "127.0.0.1" },
+                httpsOnlyMode = true,
                 searchEngine = BrowserSettingsState.sanitizeNormalSearch(it.searchEngine),
                 privateSearchEngine = BrowserSettingsState.sanitizePrivateSearch(it.privateSearchEngine),
             )
@@ -211,7 +224,7 @@ class BrowserSettings(context: Context) {
             .putBoolean(KEY_AUTO_HIBERNATE, next.autoHibernateBackgroundTabs)
             .putInt(KEY_TAB_SLEEP_IDLE_MIN, next.tabSleepIdleMinutes)
             .putBoolean(KEY_TRACKER_BLOCKER, next.trackerBlockerEnabled)
-            .putBoolean(KEY_HTTPS_ONLY, next.httpsOnlyMode)
+            .putBoolean(KEY_HTTPS_ONLY, true)
             .putBoolean(KEY_DO_NOT_TRACK, next.doNotTrackEnabled)
             .putBoolean(KEY_SHOW_MEM_PILL, next.showMemoryPillInToolbar)
             .putBoolean(KEY_SHOW_HOME_SHORTCUTS, next.showHomeShortcuts)
@@ -219,9 +232,6 @@ class BrowserSettings(context: Context) {
             .putString(KEY_PRIVATE_SEARCH_ENGINE, next.privateSearchEngine)
             .putString(KEY_DNS_PROVIDER, next.dnsProvider)
             .putString(KEY_CUSTOM_DOH_URI, next.customDohUri.trim())
-            .putBoolean(KEY_TOR_PROXY_ENABLED, next.torOnionProxyEnabled)
-            .putString(KEY_TOR_PROXY_HOST, next.torProxyHost)
-            .putInt(KEY_TOR_PROXY_PORT, next.torProxyPort)
             .putBoolean(KEY_AUTO_TRANSLATE, next.autoTranslateEnabled)
             .putString(KEY_TRANSLATE_LANG, next.translateTargetLang)
             .putStringSet(
@@ -252,9 +262,9 @@ class BrowserSettings(context: Context) {
         private const val KEY_PRIVATE_SEARCH_ENGINE = "private_search_engine"
         private const val KEY_DNS_PROVIDER = "dns_provider"
         private const val KEY_CUSTOM_DOH_URI = "custom_doh_uri"
-        private const val KEY_TOR_PROXY_ENABLED = "tor_onion_proxy_enabled"
-        private const val KEY_TOR_PROXY_HOST = "tor_proxy_host"
-        private const val KEY_TOR_PROXY_PORT = "tor_proxy_port"
+        private const val KEY_LEGACY_TOR_PROXY_ENABLED = "tor_onion_proxy_enabled"
+        private const val KEY_LEGACY_TOR_PROXY_HOST = "tor_proxy_host"
+        private const val KEY_LEGACY_TOR_PROXY_PORT = "tor_proxy_port"
         private const val KEY_AUTO_TRANSLATE = "auto_translate_enabled"
         private const val KEY_TRANSLATE_LANG = "translate_target_lang"
         private const val KEY_ALWAYS_ACTIVE_HOSTS = "always_active_hosts"

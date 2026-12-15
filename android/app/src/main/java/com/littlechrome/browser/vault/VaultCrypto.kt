@@ -1,5 +1,6 @@
 package com.littlechrome.browser.vault
 
+import com.littlechrome.browser.engine.LittleChromeNative
 import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
@@ -66,6 +67,25 @@ object VaultCrypto {
     fun normalizeEmail(email: String): String = email.trim().lowercase()
 
     fun deriveKeys(email: String, masterPassword: String): DerivedVaultKeys {
+        if (LittleChromeNative.isLoaded) {
+            LittleChromeNative.vaultDeriveKeysJson(email, masterPassword)?.let { json ->
+                runCatching {
+                    val obj = JSONObject(json)
+                    val keyB64 = obj.optString("encryptionKeyB64", "")
+                    val authHash = obj.optString("authHash", "")
+                    if (keyB64.isNotEmpty() && authHash.isNotEmpty()) {
+                        val encBytes = Base64.getDecoder().decode(keyB64)
+                        if (encBytes.size == 32) {
+                            return DerivedVaultKeys(
+                                encryptionKey = SecretKeySpec(encBytes, "AES"),
+                                authHash = authHash,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         val normEmail = normalizeEmail(email)
         val masterSalt = "GeckoChromeVault:v1:master:$normEmail".toByteArray(StandardCharsets.UTF_8)
 
@@ -127,9 +147,27 @@ object VaultCrypto {
     }
 
     fun encryptVault(encryptionKey: SecretKey, vault: VaultData): EncryptedPayload {
+        val plaintextJson = serializeVault(vault)
+        if (LittleChromeNative.isLoaded) {
+            val keyBytes = encryptionKey.encoded
+            if (keyBytes != null && keyBytes.size == 32) {
+                val keyB64 = Base64.getEncoder().encodeToString(keyBytes)
+                LittleChromeNative.vaultEncryptJson(keyB64, plaintextJson)?.let { json ->
+                    runCatching {
+                        val obj = JSONObject(json)
+                        val iv = obj.optString("iv", "")
+                        val ciphertext = obj.optString("ciphertext", "")
+                        if (iv.isNotEmpty() && ciphertext.isNotEmpty()) {
+                            return EncryptedPayload(iv = iv, ciphertext = ciphertext)
+                        }
+                    }
+                }
+            }
+        }
+
         val iv = ByteArray(GCM_IV_BYTES)
         secureRandom.nextBytes(iv)
-        val plaintext = serializeVault(vault).toByteArray(StandardCharsets.UTF_8)
+        val plaintext = plaintextJson.toByteArray(StandardCharsets.UTF_8)
 
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, encryptionKey, GCMParameterSpec(GCM_TAG_BITS, iv))
@@ -143,6 +181,17 @@ object VaultCrypto {
     }
 
     fun decryptVault(encryptionKey: SecretKey, ivB64: String, ciphertextB64: String): VaultData {
+        if (LittleChromeNative.isLoaded) {
+            val keyBytes = encryptionKey.encoded
+            if (keyBytes != null && keyBytes.size == 32) {
+                val keyB64 = Base64.getEncoder().encodeToString(keyBytes)
+                val plainJson = LittleChromeNative.vaultDecryptJson(keyB64, ivB64, ciphertextB64)
+                if (!plainJson.isNullOrEmpty()) {
+                    return parseVault(plainJson)
+                }
+            }
+        }
+
         val decoder = Base64.getDecoder()
         val iv = decoder.decode(ivB64)
         val ciphertext = decoder.decode(ciphertextB64)
@@ -197,7 +246,7 @@ object VaultCrypto {
                         url = obj.optString("url", ""),
                         username = obj.optString("username", ""),
                         password = obj.optString("password", ""),
-                        notes = obj.optString("notes", ""),
+                        notes = obj.optString("notes", "").ifEmpty { obj.optString("note", "") },
                         createdAt = obj.optLong("createdAt", 0L),
                         updatedAt = obj.optLong("updatedAt", 0L),
                         deleted = obj.optBoolean("deleted", false),
@@ -217,6 +266,16 @@ object VaultCrypto {
     }
 
     fun mergeVaults(localVault: VaultData, remoteVault: VaultData): VaultData {
+        if (LittleChromeNative.isLoaded) {
+            val mergedJson = LittleChromeNative.vaultMergeJson(
+                serializeVault(localVault),
+                serializeVault(remoteVault),
+            )
+            if (!mergedJson.isNullOrEmpty()) {
+                runCatching { return parseVault(mergedJson) }
+            }
+        }
+
         val byId = LinkedHashMap<String, VaultItem>()
         for (item in remoteVault.items) {
             byId[item.id] = item
@@ -245,6 +304,17 @@ object VaultCrypto {
         useSymbols: Boolean = true,
     ): String {
         val safeLen = length.coerceIn(8, 64)
+        if (LittleChromeNative.isLoaded) {
+            val nativePwd = LittleChromeNative.vaultGeneratePassword(
+                safeLen,
+                useUpper,
+                useLower,
+                useDigits,
+                useSymbols,
+            )
+            if (!nativePwd.isNullOrEmpty()) return nativePwd
+        }
+
         val sets = mutableListOf<String>()
         if (useUpper) sets.add("ABCDEFGHJKLMNPQRSTUVWXYZ")
         if (useLower) sets.add("abcdefghijkmnopqrstuvwxyz")
@@ -270,6 +340,20 @@ object VaultCrypto {
     }
 
     fun evaluateStrength(password: String): PasswordStrength {
+        if (LittleChromeNative.isLoaded) {
+            LittleChromeNative.vaultEvaluateStrengthJson(password)?.let { json ->
+                runCatching {
+                    val obj = JSONObject(json)
+                    val score = obj.optInt("score", -1)
+                    val label = obj.optString("label", "")
+                    val level = obj.optString("level", "")
+                    if (score >= 0 && label.isNotEmpty() && level.isNotEmpty()) {
+                        return PasswordStrength(score = score, label = label, level = level)
+                    }
+                }
+            }
+        }
+
         if (password.isEmpty()) return PasswordStrength(0, "Пустой", "weak")
         var score = 0
         if (password.length >= 8) score++

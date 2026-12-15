@@ -215,12 +215,88 @@ pub(crate) fn eq_ignore_ascii_case_utf16(wide: &[u16], ascii_lower: &str) -> boo
     })
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedGecko {
+    pub pid: u32,
+    pub ppid: u32,
+    pub exe_lower: &'static str,
+    pub gecko_parent_pid: Option<u32>,
+    pub child_role: Option<ProcessRole>,
+    pub utility_sub_role: Option<String>,
+    pub has_wait_for_browser: bool,
+}
+
+/// Ограничивает список процессов Gecko строго деревом `known_parent_pid`:
+/// - если `known_parent_pid` = `Some(kp)` (`kp != 0`) и `kp` жив — включаем `kp`, его launcher,
+///   детей по `-parentPid` и потомков до 4 уровней;
+/// - если `known_parent_pid` = `Some(kp)` (`kp != 0`), но `kp` уже завершился — НИКОГДА не падаем
+///   на глобальное сканирование всех `firefox.exe` в системе! Включаем только доживающие процессы
+///   с `gecko_parent_pid == Some(kp)`;
+/// - если `known_parent_pid` = `None` или `Some(0)` — сохраняем старый unscoped-режим.
+pub(crate) fn scope_gecko_processes<'a>(
+    parsed: &'a [ParsedGecko],
+    known_parent_pid: Option<u32>,
+    ppid_map: &std::collections::HashMap<u32, u32>,
+) -> (Option<u32>, Vec<&'a ParsedGecko>) {
+    let gecko_pid_set: std::collections::HashSet<u32> = parsed.iter().map(|p| p.pid).collect();
+    let mut scoped: Vec<&'a ParsedGecko> = Vec::with_capacity(parsed.len());
+
+    match known_parent_pid.filter(|&pid| pid != 0) {
+        Some(kp) if gecko_pid_set.contains(&kp) => {
+            let root_ppid = ppid_map.get(&kp).copied().unwrap_or(0);
+            for p in parsed {
+                let is_root = p.pid == kp;
+                let is_launcher = p.pid == root_ppid && p.child_role.is_none();
+                let is_gecko_child = p.gecko_parent_pid == Some(kp);
+                let is_descendant = {
+                    let mut cur = p.ppid;
+                    let mut matched = false;
+                    for _ in 0..4 {
+                        if cur == kp {
+                            matched = true;
+                            break;
+                        }
+                        match ppid_map.get(&cur) {
+                            Some(&next) if next != cur && next != 0 => cur = next,
+                            _ => break,
+                        }
+                    }
+                    matched
+                };
+                if is_root || is_launcher || is_gecko_child || is_descendant {
+                    scoped.push(p);
+                }
+            }
+            (Some(kp), scoped)
+        }
+        Some(dead_kp) => {
+            for p in parsed {
+                if p.gecko_parent_pid == Some(dead_kp) {
+                    scoped.push(p);
+                }
+            }
+            (None, scoped)
+        }
+        None => {
+            // Без контекста parent_pid включаем все процессы Gecko,
+            // но plugin-container.exe только если его родитель — процесс Gecko.
+            for p in parsed {
+                if p.exe_lower == "plugin-container.exe" && !gecko_pid_set.contains(&p.ppid) {
+                    continue;
+                }
+                scoped.push(p);
+            }
+            (None, scoped)
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win_impl {
     use super::{
         classify_child_tokens, eq_ignore_ascii_case_utf16, extract_gecko_parent_pid,
-        extract_utility_sub_role, split_cmdline_lower, CachedPidMeta, ClassifiedProcess,
-        ProcessRole,
+        extract_utility_sub_role, scope_gecko_processes, split_cmdline_lower, CachedPidMeta,
+        ClassifiedProcess, ParsedGecko, ProcessRole,
     };
     use crate::metrics::get_nt_query_information_process;
     use std::collections::{HashMap, HashSet};
@@ -397,16 +473,6 @@ mod win_impl {
         exe_lower: &'static str,
     }
 
-    struct ParsedGecko {
-        pid: u32,
-        ppid: u32,
-        exe_lower: &'static str,
-        gecko_parent_pid: Option<u32>,
-        child_role: Option<ProcessRole>,
-        utility_sub_role: Option<String>,
-        has_wait_for_browser: bool,
-    }
-
     pub fn enumerate_classified_cached(
         known_parent_pid: Option<u32>,
         extension_pids: &[u32],
@@ -543,47 +609,8 @@ mod win_impl {
         }
 
         let gecko_pid_set: HashSet<u32> = parsed.iter().map(|p| p.pid).collect();
-
-        // Определяем скоуп: если задан known_parent_pid и он жив в снимке —
-        // ограничиваемся строго деревом этого parent_pid (+ его launcher-родитель и helpers).
-        let active_parent_pid = known_parent_pid.filter(|pid| *pid != 0 && gecko_pid_set.contains(pid));
-
-        let mut scoped: Vec<&ParsedGecko> = Vec::with_capacity(parsed.len());
-        if let Some(root_pid) = active_parent_pid {
-            let root_ppid = ppid_map.get(&root_pid).copied().unwrap_or(0);
-            for p in &parsed {
-                let is_root = p.pid == root_pid;
-                let is_launcher = p.pid == root_ppid && p.child_role.is_none();
-                let is_gecko_child = p.gecko_parent_pid == Some(root_pid);
-                let is_descendant = {
-                    let mut cur = p.ppid;
-                    let mut matched = false;
-                    for _ in 0..4 {
-                        if cur == root_pid {
-                            matched = true;
-                            break;
-                        }
-                        match ppid_map.get(&cur) {
-                            Some(&next) if next != cur && next != 0 => cur = next,
-                            _ => break,
-                        }
-                    }
-                    matched
-                };
-                if is_root || is_launcher || is_gecko_child || is_descendant {
-                    scoped.push(p);
-                }
-            }
-        } else {
-            // Без контекста parent_pid включаем все процессы Gecko,
-            // но plugin-container.exe только если его родитель — процесс Gecko.
-            for p in &parsed {
-                if p.exe_lower == "plugin-container.exe" && !gecko_pid_set.contains(&p.ppid) {
-                    continue;
-                }
-                scoped.push(p);
-            }
-        }
+        let (active_parent_pid, scoped) =
+            scope_gecko_processes(&parsed, known_parent_pid, &ppid_map);
 
         // Определяем, какие не-contentproc PID имеют contentproc-детей (это настоящие Parent-процессы)
         let mut parents_of_children: HashSet<u32> = HashSet::new();
@@ -736,6 +763,74 @@ mod tests {
         assert!(eq_ignore_ascii_case_utf16(&wide, "firefox.exe"));
         assert!(!eq_ignore_ascii_case_utf16(&wide, "chrome.exe"));
         assert!(!eq_ignore_ascii_case_utf16(&wide, "firefox.ex"));
+    }
+
+    #[test]
+    fn test_scope_gecko_processes_dead_parent_does_not_leak_unrelated_firefox() {
+        let unrelated_parent = ParsedGecko {
+            pid: 9001,
+            ppid: 1,
+            exe_lower: "firefox.exe",
+            gecko_parent_pid: None,
+            child_role: None,
+            utility_sub_role: None,
+            has_wait_for_browser: false,
+        };
+        let unrelated_tab = ParsedGecko {
+            pid: 9002,
+            ppid: 9001,
+            exe_lower: "firefox.exe",
+            gecko_parent_pid: Some(9001),
+            child_role: Some(ProcessRole::Tab),
+            utility_sub_role: None,
+            has_wait_for_browser: false,
+        };
+
+        let parsed = vec![unrelated_parent.clone(), unrelated_tab.clone()];
+        let ppid_map: std::collections::HashMap<u32, u32> =
+            parsed.iter().map(|p| (p.pid, p.ppid)).collect();
+
+        // Tracked parent exited (dead_pid = 4200): MUST return 0 Gecko processes, NOT unrelated firefox.exe!
+        let (active, scoped) = scope_gecko_processes(&parsed, Some(4200), &ppid_map);
+        assert_eq!(active, None);
+        assert!(
+            scoped.is_empty(),
+            "dead known_parent_pid must not fall back to unrelated firefox.exe"
+        );
+
+        // If a lingering child of dead_pid=4200 is still present, include ONLY that child.
+        let lingering_child = ParsedGecko {
+            pid: 4205,
+            ppid: 4200,
+            exe_lower: "firefox.exe",
+            gecko_parent_pid: Some(4200),
+            child_role: Some(ProcessRole::Tab),
+            utility_sub_role: None,
+            has_wait_for_browser: false,
+        };
+        let parsed_with_lingering = vec![unrelated_parent, unrelated_tab, lingering_child];
+        let ppid_map2: std::collections::HashMap<u32, u32> = parsed_with_lingering
+            .iter()
+            .map(|p| (p.pid, p.ppid))
+            .collect();
+        let (active2, scoped2) = scope_gecko_processes(&parsed_with_lingering, Some(4200), &ppid_map2);
+        assert_eq!(active2, None);
+        assert_eq!(scoped2.len(), 1);
+        assert_eq!(scoped2[0].pid, 4205);
+
+        // Live known_parent_pid = Some(9001) scopes to 9001 + 9002 only.
+        let (active3, scoped3) = scope_gecko_processes(&parsed_with_lingering, Some(9001), &ppid_map2);
+        assert_eq!(active3, Some(9001));
+        let pids3: Vec<u32> = scoped3.iter().map(|p| p.pid).collect();
+        assert_eq!(pids3, vec![9001, 9002]);
+
+        // None / Some(0) preserves legacy unscoped fallback.
+        let (active_none, scoped_none) = scope_gecko_processes(&parsed_with_lingering, None, &ppid_map2);
+        assert_eq!(active_none, None);
+        assert_eq!(scoped_none.len(), 3);
+        let (active_zero, scoped_zero) = scope_gecko_processes(&parsed_with_lingering, Some(0), &ppid_map2);
+        assert_eq!(active_zero, None);
+        assert_eq!(scoped_zero.len(), 3);
     }
 
     #[test]

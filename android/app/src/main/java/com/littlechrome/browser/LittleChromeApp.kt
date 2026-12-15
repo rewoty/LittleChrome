@@ -3,11 +3,15 @@ package com.littlechrome.browser
 import android.app.Application
 import android.content.ComponentCallbacks2
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.littlechrome.browser.engine.BrowserSettings
 import com.littlechrome.browser.engine.BrowserSettingsState
+import com.littlechrome.browser.engine.LittleChromeNative
 import com.littlechrome.browser.engine.MemoryMonitor
 import com.littlechrome.browser.engine.TabManager
+import com.littlechrome.browser.engine.TorEngine
 import com.littlechrome.browser.vault.VaultManager
 import org.json.JSONObject
 import org.mozilla.geckoview.ContentBlocking
@@ -18,6 +22,7 @@ import org.mozilla.geckoview.WebExtension
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
+import java.util.concurrent.Executors
 
 class LittleChromeApp : Application() {
 
@@ -25,6 +30,9 @@ class LittleChromeApp : Application() {
         private set
 
     lateinit var memoryMonitor: MemoryMonitor
+        private set
+
+    lateinit var torEngine: TorEngine
         private set
 
     lateinit var vaultManager: VaultManager
@@ -40,6 +48,11 @@ class LittleChromeApp : Application() {
 
     @Volatile
     private var translatePort: WebExtension.Port? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val translateExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "lc-translate-jni").apply { isDaemon = true }
+    }
 
     val crashLogFile: File
         get() = File(filesDir, "last_crash.log")
@@ -87,6 +100,15 @@ class LittleChromeApp : Application() {
         geckoRuntime = GeckoRuntime.create(this, runtimeSettings)
         geckoRuntime.setAutocompleteStorageDelegate(vaultManager)
 
+        // Strict on-demand Tor invariant: guarantee direct clearnet proxy (type = 0) on every startup,
+        // and keep TorEngine 100% dormant (0 processes, 0 MB RAM) until explicitly requested.
+        memoryMonitor.applyTorProxy(geckoRuntime, enabled = false)
+        // Enforce HTTPS-Only in all windows + DNS-over-HTTPS on startup (including upgraded profiles).
+        memoryMonitor.applyNetworkAndPrivacyRuntime(settings.current)
+        torEngine = TorEngine(this) { enabled, port ->
+            applyTorProxyRuntime(enabled, port)
+        }
+
         installFastTranslatorExtension()
 
         tabManager = TabManager(geckoRuntime, settings)
@@ -108,6 +130,15 @@ class LittleChromeApp : Application() {
     fun applyNetworkAndPrivacyRuntime(state: BrowserSettingsState) {
         if (!mainProcess || !::memoryMonitor.isInitialized) return
         memoryMonitor.applyNetworkAndPrivacyRuntime(state)
+    }
+
+    fun applyTorProxyRuntime(enabled: Boolean, port: Int = 9150) {
+        if (!mainProcess || !::memoryMonitor.isInitialized || !::geckoRuntime.isInitialized) return
+        memoryMonitor.applyTorProxy(
+            runtime = geckoRuntime,
+            enabled = enabled,
+            port = if (port > 0) port else 9150,
+        )
     }
 
     fun pushTranslatorConfig(autoTranslate: Boolean, targetLang: String) {
@@ -149,6 +180,11 @@ class LittleChromeApp : Application() {
     fun clearAllBrowserData(wipeLocalVault: Boolean) {
         if (!mainProcess) return
         runCatching {
+            if (::torEngine.isInitialized) {
+                torEngine.stop()
+            }
+        }
+        runCatching {
             if (::tabManager.isInitialized) {
                 tabManager.clearAllTabs()
             }
@@ -177,6 +213,57 @@ class LittleChromeApp : Application() {
                                 override fun onConnect(port: WebExtension.Port) {
                                     translatePort = port
                                     port.setDelegate(object : WebExtension.PortDelegate {
+                                        override fun onPortMessage(message: Any, port: WebExtension.Port) {
+                                            val obj = message as? JSONObject ?: return
+                                            when (obj.optString("type", "")) {
+                                                "plan_batch" -> {
+                                                    val reqId = obj.opt("reqId")
+                                                    val textsArr = obj.optJSONArray("texts")
+                                                    val targetLang = obj.optString(
+                                                        "targetLang",
+                                                        settings.current.translateTargetLang,
+                                                    )
+                                                    val textsJson = textsArr?.toString()
+                                                    translateExecutor.execute {
+                                                        val planJson = if (textsJson != null) {
+                                                            LittleChromeNative.translatePlanBatch(
+                                                                textsJson,
+                                                                targetLang,
+                                                            )
+                                                        } else {
+                                                            null
+                                                        }
+                                                        val reply = JSONObject().apply {
+                                                            put("type", "plan_batch_result")
+                                                            put("reqId", reqId)
+                                                            put("planJson", planJson ?: JSONObject.NULL)
+                                                        }
+                                                        mainHandler.post {
+                                                            if (translatePort === port) {
+                                                                runCatching { port.postMessage(reply) }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                "commit_batch" -> {
+                                                    val targetLang = obj.optString(
+                                                        "targetLang",
+                                                        settings.current.translateTargetLang,
+                                                    )
+                                                    val pairsArr = obj.optJSONArray("pairs")
+                                                    if (pairsArr != null && pairsArr.length() > 0) {
+                                                        val pairsJson = pairsArr.toString()
+                                                        translateExecutor.execute {
+                                                            LittleChromeNative.translateCommitBatch(
+                                                                targetLang,
+                                                                pairsJson,
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
                                         override fun onDisconnect(disconnectedPort: WebExtension.Port) {
                                             if (translatePort === disconnectedPort) {
                                                 translatePort = null
@@ -244,5 +331,12 @@ class LittleChromeApp : Application() {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && ::tabManager.isInitialized) {
             tabManager.hibernateInactiveTabs()
         }
+    }
+
+    override fun onTerminate() {
+        if (mainProcess && ::torEngine.isInitialized) {
+            torEngine.stop()
+        }
+        super.onTerminate()
     }
 }

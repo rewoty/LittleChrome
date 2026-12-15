@@ -380,6 +380,23 @@ fn install_or_update_files(
         copy_dir_recursive(&runtime_src, &install_dir.join("runtime"))?;
     }
 
+    // Удаляем устаревший policies.json (если остался от старой установки),
+    // чтобы в браузере не отображался баннер «Браузером управляет ваша организация».
+    let dist_dir = install_dir.join("runtime").join("distribution");
+    let stale_policies = dist_dir.join("policies.json");
+    if stale_policies.exists() {
+        let _ = fs::remove_file(&stale_policies);
+    }
+    if dist_dir.is_dir() {
+        if fs::read_dir(&dist_dir).map_or(false, |mut d| d.next().is_none()) {
+            let _ = fs::remove_dir(&dist_dir);
+        }
+    }
+    let stale_profile_policies = install_dir.join("firefox-profile").join("policies.json");
+    if stale_profile_policies.exists() {
+        let _ = fs::remove_file(&stale_profile_policies);
+    }
+
     // 4. Маркер `.installed`: указывает LittleChrome.exe хранить профиль и пароли в `%LOCALAPPDATA%\LittleChrome\UserData`
     fs::write(
         install_dir.join(".installed"),
@@ -727,12 +744,16 @@ mod tests {
         assert!(dst.join("Uninstall.exe").is_file());
         assert_eq!(fs::read(user_data.join("vault.db")).unwrap(), b"precious-user-passwords");
 
-        // Second install (in-place update)
+        // Second install (in-place update) — also verifies stale policies.json cleanup
+        fs::create_dir_all(dst.join("runtime").join("distribution")).unwrap();
+        fs::write(dst.join("runtime").join("distribution").join("policies.json"), b"{}").unwrap();
         fs::write(src.join("LittleChrome.exe"), b"v3-launcher").unwrap();
         let was_update_2 = install_or_update_files(&src, &dst, &user_data, &fake_self).unwrap();
         assert!(was_update_2);
         assert_eq!(fs::read(dst.join("LittleChrome.exe")).unwrap(), b"v3-launcher");
         assert_eq!(fs::read(user_data.join("vault.db")).unwrap(), b"precious-user-passwords");
+        assert!(!dst.join("runtime").join("distribution").join("policies.json").exists());
+        assert!(!dst.join("runtime").join("distribution").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

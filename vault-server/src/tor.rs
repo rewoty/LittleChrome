@@ -1,13 +1,14 @@
-//! Ленивый менеджер локального Tor SOCKS5 прокси для поддержки `.onion` сайтов.
+//! Ленивый менеджер встроенного Tor SOCKS5 прокси с автоматическим переключением мостов
+//! (`direct` -> `obfs4` -> `snowflake`), кэшированием консенсуса и Win32 Job Object для
+//! гарантированного завершения `tor.exe` и `lyrebird.exe` без зависших процессов.
 //!
 //! Нулевой расход ОЗУ и ЦП в обычном режиме: `tor.exe` запускается ТОЛЬКО по запросу
-//! (когда пользователь открывает `.onion` сайт или использует поиск Tor),
-//! либо автоматически подхватывает уже запущенный системный Tor (порты 9150 / 9050).
+//! (при использовании поиска Tor) и автоматически останавливается после закрытия Tor-вкладок.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,6 +20,254 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const DEFAULT_TOR_PORTS: [u16; 2] = [9150, 9050];
+const TOR_IDLE_TIMEOUT_SECS: u64 = 15 * 60;
+const DIRECT_STALL_SECS: u64 = 8;
+const BRIDGE_STALL_SECS: u64 = 25;
+
+/// Встроенные резервные мосты `obfs4` (из официального Tor Expert Bundle `pt_config.json`).
+const DEFAULT_OBFS4_BRIDGES: &[&str] = &[
+    "obfs4 37.218.245.14:38224 D9A82D2F9C2F65A18407B1D2B764F130847F8B5D cert=bjRaMrr1BRiAW8IE9U5z27fQaYgOhX1UCmOpg2pFpoMvo6ZgQMzLsaTzzQNTlm7hNcb+Sg iat-mode=0",
+    "obfs4 209.148.46.65:443 74FAD13168806246602538555B5521A0383A1875 cert=ssH+9rP8dG2NLDN2XuFw63hIO/9MNNinLmxQDpVa+7kTOa9/m+tGWT1SmSYpQ9uTBGa6Hw iat-mode=0",
+    "obfs4 146.57.248.225:22 10A6CD36A537FCE513A322361547444B393989F0 cert=K1gDtDAIcUfeLqbstggjIw2rtgIKqdIhUlHp82XRqNSq/mtAjp1BIC9vHKJ2FAEpGssTPw iat-mode=0",
+    "obfs4 45.145.95.6:27015 C5B7CD6946FF10C5B3E89691A7D3F2C122D2117C cert=TD7PbUO0/0k6xYHMPW3vJxICfkMZNdkRrb63Zhl5j9dW3iRGiCx0A7mPhe5T2EDzQ35+Zw iat-mode=0",
+    "obfs4 51.222.13.177:80 5EDAC3B810E12B01F6FD8050D2FD3E277B289A08 cert=2uplIpLQ0q9+0qMFrK5pkaYRDOe460LL9WHBvatgkuRr/SL31wBOEupaMMJ6koRE6Ld0ew iat-mode=0",
+    "obfs4 212.83.43.95:443 BFE712113A72899AD685764B211FACD30FF52C31 cert=ayq0XzCwhpdysn5o0EyDUbmSOx3X/oTEbzDMvczHOdBJKlvIdHHLJGkZARtT4dcBFArPPg iat-mode=1",
+    "obfs4 212.83.43.74:443 39562501228A4D5E27FCA4C0C81A01EE23AE3EE4 cert=PBwr+S8JTVZo6MPdHnkTwXJPILWADLqfMGoVvhZClMq/Urndyd42BwX9YFJHZnBB3H0XCw iat-mode=1",
+];
+
+/// Встроенные резервные мосты `snowflake` (из официального Tor Expert Bundle `pt_config.json`).
+const DEFAULT_SNOWFLAKE_BRIDGES: &[&str] = &[
+    "snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://1098762253.rsc.cdn77.org/ fronts=app.datapacket.com,www.datapacket.com ice=stun:stun.epygi.com:3478,stun:stun.uls.co.za:3478,stun:stun.voipgate.com:3478,stun:stun.mixvoip.com:3478,stun:stun.telnyx.com:3478,stun:stun.hot-chilli.net:3478,stun:stun.fitauto.ru:3478,stun:stun.m-online.net:3478 utls-imitate=hellorandomizedalpn",
+    "snowflake 192.0.2.4:80 8838024498816A039FCBBAB14E6F40A0843051FA fingerprint=8838024498816A039FCBBAB14E6F40A0843051FA url=https://1098762253.rsc.cdn77.org/ fronts=app.datapacket.com,www.datapacket.com ice=stun:stun.epygi.com:3478,stun:stun.uls.co.za:3478,stun:stun.voipgate.com:3478,stun:stun.mixvoip.com:3478,stun:stun.telnyx.com:3478,stun:stun.hot-chilli.net:3478,stun:stun.fitauto.ru:3478,stun:stun.m-online.net:3478 utls-imitate=hellorandomizedalpn",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TorTransport {
+    Direct,
+    Obfs4,
+    Snowflake,
+}
+
+impl TorTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TorTransport::Direct => "direct",
+            TorTransport::Obfs4 => "obfs4",
+            TorTransport::Snowflake => "snowflake",
+        }
+    }
+
+    pub fn from_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "direct" => Some(TorTransport::Direct),
+            "obfs4" => Some(TorTransport::Obfs4),
+            "snowflake" => Some(TorTransport::Snowflake),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct PtConfigFile {
+    #[serde(default)]
+    bridges: PtBridges,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct PtBridges {
+    #[serde(default)]
+    obfs4: Vec<String>,
+    #[serde(default)]
+    snowflake: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct LoadedPtBundle {
+    lyrebird_path: Option<PathBuf>,
+    obfs4_bridges: Vec<String>,
+    snowflake_bridges: Vec<String>,
+}
+
+fn parse_pt_config_json(raw: &str) -> (Vec<String>, Vec<String>) {
+    let parsed: PtConfigFile = serde_json::from_str(raw).unwrap_or_default();
+    let obfs4: Vec<String> = parsed
+        .bridges
+        .obfs4
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let snowflake: Vec<String> = parsed
+        .bridges
+        .snowflake
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    (obfs4, snowflake)
+}
+
+fn load_pt_bundle(tor_bin: &Path) -> LoadedPtBundle {
+    let mut lyrebird_path = None;
+    let mut obfs4 = Vec::new();
+    let mut snowflake = Vec::new();
+
+    if let Some(tor_dir) = tor_bin.parent() {
+        let pt_dir = tor_dir.join("pluggable_transports");
+        for cand in [
+            pt_dir.join("lyrebird.exe"),
+            tor_dir.join("lyrebird.exe"),
+            pt_dir.join("lyrebird"),
+            tor_dir.join("lyrebird"),
+        ] {
+            if cand.is_file() {
+                lyrebird_path = Some(cand);
+                break;
+            }
+        }
+        for cfg_path in [pt_dir.join("pt_config.json"), tor_dir.join("pt_config.json")] {
+            if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+                let (o, s) = parse_pt_config_json(&raw);
+                if !o.is_empty() {
+                    obfs4 = o;
+                }
+                if !s.is_empty() {
+                    snowflake = s;
+                }
+                if !obfs4.is_empty() && !snowflake.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    if obfs4.is_empty() {
+        obfs4 = DEFAULT_OBFS4_BRIDGES.iter().map(|s| (*s).to_string()).collect();
+    }
+    if snowflake.is_empty() {
+        snowflake = DEFAULT_SNOWFLAKE_BRIDGES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+    }
+
+    LoadedPtBundle {
+        lyrebird_path,
+        obfs4_bridges: obfs4,
+        snowflake_bridges: snowflake,
+    }
+}
+
+/// Win32 Job Object с флагом `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`:
+/// гарантирует мгновенное завершение `tor.exe` И всех его дочерних процессов (`lyrebird.exe`)
+/// при остановке, смене транспорта или выходе `vault-server.exe`.
+#[cfg(target_os = "windows")]
+mod win_tor_job {
+    use std::ffi::c_void;
+    use std::process::Child;
+    use std::os::windows::io::AsRawHandle;
+
+    pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct JobObjectBasicLimitInformation {
+        pub per_process_user_time_limit: i64,
+        pub per_job_user_time_limit: i64,
+        pub limit_flags: u32,
+        pub minimum_working_set_size: usize,
+        pub maximum_working_set_size: usize,
+        pub active_process_limit: u32,
+        pub affinity: usize,
+        pub priority_class: u32,
+        pub scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct IoCounters {
+        pub read_operation_count: u64,
+        pub write_operation_count: u64,
+        pub other_operation_count: u64,
+        pub read_transfer_count: u64,
+        pub write_transfer_count: u64,
+        pub other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct JobObjectExtendedLimitInformation {
+        pub basic_limit_information: JobObjectBasicLimitInformation,
+        pub io_info: IoCounters,
+        pub process_memory_limit: usize,
+        pub job_memory_limit: usize,
+        pub peak_process_memory_used: usize,
+        pub peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(security_attrs: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            info_class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub struct TorJob {
+        handle: *mut c_void,
+    }
+
+    unsafe impl Send for TorJob {}
+
+    impl TorJob {
+        pub fn new() -> Option<Self> {
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                let mut info = JobObjectExtendedLimitInformation::default();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation) as *const c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok == 0 {
+                    CloseHandle(handle);
+                    return None;
+                }
+                Some(Self { handle })
+            }
+        }
+
+        pub fn attach_child(&self, child: &Child) -> bool {
+            if self.handle.is_null() {
+                return false;
+            }
+            let h_proc = child.as_raw_handle() as *mut c_void;
+            unsafe { AssignProcessToJobObject(self.handle, h_proc) != 0 }
+        }
+    }
+
+    impl Drop for TorJob {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TorStatus {
@@ -29,20 +278,42 @@ pub struct TorStatus {
     pub port: u16,
     pub bootstrap_pct: u8,
     pub external: bool,
+    pub transport: String,
     pub binary_path: Option<String>,
     pub message: String,
 }
 
 struct TorInner {
+    generation: u64,
     child: Option<Child>,
+    #[cfg(target_os = "windows")]
+    job: Option<win_tor_job::TorJob>,
     port: u16,
     bootstrap_pct: u8,
+    transport: TorTransport,
+    tls_errors: u32,
+    attempted_transports: Vec<TorTransport>,
     last_error: Option<String>,
     started_at: Option<Instant>,
     last_activity_at: Option<Instant>,
 }
 
-const TOR_IDLE_TIMEOUT_SECS: u64 = 15 * 60;
+impl TorInner {
+    fn kill_current_process(&mut self) {
+        if let Some(mut ch) = self.child.take() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // Закрытие Job Object немедленно завершает также дочерний lyrebird.exe
+            self.job = None;
+        }
+        self.bootstrap_pct = 0;
+        self.tls_errors = 0;
+        self.started_at = None;
+    }
+}
 
 #[derive(Clone)]
 pub struct TorManager {
@@ -55,14 +326,41 @@ impl TorManager {
         Self {
             data_dir,
             inner: Arc::new(Mutex::new(TorInner {
+                generation: 0,
                 child: None,
+                #[cfg(target_os = "windows")]
+                job: None,
                 port: 9150,
                 bootstrap_pct: 0,
+                transport: TorTransport::Direct,
+                tls_errors: 0,
+                attempted_transports: Vec::new(),
                 last_error: None,
                 started_at: None,
                 last_activity_at: None,
             })),
         }
+    }
+
+    fn tor_data_dir(&self) -> PathBuf {
+        self.data_dir.join("tor-data")
+    }
+
+    fn transport_pref_path(&self) -> PathBuf {
+        self.tor_data_dir().join("transport.txt")
+    }
+
+    fn read_preferred_transport(&self) -> TorTransport {
+        std::fs::read_to_string(self.transport_pref_path())
+            .ok()
+            .and_then(|s| TorTransport::from_str(&s))
+            .unwrap_or(TorTransport::Direct)
+    }
+
+    fn save_preferred_transport(&self, transport: TorTransport) {
+        let dir = self.tor_data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(self.transport_pref_path(), format!("{}\n", transport.as_str()));
     }
 
     pub fn find_tor_binary(&self) -> Option<PathBuf> {
@@ -122,6 +420,16 @@ impl TorManager {
         TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
     }
 
+    fn pick_free_socks_port() -> u16 {
+        if !Self::probe_socks_port(9150) {
+            9150
+        } else if !Self::probe_socks_port(9050) {
+            9050
+        } else {
+            9155
+        }
+    }
+
     fn detect_external_tor_port(&self, managed_running: bool, managed_port: u16) -> Option<u16> {
         for &port in &DEFAULT_TOR_PORTS {
             if managed_running && port == managed_port {
@@ -144,17 +452,13 @@ impl TorManager {
             .map_or(false, |t| t.elapsed() >= Duration::from_secs(TOR_IDLE_TIMEOUT_SECS));
         if let Some(ref mut ch) = guard.child {
             if idle_expired {
-                let _ = ch.kill();
-                let _ = ch.wait();
-                guard.child = None;
-                guard.bootstrap_pct = 0;
+                guard.kill_current_process();
                 guard.last_activity_at = None;
             } else {
                 match ch.try_wait() {
                     Ok(None) => managed_running = true,
                     Ok(Some(_)) | Err(_) => {
-                        guard.child = None;
-                        guard.bootstrap_pct = 0;
+                        guard.kill_current_process();
                         guard.last_activity_at = None;
                     }
                 }
@@ -164,11 +468,12 @@ impl TorManager {
         if managed_running {
             let port = guard.port;
             let pct = guard.bootstrap_pct;
+            let transport = guard.transport;
             let ready = pct >= 100 && Self::probe_socks_port(port);
             let msg = if ready {
-                format!("Tor подключён (127.0.0.1:{port})")
+                format!("Tor подключён ({}, 127.0.0.1:{port})", transport.as_str())
             } else {
-                format!("Подключение к сети Tor: {pct}%…")
+                format!("Подключение к сети Tor ({}): {pct}%…", transport.as_str())
             };
             return TorStatus {
                 ok: true,
@@ -178,6 +483,7 @@ impl TorManager {
                 port,
                 bootstrap_pct: if ready { 100 } else { pct },
                 external: false,
+                transport: transport.as_str().to_string(),
                 binary_path: bin.map(|p| p.display().to_string()),
                 message: msg,
             };
@@ -192,12 +498,14 @@ impl TorManager {
                 port: ext_port,
                 bootstrap_pct: 100,
                 external: true,
+                transport: "external".to_string(),
                 binary_path: bin.map(|p| p.display().to_string()),
                 message: format!("Используется активный Tor SOCKS5 (127.0.0.1:{ext_port})"),
             };
         }
 
         let err_msg = guard.last_error.clone();
+        let pref = self.read_preferred_transport();
         TorStatus {
             ok: bin.is_some(),
             available: bin.is_some(),
@@ -206,6 +514,7 @@ impl TorManager {
             port: 9150,
             bootstrap_pct: 0,
             external: false,
+            transport: pref.as_str().to_string(),
             binary_path: bin.as_ref().map(|p| p.display().to_string()),
             message: err_msg.unwrap_or_else(|| {
                 if bin.is_some() {
@@ -230,41 +539,82 @@ impl TorManager {
             return cur;
         };
 
+        let pt = load_pt_bundle(&tor_bin);
+        let preferred = self.read_preferred_transport();
+        let initial_transport = if preferred != TorTransport::Direct && pt.lyrebird_path.is_none() {
+            TorTransport::Direct
+        } else {
+            preferred
+        };
+
         let mut guard = self.inner.lock().unwrap();
         if let Some(ref mut ch) = guard.child {
             if matches!(ch.try_wait(), Ok(None)) {
                 drop(guard);
                 return self.status();
             }
-            guard.child = None;
+            guard.kill_current_process();
+        }
+        guard.attempted_transports.clear();
+        guard.last_error = None;
+        drop(guard);
+
+        self.spawn_with_transport(&tor_bin, &pt, initial_transport, None);
+        self.status()
+    }
+
+    fn spawn_with_transport(
+        &self,
+        tor_bin: &Path,
+        pt: &LoadedPtBundle,
+        transport: TorTransport,
+        expected_gen: Option<u64>,
+    ) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(exp) = expected_gen {
+            if guard.generation != exp || guard.bootstrap_pct >= 100 {
+                return false;
+            }
+        }
+        if guard.attempted_transports.contains(&transport) {
+            return false;
+        }
+        if transport != TorTransport::Direct && pt.lyrebird_path.is_none() {
+            return false;
         }
 
-        let port = if !Self::probe_socks_port(9150) {
-            9150
-        } else if !Self::probe_socks_port(9050) {
-            9050
-        } else {
-            9155
-        };
+        // Останавливаем предыдущий процесс tor.exe + lyrebird.exe перед сменой транспорта
+        let had_prev = guard.child.is_some();
+        guard.kill_current_process();
+        if had_prev {
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(160));
+            guard = self.inner.lock().unwrap();
+            if let Some(exp) = expected_gen {
+                if guard.generation != exp || guard.bootstrap_pct >= 100 {
+                    return false;
+                }
+            }
+        }
 
-        let tor_data = self.data_dir.join("tor-data");
+        let port = Self::pick_free_socks_port();
+        let tor_data = self.tor_data_dir();
         let _ = std::fs::create_dir_all(&tor_data);
 
-        let mut cmd = Command::new(&tor_bin);
+        let mut cmd = Command::new(tor_bin);
+        // НЕ передаём --AvoidDiskWrites 1, чтобы кэшировался microdesc-консенсус в tor-data/
         cmd.arg("--SocksPort")
             .arg(format!("127.0.0.1:{port}"))
             .arg("--DataDirectory")
             .arg(&tor_data)
-            .arg("--AvoidDiskWrites")
-            .arg("1")
             .arg("--ClientOnly")
             .arg("1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
-        // GeoIP файлы рядом с tor.exe (если есть) ускоряют выбор узлов
         if let Some(parent) = tor_bin.parent() {
+            cmd.current_dir(parent);
             let geoip = parent.join("geoip");
             let geoip6 = parent.join("geoip6");
             if geoip.is_file() {
@@ -275,51 +625,225 @@ impl TorManager {
             }
         }
 
+        if transport != TorTransport::Direct {
+            if let Some(ref lyrebird) = pt.lyrebird_path {
+                // Используем относительный путь от tor_dir (без пробелов и кириллицы) для ClientTransportPlugin
+                let exec_arg = tor_bin
+                    .parent()
+                    .and_then(|dir| lyrebird.strip_prefix(dir).ok())
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| lyrebird.to_string_lossy().replace('\\', "/"));
+
+                cmd.arg("--UseBridges")
+                    .arg("1")
+                    .arg("--ClientTransportPlugin")
+                    .arg(format!(
+                        "obfs4,snowflake,meek_lite,webtunnel exec {exec_arg}"
+                    ));
+
+                let bridges = match transport {
+                    TorTransport::Obfs4 => &pt.obfs4_bridges,
+                    TorTransport::Snowflake => &pt.snowflake_bridges,
+                    TorTransport::Direct => unreachable!(),
+                };
+                for line in bridges {
+                    cmd.arg("--Bridge").arg(line);
+                }
+            }
+        }
+
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
         match cmd.spawn() {
             Ok(mut child) => {
+                #[cfg(target_os = "windows")]
+                let job = {
+                    let j = win_tor_job::TorJob::new();
+                    if let Some(ref tj) = j {
+                        let _ = tj.attach_child(&child);
+                    }
+                    j
+                };
+
                 let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+                guard.generation = guard.generation.saturating_add(1);
+                let my_gen = guard.generation;
                 guard.child = Some(child);
+                #[cfg(target_os = "windows")]
+                {
+                    guard.job = job;
+                }
                 guard.port = port;
+                guard.transport = transport;
                 guard.bootstrap_pct = 5;
+                guard.tls_errors = 0;
+                guard.attempted_transports.push(transport);
                 guard.last_error = None;
                 guard.started_at = Some(Instant::now());
                 guard.last_activity_at = Some(Instant::now());
                 drop(guard);
 
+                // Поток чтения stdout Tor (прогресс Bootstrap + детекция блокировки TLS)
                 if let Some(out) = stdout {
-                    let inner_clone = Arc::clone(&self.inner);
+                    let mgr = self.clone();
+                    let tor_bin_owned = tor_bin.to_path_buf();
+                    let pt_owned = pt.clone();
                     std::thread::spawn(move || {
                         let reader = BufReader::new(out);
                         for line in reader.lines().map_while(Result::ok) {
-                            if let Some(pct) = parse_bootstrap_pct(&line) {
-                                if let Ok(mut g) = inner_clone.lock() {
-                                    g.bootstrap_pct = pct;
+                            let should_fallback_obfs4 = {
+                                let Ok(mut g) = mgr.inner.lock() else {
+                                    break;
+                                };
+                                if g.generation != my_gen {
+                                    break;
                                 }
+                                if let Some(pct) = parse_bootstrap_pct(&line) {
+                                    g.bootstrap_pct = pct;
+                                    if pct >= 100 {
+                                        let worked = g.transport;
+                                        drop(g);
+                                        mgr.save_preferred_transport(worked);
+                                        continue;
+                                    }
+                                }
+                                if is_tls_or_block_error(&line) {
+                                    g.tls_errors = g.tls_errors.saturating_add(1);
+                                    g.transport == TorTransport::Direct
+                                        && g.tls_errors >= 2
+                                        && g.bootstrap_pct < 100
+                                } else {
+                                    false
+                                }
+                            };
+                            if should_fallback_obfs4 {
+                                let _ = mgr.spawn_with_transport(
+                                    &tor_bin_owned,
+                                    &pt_owned,
+                                    TorTransport::Obfs4,
+                                    Some(my_gen),
+                                );
+                                break;
                             }
                         }
                     });
                 }
 
-                self.status()
+                // Поток чтения stderr Tor (чтобы буфер не блокировался и ошибки не терялись)
+                if let Some(err_stream) = stderr {
+                    let mgr = self.clone();
+                    let tor_bin_owned = tor_bin.to_path_buf();
+                    let pt_owned = pt.clone();
+                    std::thread::spawn(move || {
+                        let reader = BufReader::new(err_stream);
+                        for line in reader.lines().map_while(Result::ok) {
+                            let should_fallback_obfs4 = {
+                                let Ok(mut g) = mgr.inner.lock() else {
+                                    break;
+                                };
+                                if g.generation != my_gen {
+                                    break;
+                                }
+                                if line.contains("[err]") {
+                                    g.last_error = Some(line.clone());
+                                }
+                                if is_tls_or_block_error(&line) {
+                                    g.tls_errors = g.tls_errors.saturating_add(1);
+                                    g.transport == TorTransport::Direct
+                                        && g.tls_errors >= 2
+                                        && g.bootstrap_pct < 100
+                                } else {
+                                    false
+                                }
+                            };
+                            if should_fallback_obfs4 {
+                                let _ = mgr.spawn_with_transport(
+                                    &tor_bin_owned,
+                                    &pt_owned,
+                                    TorTransport::Obfs4,
+                                    Some(my_gen),
+                                );
+                                break;
+                            }
+                        }
+                    });
+                }
+
+                // Сторожевой поток автопереключения транспорта (direct -> obfs4 -> snowflake),
+                // завершается мгновенно при достижении 100%, смене generation или остановке Tor.
+                if pt.lyrebird_path.is_some() {
+                    let mgr = self.clone();
+                    let tor_bin_owned = tor_bin.to_path_buf();
+                    let pt_owned = pt.clone();
+                    std::thread::spawn(move || {
+                        loop {
+                            std::thread::sleep(Duration::from_millis(500));
+                            let next_transport = {
+                                let Ok(g) = mgr.inner.lock() else {
+                                    break;
+                                };
+                                if g.generation != my_gen || g.child.is_none() || g.bootstrap_pct >= 100 {
+                                    break;
+                                }
+                                let elapsed = g
+                                    .started_at
+                                    .map_or(Duration::ZERO, |t| t.elapsed());
+                                match g.transport {
+                                    TorTransport::Direct
+                                        if elapsed >= Duration::from_secs(DIRECT_STALL_SECS)
+                                            && g.bootstrap_pct <= 15 =>
+                                    {
+                                        Some(TorTransport::Obfs4)
+                                    }
+                                    TorTransport::Obfs4
+                                        if elapsed >= Duration::from_secs(BRIDGE_STALL_SECS)
+                                            && g.bootstrap_pct < 50 =>
+                                    {
+                                        Some(TorTransport::Snowflake)
+                                    }
+                                    TorTransport::Snowflake
+                                        if elapsed >= Duration::from_secs(BRIDGE_STALL_SECS)
+                                            && g.bootstrap_pct < 50
+                                            && !g.attempted_transports.contains(&TorTransport::Obfs4) =>
+                                    {
+                                        Some(TorTransport::Obfs4)
+                                    }
+                                    TorTransport::Snowflake
+                                        if elapsed >= Duration::from_secs(45) =>
+                                    {
+                                        break;
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some(next) = next_transport {
+                                let _ = mgr.spawn_with_transport(
+                                    &tor_bin_owned,
+                                    &pt_owned,
+                                    next,
+                                    Some(my_gen),
+                                );
+                                break;
+                            }
+                        }
+                    });
+                }
+
+                true
             }
             Err(e) => {
                 guard.last_error = Some(format!("Не удалось запустить tor.exe: {e}"));
-                drop(guard);
-                self.status()
+                false
             }
         }
     }
 
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.inner.lock() {
-            if let Some(mut child) = guard.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            guard.bootstrap_pct = 0;
+            guard.generation = guard.generation.saturating_add(1);
+            guard.kill_current_process();
             guard.last_activity_at = None;
         }
     }
@@ -346,21 +870,25 @@ fn parse_bootstrap_pct(line: &str) -> Option<u8> {
     rest[..pct_end].trim().parse::<u8>().ok().map(|v| v.min(100))
 }
 
-/// Строит HTML-страницу шлюза поиска Tor (`/tor?q=...&engine=...`):
-/// - При открытии `.onion` адреса напрямую — ждёт готовности Tor SOCKS5 (0% -> 100%) и перенаправляет на `http://<site>.onion`.
-/// - При поисковом запросе — запускает Tor при необходимости и открывает поиск в реальной сети `.onion`
-///   (DuckDuckGo Onion `duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion` или каталог Ahmia `.onion`).
-pub fn render_tor_gateway_html(query: &str, engine_pref: &str) -> String {
+fn is_tls_or_block_error(line: &str) -> bool {
+    line.contains("TLS_ERROR")
+        || line.contains("SSL state error")
+        || line.contains("unexpected eof while reading")
+}
+
+/// Строит HTML-страницу шлюза поиска Tor (`/tor?q=...`):
+/// запускает встроенный Tor (с автопереключением direct -> obfs4 -> snowflake),
+/// показывает прогресс подключения и после достижения 100% перенаправляет на DuckDuckGo через Tor.
+pub fn render_tor_gateway_html(query: &str, _engine_pref: &str) -> String {
     let q_escaped = html_escape(query);
     let q_json = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_string());
-    let eng_json = serde_json::to_string(engine_pref).unwrap_or_else(|_| "\"ddg-onion\"".to_string());
 
     format!(
         r#"<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<title>Tor Поиск (.onion) — LittleChrome</title>
+<title>Tor Поиск — LittleChrome</title>
 <style>
   :root {{ color-scheme: dark; }}
   body {{
@@ -393,9 +921,9 @@ pub fn render_tor_gateway_html(query: &str, engine_pref: &str) -> String {
   a.btn, button.btn {{
     padding: 9px 14px; border-radius: 10px; text-decoration: none; font-size: 13px;
     font-weight: 500; cursor: pointer; border: 1px solid rgba(173, 126, 232, 0.35);
-    background: rgba(125, 70, 152, 0.22); color: #f2ebff;
+    background: rgba(125, 70, 152, 0.22); color: #f2ebff; font-family: inherit;
   }}
-  a.btn.primary {{ background: #7D4698; border-color: #9e62bd; }}
+  a.btn.primary, button.btn.primary {{ background: #7D4698; border-color: #9e62bd; }}
   a.btn:hover, button.btn:hover {{ filter: brightness(1.12); }}
 </style>
 </head>
@@ -404,7 +932,7 @@ pub fn render_tor_gateway_html(query: &str, engine_pref: &str) -> String {
     <div class="head">
       <div class="badge">🧅</div>
       <div>
-        <h1>Поиск Tor с поддержкой .onion</h1>
+        <h1>Поиск через сеть Tor</h1>
         <p class="sub" id="q-label">Запрос: {q_escaped}</p>
       </div>
     </div>
@@ -414,96 +942,94 @@ pub fn render_tor_gateway_html(query: &str, engine_pref: &str) -> String {
   </div>
 <script>
 const RAW_QUERY = {q_json}.trim();
-const ENGINE_PREF = {eng_json};
-const DDG_ONION = "https://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/?q=";
-const AHMIA_ONION = "http://juhanurmihxlp77nkq76byazcldy2hlmovfu2epvl5ankdibsot4csyd.onion/search/?q=";
-const AHMIA_CLEAR = "https://ahmia.fi/search/?q=";
-const DDG_CLEAR = "https://duckduckgo.com/?q=";
+const DDG_BASE = "https://duckduckgo.com/";
 
-function isDirectOnion(q) {{
-  const s = q.replace(/^https?:\/\//i, "").split("/")[0].split(":")[0].toLowerCase();
-  return /^[a-z0-9-]+(\.[a-z0-9-]+)*\.onion$/i.test(s);
-}}
-
-function wantsOnionDirectory(q) {{
-  return ENGINE_PREF === "ahmia" || /\b(onion|\.onion|тор|даркнет|darknet|hidden)\b/i.test(q);
-}}
-
-function targetOnionUrl(q) {{
-  if (!q) return "https://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/";
-  if (isDirectOnion(q)) {{
-    return /^https?:\/\//i.test(q) ? q : "http://" + q;
-  }}
-  const enc = encodeURIComponent(q);
-  return wantsOnionDirectory(q) ? (AHMIA_ONION + enc) : (DDG_ONION + enc);
+function targetSearchUrl(q) {{
+  if (!q) return DDG_BASE;
+  return DDG_BASE + "?q=" + encodeURIComponent(q);
 }}
 
 const bar = document.getElementById("bar");
 const statusEl = document.getElementById("status");
 const actionsEl = document.getElementById("actions");
-const encQ = encodeURIComponent(RAW_QUERY);
+let waitToken = 0;
 
-function renderLinks(torReady) {{
+function renderActions(showRetry) {{
   actionsEl.innerHTML = "";
-  const mk = (href, text, primary) => {{
-    const a = document.createElement("a");
-    a.className = "btn" + (primary ? " primary" : "");
-    a.href = href;
-    a.textContent = text;
-    actionsEl.appendChild(a);
-  }};
-  if (torReady) {{
-    mk(DDG_ONION + encQ, "🧅 DuckDuckGo (.onion)", true);
-    mk(AHMIA_ONION + encQ, "🔎 Каталог .onion (Ahmia Onion)", false);
-  }} else {{
-    mk(AHMIA_CLEAR + encQ, "🔎 Поиск .onion-сайтов (Ahmia)", true);
-    mk(DDG_CLEAR + encQ, "🦆 DuckDuckGo (без Tor)", false);
+  const directBtn = document.createElement("button");
+  directBtn.type = "button";
+  directBtn.className = "btn" + (showRetry ? "" : " primary");
+  directBtn.textContent = "🦆 Открыть DuckDuckGo напрямую (без Tor)";
+  directBtn.addEventListener("click", async () => {{
+    try {{
+      await fetch("/api/system/tor/status?direct=1", {{ cache: "no-store" }});
+    }} catch {{}}
+    location.replace(targetSearchUrl(RAW_QUERY));
+  }});
+  actionsEl.appendChild(directBtn);
+
+  if (showRetry) {{
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "btn primary";
+    retryBtn.textContent = "🔄 Повторить подключение к Tor";
+    retryBtn.addEventListener("click", async () => {{
+      try {{
+        await fetch("/api/system/tor/stop", {{ method: "POST" }});
+      }} catch {{}}
+      location.reload();
+    }});
+    actionsEl.appendChild(retryBtn);
   }}
 }}
 
 async function waitForTor() {{
-  renderLinks(false);
+  const myToken = ++waitToken;
+  bar.style.width = "8%";
+  statusEl.textContent = "Запуск встроенной сети Tor…";
+  renderActions(false);
   try {{
     const r = await fetch("/api/system/tor/ensure", {{ method: "POST" }});
     const st = await r.json();
+    if (myToken !== waitToken) return;
     if (!st.available && !st.running) {{
       bar.style.width = "100%";
-      statusEl.textContent = st.message || "Встроенный Tor не найден — выберите веб-поиск .onion ниже:";
-      if (!isDirectOnion(RAW_QUERY) && RAW_QUERY) {{
-        setTimeout(() => {{
-          if (!document.hidden) location.replace(AHMIA_CLEAR + encQ);
-        }}, 1200);
-      }}
+      statusEl.textContent = st.message || "Встроенный Tor не найден — переустановите полную сборку LittleChrome.";
+      renderActions(true);
       return;
     }}
     if (st.ready) {{
       bar.style.width = "100%";
-      statusEl.textContent = "Tor готов (100%) — открываем .onion…";
-      renderLinks(true);
-      location.replace(targetOnionUrl(RAW_QUERY));
+      statusEl.textContent = "Tor подключён (100%) — открываем DuckDuckGo через Tor…";
+      location.replace(targetSearchUrl(RAW_QUERY));
       return;
     }}
   }} catch {{}}
 
-  for (let i = 0; i < 90; i++) {{
+  // Ждём до 60 секунд (150 * 400мс), чтобы при блокировке провайдером успели сработать мосты obfs4 / snowflake
+  for (let i = 0; i < 150; i++) {{
     await new Promise((r) => setTimeout(r, 400));
+    if (myToken !== waitToken) return;
     try {{
       const r = await fetch("/api/system/tor/status", {{ cache: "no-store" }});
       const st = await r.json();
+      if (myToken !== waitToken) return;
       const pct = Math.max(8, Number(st.bootstrap_pct || 0));
       bar.style.width = pct + "%";
       statusEl.textContent = st.message || ("Подключение к сети Tor: " + pct + "%…");
       if (st.ready) {{
         bar.style.width = "100%";
-        statusEl.textContent = "Tor подключён (100%) — переход на .onion…";
-        renderLinks(true);
-        location.replace(targetOnionUrl(RAW_QUERY));
+        statusEl.textContent = "Tor подключён (100%) — открываем DuckDuckGo через Tor…";
+        location.replace(targetSearchUrl(RAW_QUERY));
         return;
       }}
       if (!st.running && !st.available) break;
     }} catch {{}}
   }}
-  statusEl.textContent = "Не удалось установить цепочку Tor за 35 секунд (возможно, провайдер блокирует Tor). Вы можете открыть поиск .onion через Ahmia:";
+  if (myToken === waitToken) {{
+    statusEl.textContent = "Не удалось установить цепочку Tor за 60 секунд. Повторите попытку или откройте DuckDuckGo напрямую:";
+    renderActions(true);
+  }}
 }}
 
 waitForTor();
@@ -546,9 +1072,65 @@ mod tests {
     }
 
     #[test]
-    fn test_tor_manager_idle_status() {
-        let mgr = TorManager::new(std::env::temp_dir().join("lc_tor_test"));
+    fn test_tls_block_detection() {
+        assert!(is_tls_or_block_error("TLS_ERROR during handshake"));
+        assert!(is_tls_or_block_error("SSL state error: unexpected eof"));
+        assert!(is_tls_or_block_error("unexpected eof while reading"));
+        assert!(!is_tls_or_block_error("[notice] Bootstrapped 50% (loading_descriptors)"));
+    }
+
+    #[test]
+    fn test_parse_pt_config_json() {
+        let sample = r#"{
+            "bridges": {
+                "obfs4": ["obfs4 1.2.3.4:443 ABC cert=xyz iat-mode=0"],
+                "snowflake": ["snowflake 192.0.2.3:80 DEF"]
+            }
+        }"#;
+        let (obfs4, snowflake) = parse_pt_config_json(sample);
+        assert_eq!(obfs4.len(), 1);
+        assert!(obfs4[0].starts_with("obfs4 "));
+        assert_eq!(snowflake.len(), 1);
+        assert!(snowflake[0].starts_with("snowflake "));
+    }
+
+    #[test]
+    fn test_tor_gateway_html_has_no_ahmia_or_onion() {
+        let html = render_tor_gateway_html("rust browser", "");
+        let lower = html.to_lowercase();
+        assert!(!lower.contains("ahmia"), "gateway HTML must not mention Ahmia");
+        assert!(!lower.contains(".onion"), "gateway HTML must not mention .onion");
+        assert!(html.contains("Поиск через сеть Tor"));
+        assert!(html.contains("https://duckduckgo.com/"));
+        assert!(html.contains("Повторить подключение к Tor"));
+    }
+
+    #[test]
+    fn test_tor_manager_idle_status_and_transport_pref() {
+        let tmp = std::env::temp_dir().join(format!("lc_tor_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mgr = TorManager::new(tmp.clone());
         let st = mgr.status();
         assert!(st.port == 9150 || st.port == 9050);
+        assert!(!st.message.contains(".onion"));
+        assert_eq!(mgr.read_preferred_transport(), TorTransport::Direct);
+
+        mgr.save_preferred_transport(TorTransport::Obfs4);
+        assert_eq!(mgr.read_preferred_transport(), TorTransport::Obfs4);
+        assert_eq!(mgr.status().transport, "obfs4");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_tor_job_object_struct_and_creation() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            std::mem::size_of::<win_tor_job::JobObjectExtendedLimitInformation>(),
+            144
+        );
+        let job = win_tor_job::TorJob::new();
+        assert!(job.is_some(), "TorJob creation and SetInformationJobObject must succeed");
     }
 }

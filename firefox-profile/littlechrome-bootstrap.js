@@ -33,17 +33,16 @@
   // Полное отключение всей телеметрии (вкл. ежедневный пинг использования) + режим «Только HTTPS» по умолчанию во всех окнах
   try {
     const defBranch = Services.prefs.getDefaultBranch("");
-    // 1. Дефолт «Только HTTPS во всех окнах» (можно изменить пользователем в настройках — переносим однократно)
-    defBranch.setBoolPref("dom.security.https_only_mode", true);
-    defBranch.setBoolPref("dom.security.https_only_mode_pbm", true);
-    defBranch.setBoolPref("dom.security.https_only_mode_ever_enabled", true);
-    defBranch.setBoolPref("dom.security.https_only_mode_ever_enabled_pbm", true);
-    if (!Services.prefs.getBoolPref("littlechrome.defaults.httpsOnlyAllWindowsV1", false)) {
-      Services.prefs.setBoolPref("dom.security.https_only_mode", true);
-      Services.prefs.setBoolPref("dom.security.https_only_mode_pbm", true);
-      Services.prefs.setBoolPref("dom.security.https_only_mode_ever_enabled", true);
-      Services.prefs.setBoolPref("dom.security.https_only_mode_ever_enabled_pbm", true);
-      Services.prefs.setBoolPref("littlechrome.defaults.httpsOnlyAllWindowsV1", true);
+    // 1. Принудительно включаем режим «Только HTTPS во всех окнах» (обычных и приватных) при каждом запуске
+    for (const k of [
+      "dom.security.https_only_mode",
+      "dom.security.https_only_mode_pbm",
+      "dom.security.https_only_mode_ever_enabled",
+      "dom.security.https_only_mode_ever_enabled_pbm",
+    ]) {
+      try { if (Services.prefs.prefIsLocked(k)) Services.prefs.unlockPref(k); } catch {}
+      try { defBranch.setBoolPref(k, true); } catch {}
+      try { Services.prefs.setBoolPref(k, true); } catch {}
     }
     // 2. Полное отключение телеметрии, Glean/Usage Ping, DAP, PPA, Crash Reports и Studies
     const zeroTelemetryBools = [
@@ -84,6 +83,8 @@
       ["browser.crashReports.unsubmittedCheck.autoSubmit2", false],
       ["browser.tabs.crashReporting.sendReport", false],
       ["default-browser-agent.enabled", false],
+      ["app.update.service.enabled", false],
+      ["app.update.staging.enabled", true],
     ];
     for (const [k, v] of zeroTelemetryBools) {
       try { if (Services.prefs.prefIsLocked(k)) Services.prefs.unlockPref(k); } catch {}
@@ -96,6 +97,7 @@
       ["toolkit.telemetry.dap.helper.url", ""],
       ["toolkit.coverage.endpoint.base", ""],
       ["breakpad.reportURL", ""],
+      ["app.feedback.baseURL", ""],
     ];
     for (const [k, v] of zeroTelemetryStrings) {
       try { if (Services.prefs.prefIsLocked(k)) Services.prefs.unlockPref(k); } catch {}
@@ -120,20 +122,125 @@
         `${prefix}{locale}/`
       );
       L10nRegistry.getInstance().registerSources([src]);
+      // Регистрируем in-memory Fluent-источник во всех существующих и будущих content-процессах
+      // (about:neterror, about:certerror, about:httpsonlyerror, about:blocked, about:home, about:newtab):
+      // file:// в Windows content-песочнице (processType=2) заблокирован, поэтому используем L10nFileSource.createMock
+      // + легковесный fallback-наблюдатель на системных страницах ошибок.
+      const inlineBrandFtl =
+        `-brand-shorter-name = LittleChrome\n` +
+        `-brand-short-name = LittleChrome\n` +
+        `-brand-shortcut-name = LittleChrome\n` +
+        `-brand-full-name = LittleChrome\n` +
+        `-brand-product-name = LittleChrome\n` +
+        `-vendor-short-name = LittleChrome\n` +
+        `trademarkInfo = { " " }\n`;
+      const inlineBrandingsFtl =
+        `-profiler-brand-name = LittleChrome\n` +
+        `-firefoxlabs-brand-name = LittleChrome\n` +
+        `-firefox-brand-name = LittleChrome\n` +
+        `-firefox-home-brand-name = LittleChrome\n` +
+        `-firefox-enterprise-brand-name = LittleChrome\n` +
+        `-firefoxview-brand-name = LittleChrome\n` +
+        `-smart-window-brand-name = LittleChrome\n` +
+        `-fxaccount-brand-name = LittleChrome\n` +
+        `-mozilla-brand-name = LittleChrome\n` +
+        `-mozilla-vpn-brand-name = LittleChrome\n` +
+        `-lockwise-brand-name = LittleChrome\n` +
+        `-monitor-brand-name = LittleChrome\n` +
+        `-relay-brand-name = LittleChrome\n` +
+        `-relay-brand-short-name = LittleChrome\n` +
+        `-mdn-brand-name = MDN\n` +
+        `-thunderbird-brand-name = Thunderbird\n` +
+        `-thunderbird-brand-short-name = Thunderbird\n` +
+        `-vpn-product-name = LittleChrome\n`;
+      const contentL10nScript =
+        `(() => {\n` +
+        `  if (globalThis.__lcContentL10nRegistered) return;\n` +
+        `  globalThis.__lcContentL10nRegistered = true;\n` +
+        `  const BRAND_FTL = ${JSON.stringify(inlineBrandFtl)};\n` +
+        `  const BRANDINGS_FTL = ${JSON.stringify(inlineBrandingsFtl)};\n` +
+        `  try {\n` +
+        `    if (typeof L10nFileSource !== "undefined" && typeof L10nRegistry !== "undefined") {\n` +
+        `      const reg = L10nRegistry.getInstance();\n` +
+        `      let s = null;\n` +
+        `      if (typeof L10nFileSource.createMock === "function") {\n` +
+        `        const files = [];\n` +
+        `        for (const loc of ["ru", "en-US"]) {\n` +
+        `          files.push({ path: "resource://lc-brand/" + loc + "/branding/brand.ftl", source: BRAND_FTL });\n` +
+        `          files.push({ path: "resource://lc-brand/" + loc + "/browser/branding/brandings.ftl", source: BRANDINGS_FTL });\n` +
+        `          files.push({ path: "resource://lc-brand/" + loc + "/toolkit/branding/brandings.ftl", source: BRANDINGS_FTL });\n` +
+        `        }\n` +
+        `        s = L10nFileSource.createMock("littlechrome-brand-override", "app", ["ru", "en-US"], "resource://lc-brand/{locale}/", files);\n` +
+        `      }\n` +
+        `      if (s) {\n` +
+        `        if (typeof reg.hasSource === "function" && reg.hasSource("littlechrome-brand-override")) {\n` +
+        `          if (typeof reg.updateSources === "function") reg.updateSources([s]);\n` +
+        `        } else {\n` +
+        `          reg.registerSources([s]);\n` +
+        `        }\n` +
+        `      }\n` +
+        `    }\n` +
+        `  } catch {}\n` +
+        `  try {\n` +
+        `    const re = /\\b(?:Mozilla\\s+Firefox(?:\\s+Developer\\s+Edition|\\s+Nightly|\\s+Developer|\\s+Aurora)?|Firefox\\s+Developer\\s+Edition|Firefox\\s+Nightly|Firefox\\s+Develope(?:r)?|Firefox\\s+Aurora|Firefox\\s+Labs|Developer\\s+Edition|DevEdition|Firefox)\\b/gi;\n` +
+        `    const scrub = (doc) => {\n` +
+        `      try {\n` +
+        `        if (!doc || !doc.documentElement) return;\n` +
+        `        if (doc.title && re.test(doc.title)) { re.lastIndex = 0; doc.title = doc.title.replace(re, "LittleChrome"); }\n` +
+        `        const walk = (root) => {\n` +
+        `          const tw = doc.createTreeWalker(root, 4);\n` +
+        `          let n;\n` +
+        `          while ((n = tw.nextNode())) {\n` +
+        `            const v = n.nodeValue;\n` +
+        `            if (v && re.test(v)) { re.lastIndex = 0; n.nodeValue = v.replace(re, "LittleChrome"); }\n` +
+        `          }\n` +
+        `          for (const el of root.querySelectorAll ? root.querySelectorAll("*") : []) {\n` +
+        `            if (el.shadowRoot) walk(el.shadowRoot);\n` +
+        `          }\n` +
+        `        };\n` +
+        `        walk(doc.documentElement);\n` +
+        `      } catch {}\n` +
+        `    };\n` +
+        `    Services.obs.addObserver((subject) => {\n` +
+        `      const uri = String(subject?.documentURI || "");\n` +
+        `      if (!/^about:(?:neterror|certerror|httpsonlyerror|blocked|tabcrashed|restartrequired)/i.test(uri)) return;\n` +
+        `      const run = () => {\n` +
+        `        scrub(subject);\n` +
+        `        subject.l10n?.ready?.then(() => scrub(subject)).catch(() => {});\n` +
+        `        subject.defaultView?.setTimeout(() => scrub(subject), 120);\n` +
+        `      };\n` +
+        `      if (subject.readyState === "loading") subject.addEventListener("DOMContentLoaded", run, { once: true });\n` +
+        `      else run();\n` +
+        `    }, "document-element-inserted");\n` +
+        `  } catch {}\n` +
+        `})();`;
+      const dataUri =
+        "data:application/javascript;charset=utf-8," + encodeURIComponent(contentL10nScript);
+      if (Services.ppmm && typeof Services.ppmm.loadProcessScript === "function") {
+        Services.ppmm.loadProcessScript(dataUri, true);
+      }
     }
   } catch {}
 
   // ==================== 2. РЕБРЕНДИНГ ВСЕХ НАСТРОЕК, МЕНЮ И SHADOW DOM ====================
+  const BRAND_DETECT_RE = /firefox|developer\s+edition|devedition|mozilla|aurora/i;
+  const BRAND_PRESERVE_RE = /https?:\/\/\S+|firefox\.exe|addons\.mozilla\.org|mozilla\.org/gi;
   const BRAND_RE =
-    /\b(?:Mozilla\s+Firefox(?:\s+Developer\s+Edition|\s+Nightly)?|Firefox\s+Developer\s+Edition|Firefox\s+Nightly|Firefox\s+Develope(?:r)?|Firefox)\b/gi;
+    /\b(?:Mozilla\s+Firefox(?:\s+Developer\s+Edition|\s+Nightly|\s+Developer|\s+Aurora)?|Firefox\s+Developer\s+Edition|Firefox\s+Nightly|Firefox\s+Develope(?:r)?|Firefox\s+Aurora|Firefox\s+Labs|Developer\s+Edition|DevEdition|Firefox|Mozilla(?!\.(?:org|com|net)\b))\b/gi;
 
   function replaceBrandText(str) {
     if (!str || typeof str !== "string") return str;
-    if (/firefox\.exe|mozilla\.org|addons\.mozilla/i.test(str)) {
-      return str;
+    if (!BRAND_DETECT_RE.test(str)) return str;
+    const saved = [];
+    const masked = str.replace(BRAND_PRESERVE_RE, (m) => {
+      const idx = saved.push(m) - 1;
+      return `\u0000LCKEEP${idx}\u0000`;
+    });
+    let out = masked.replace(BRAND_RE, BRAND_NAME);
+    if (saved.length > 0) {
+      out = out.replace(/\u0000LCKEEP(\d+)\u0000/g, (_, i) => saved[Number(i)]);
     }
-    if (!/firefox/i.test(str)) return str;
-    return str.replace(BRAND_RE, BRAND_NAME);
+    return out;
   }
 
   let activeCustomIconId = "default";
@@ -160,7 +267,17 @@
     );
   }
 
-  const TEXT_ATTRS = ["label", "value", "tooltiptext", "title", "aria-label", "placeholder", "alt"];
+  const TEXT_ATTRS = [
+    "label",
+    "value",
+    "tooltiptext",
+    "title",
+    "aria-label",
+    "placeholder",
+    "alt",
+    "heading",
+    "description",
+  ];
 
   function rebrandElement(el) {
     if (!el || el.nodeType !== 1) return;
@@ -199,12 +316,14 @@
       }
     }
 
-    try {
-      if (typeof el.label === "string" && /firefox/i.test(el.label)) {
-        const next = replaceBrandText(el.label);
-        if (next !== el.label) el.label = next;
-      }
-    } catch {}
+    for (const prop of ["label", "heading", "description"]) {
+      try {
+        if (typeof el[prop] === "string" && BRAND_DETECT_RE.test(el[prop])) {
+          const next = replaceBrandText(el[prop]);
+          if (next !== el[prop]) el[prop] = next;
+        }
+      } catch {}
+    }
 
     if (el.shadowRoot) {
       rebrandSubtree(el.shadowRoot);
@@ -250,12 +369,13 @@
 
     const win = doc.defaultView;
     const isBrowserChrome = uri.startsWith("chrome://browser/content/browser.xhtml");
+    const isPrefsPage = uri.startsWith("about:preferences") || uri.startsWith("about:settings");
 
     const runFull = () => {
       if (isBrowserChrome && isTabDragActive(win)) {
         return;
       }
-      if (doc.title && /firefox/i.test(doc.title)) {
+      if (doc.title && BRAND_DETECT_RE.test(doc.title)) {
         doc.title = replaceBrandText(doc.title);
       }
       if (doc.documentElement) {
@@ -263,14 +383,51 @@
       }
     };
 
+    const rebrandPrefsShadowHosts = (targetDoc) => {
+      try {
+        for (const host of targetDoc.querySelectorAll(
+          "update-state, update-information, moz-page-header, moz-box-button, #updateDeck, #updateBox"
+        )) {
+          rebrandSubtree(host);
+        }
+      } catch {}
+    };
+
+    const timerWin = () => Services.wm.getMostRecentWindow("navigator:browser") || win;
+    const scheduleChrome = (fn, ms) => {
+      const tw = timerWin();
+      return tw ? tw.setTimeout(() => { if (!win || !win.closed) fn(); }, ms) : null;
+    };
+
     if (isBrowserChrome) {
       // Синхронно переименовываем заголовок окна на 0 мс (мгновенный брендинг LittleChrome),
       // а тяжёлый проход rebrandSubtree откладываем на 150 мс ради холодного старта < 2000 мс.
-      if (doc.title && /firefox/i.test(doc.title)) {
+      if (doc.title && BRAND_DETECT_RE.test(doc.title)) {
         doc.title = replaceBrandText(doc.title);
       }
       if (win) {
         win.setTimeout(runFull, 150);
+      }
+    } else if (isPrefsPage) {
+      // Для about:preferences не блокируем DOMContentLoaded полным TreeWalker по всему DOM:
+      // синхронно правим заголовок вкладки, а полный ребрендинг откладываем в requestIdleCallback.
+      const deferPrefsFullRebrand = () => {
+        if (doc.title && BRAND_DETECT_RE.test(doc.title)) {
+          doc.title = replaceBrandText(doc.title);
+        }
+        if (win && typeof win.requestIdleCallback === "function") {
+          win.requestIdleCallback(() => { if (!win.closed) runFull(); }, { timeout: 700 });
+        } else {
+          scheduleChrome(runFull, 450);
+        }
+      };
+      if (doc.title && BRAND_DETECT_RE.test(doc.title)) {
+        doc.title = replaceBrandText(doc.title);
+      }
+      if (doc.readyState === "loading") {
+        doc.addEventListener("DOMContentLoaded", deferPrefsFullRebrand, { once: true });
+      } else {
+        deferPrefsFullRebrand();
       }
     } else if (doc.readyState === "loading") {
       doc.addEventListener("DOMContentLoaded", runFull, { once: true });
@@ -279,7 +436,6 @@
     }
 
     // Инъекция нативных настроек LittleChrome в about:preferences + фильтрация поиска в инкогнито + статус браузера по умолчанию
-    const isPrefsPage = uri.startsWith("about:preferences") || uri.startsWith("about:settings");
     if (isPrefsPage) {
       hookPrefsShellService(win);
       const mountPrefs = () => {
@@ -289,6 +445,7 @@
         filterPrivateSearchDropdown(doc);
         syncDefaultBrowserPrefsUI(doc);
         syncBrowserIconPrefsUI(doc);
+        rebrandPrefsShadowHosts(doc);
       };
       if (doc.readyState === "loading") {
         doc.addEventListener("DOMContentLoaded", mountPrefs, { once: true });
@@ -297,13 +454,7 @@
       }
       if (win) {
         // Используем таймер главного chrome-окна (не подвержен 5с троттлингу фоновых вкладок addTab!)
-        const timerWin = () => Services.wm.getMostRecentWindow("navigator:browser") || win;
-        const scheduleChrome = (fn, ms) => {
-          const tw = timerWin();
-          return tw ? tw.setTimeout(() => { if (!win.closed) fn(); }, ms) : null;
-        };
         scheduleChrome(mountPrefs, 220);
-        scheduleChrome(mountPrefs, 850);
         // Единственный лёгкий инкрементальный наблюдатель для about:preferences:
         // НИКОГДА не делает полный TreeWalker по всему DOM и не вызывает syncDefaultBrowserPrefsUI/HTTP на каждую мутацию!
         const pendingPrefsNodes = new Set();
@@ -315,7 +466,7 @@
           if (win.closed || prefsMutating) return;
           prefsMutating = true;
           try {
-            if (doc.title && /firefox/i.test(doc.title)) {
+            if (doc.title && BRAND_DETECT_RE.test(doc.title)) {
               doc.title = replaceBrandText(doc.title);
             }
             let budget = 80;
@@ -331,6 +482,7 @@
                 rebrandSubtree(n);
               }
             }
+            rebrandPrefsShadowHosts(doc);
             redirectLegacyGeneralPrefsHash(doc);
             applyDefaultBrowserDomState(doc);
             syncBrowserIconPrefsUI(doc);
@@ -362,9 +514,15 @@
                 const a = rec.attributeName;
                 if (a === "hidden" || a === "current-view" || a === "selected") {
                   relevant = true;
-                } else if (a === "label" || a === "value" || a === "title") {
+                } else if (
+                  a === "label" ||
+                  a === "value" ||
+                  a === "title" ||
+                  a === "heading" ||
+                  a === "description"
+                ) {
                   const v = rec.target.getAttribute ? rec.target.getAttribute(a) : "";
-                  if (v && /firefox/i.test(v)) {
+                  if (v && BRAND_DETECT_RE.test(v)) {
                     if (pendingPrefsNodes.size < 250) pendingPrefsNodes.add(rec.target);
                     relevant = true;
                   }
@@ -378,7 +536,16 @@
               childList: true,
               subtree: true,
               attributes: true,
-              attributeFilter: ["hidden", "current-view", "selected", "label", "value", "title"],
+              attributeFilter: [
+                "hidden",
+                "current-view",
+                "selected",
+                "label",
+                "value",
+                "title",
+                "heading",
+                "description",
+              ],
             });
           }
           win.addEventListener("unload", () => {
@@ -398,7 +565,6 @@
             refreshDefaultBrowserStatus(doc, false);
           }
         });
-        scheduleChrome(runFull, 400);
       }
       applyBrowserThemeToDoc(doc, getActiveBrowserTheme());
       // Для about:preferences не вешаем второй тяжёлый full-DOM MutationObserver ниже!
@@ -428,7 +594,7 @@
           }
           return;
         }
-        if (doc.title && /firefox/i.test(doc.title)) {
+        if (doc.title && BRAND_DETECT_RE.test(doc.title)) {
           doc.title = replaceBrandText(doc.title);
         }
         let budget = 60;
@@ -463,7 +629,7 @@
                 rec.attributeName && rec.target.getAttribute
                   ? rec.target.getAttribute(rec.attributeName)
                   : "";
-              if (attrVal && /firefox/i.test(attrVal)) {
+              if (attrVal && BRAND_DETECT_RE.test(attrVal)) {
                 pendingNodes.add(rec.target);
               }
             } else if (rec.type === "childList") {
@@ -571,7 +737,9 @@
         br.browsingContext?.currentWindowGlobal?.osPid ??
         br.frameLoader?.remoteTab?.osPid ??
         null;
-      if (!pid || pid === getParentOsPid()) return null;
+      if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || pid === getParentOsPid()) {
+        return null;
+      }
       return pid;
     } catch {
       return null;
@@ -1081,9 +1249,9 @@
     return "cloudflare";
   }
 
-  // ==================== ПОИСКОВЫЕ СИСТЕМЫ: TOR (.ONION) И ИНКОГНИТО ТОЛЬКО DDG/TOR ====================
+  // ==================== ПОИСКОВЫЕ СИСТЕМЫ: TOR И ИНКОГНИТО ТОЛЬКО DDG/TOR ====================
   const PREF_SEARCH_ENGINES_VERSION = "littlechrome.searchEnginesVersion";
-  const SEARCH_ENGINES_VERSION = 5;
+  const SEARCH_ENGINES_VERSION = 6;
   const TOR_SEARCH_URL = "http://127.0.0.1:8765/tor?q={searchTerms}";
 
   async function configureLittleChromeSearchEngines(force = false) {
@@ -1101,11 +1269,19 @@
             const existing = await ss.getEngines();
             const tor = existing.find((e) => String(e.name || "").toLowerCase() === "tor" && !e.hidden);
             const torUrl = String(tor?.getSubmission?.("test")?.uri?.spec || "");
-            const hasYandex = existing.some((e) => {
+            const hasBanned = existing.some((e) => {
               const nm = String(e.name || "").toLowerCase();
-              return !e.hidden && (nm.includes("yandex") || nm.includes("яндекс"));
+              const id = String(e.identifier || e.id || "").toLowerCase();
+              return (
+                !e.hidden &&
+                (nm.includes("yandex") ||
+                  nm.includes("яндекс") ||
+                  id.includes("yandex") ||
+                  nm.includes("ahmia") ||
+                  id.includes("ahmia"))
+              );
             });
-            if (tor && torUrl.includes("127.0.0.1:8765/tor") && !hasYandex) return true;
+            if (tor && torUrl.includes("127.0.0.1:8765/tor") && !hasBanned) return true;
           }
         } catch {}
       }
@@ -1120,7 +1296,13 @@
       for (const eng of engines) {
         const name = String(eng.name || "").toLowerCase();
         const id = String(eng.identifier || eng.id || "").toLowerCase();
-        if (name.includes("yandex") || name.includes("яндекс") || id.includes("yandex")) {
+        if (
+          name.includes("yandex") ||
+          name.includes("яндекс") ||
+          id.includes("yandex") ||
+          name.includes("ahmia") ||
+          id.includes("ahmia")
+        ) {
           try { eng.hidden = true; } catch {}
           try { await ss.removeEngine(eng); } catch {}
         }
@@ -1129,7 +1311,7 @@
       let freshEngines = await ss.getEngines();
       let torEngine = freshEngines.find((e) => String(e.name || "").toLowerCase() === "tor");
       if (torEngine) {
-        // Мигрируем Tor на локальный Tor .onion шлюз (DuckDuckGo .onion + каталог Ahmia .onion + прямой переход на .onion)
+        // Мигрируем Tor на локальный Tor шлюз (поиск через сеть Tor)
         const oldSpec = String(torEngine.getSubmission?.("test")?.uri?.spec || "");
         if (!oldSpec.includes("127.0.0.1:8765/tor")) {
           try { await ss.removeEngine(torEngine); } catch {}
@@ -1139,15 +1321,25 @@
       if (!torEngine) {
         try {
           if (typeof ss.addUserEngine === "function") {
-            torEngine = await ss.addUserEngine({
-              name: "Tor",
-              url: TOR_SEARCH_URL,
-              alias: "@tor",
-            });
+            try {
+              torEngine = await ss.addUserEngine({
+                name: "Tor",
+                url: TOR_SEARCH_URL,
+                alias: "@tor",
+                iconURL: TOR_ICON_SVG,
+              });
+            } catch {
+              torEngine = await ss.addUserEngine({
+                name: "Tor",
+                url: TOR_SEARCH_URL,
+                alias: "@tor",
+              });
+            }
           } else if (typeof ss.addEngineWithDetails === "function") {
             torEngine = await ss.addEngineWithDetails("Tor", {
               template: TOR_SEARCH_URL,
               alias: "@tor",
+              iconURL: TOR_ICON_SVG,
             });
           }
         } catch {}
@@ -1157,16 +1349,20 @@
         try {
           if (typeof torEngine._setIcon === "function") {
             await torEngine._setIcon(TOR_ICON_SVG, { override: true });
-          } else if (typeof torEngine._addIconToMap === "function") {
-            torEngine._addIconToMap(TOR_ICON_SVG, 32, true);
           }
         } catch {
           try {
-            if (typeof torEngine._addIconToMap === "function") {
-              torEngine._addIconToMap(TOR_ICON_SVG, 32, true);
+            if (typeof torEngine._setIcon === "function") {
+              await torEngine._setIcon(TOR_ICON_SVG, true);
             }
           } catch {}
         }
+        try {
+          if (typeof torEngine._addIconToMap === "function") {
+            torEngine._addIconToMap(TOR_ICON_SVG, 16, true);
+            torEngine._addIconToMap(TOR_ICON_SVG, 32, true);
+          }
+        } catch {}
       }
 
       freshEngines = await ss.getEngines();
@@ -1182,7 +1378,7 @@
       try {
         const curDef = await ss.getDefault();
         const defName = String(curDef?.name || "").toLowerCase();
-        if (!curDef || defName.includes("yandex") || defName.includes("яндекс")) {
+        if (!curDef || defName.includes("yandex") || defName.includes("яндекс") || defName.includes("ahmia")) {
           if (google) await ss.setDefault(google, changeReason);
         }
       } catch {}
@@ -1320,14 +1516,174 @@
     return null;
   }
 
+  const PANEL_ITEM_DEL_SHADOW_CSS = `
+    :host {
+      position: relative !important;
+      display: block !important;
+      width: 100% !important;
+      box-sizing: border-box !important;
+    }
+    button[part="button"] {
+      width: 100% !important;
+      margin-inline: 0 !important;
+      box-sizing: border-box !important;
+      padding-inline-end: 36px !important;
+      display: flex !important;
+      align-items: center !important;
+      justify-content: flex-start !important;
+    }
+    [part="label"] {
+      flex: 1 1 auto !important;
+      min-width: 0 !important;
+      overflow: hidden !important;
+      text-overflow: ellipsis !important;
+    }
+    .shortcut,
+    [part="shortcut"] {
+      position: static !important;
+      flex: 0 0 auto !important;
+      margin-inline-start: auto !important;
+      margin-inline-end: 4px !important;
+    }
+    .lc-local-mode-del {
+      position: absolute !important;
+      right: 8px !important;
+      top: 50% !important;
+      transform: translateY(-50%) !important;
+      width: 20px !important;
+      height: 20px !important;
+      border-radius: 50% !important;
+      display: inline-flex !important;
+      align-items: center !important;
+      justify-content: center !important;
+      font-size: 14px !important;
+      line-height: 1 !important;
+      color: currentColor !important;
+      opacity: 0.65 !important;
+      cursor: pointer !important;
+      z-index: 5 !important;
+      pointer-events: auto !important;
+      user-select: none !important;
+      box-sizing: border-box !important;
+    }
+    .lc-local-mode-del:hover {
+      opacity: 1 !important;
+      background: rgba(234, 67, 53, 0.22) !important;
+      color: #f28b82 !important;
+    }
+  `;
+
+  function mountPanelItemDeleteButton(doc, item, title, onDelete) {
+    if (!doc || !item) return false;
+    // Убираем возможный устаревший light-DOM крестик, который <panel-item> скрывает в <slot style="display: none;"> и склеивает с label
+    try {
+      for (const legacy of item.querySelectorAll(":scope > .lc-local-mode-del")) {
+        legacy.remove();
+      }
+    } catch {
+      const legacy = item.querySelector(".lc-local-mode-del");
+      if (legacy && legacy.parentNode === item) legacy.remove();
+    }
+
+    const createDelBtn = () => {
+      const delBtn = doc.createElementNS("http://www.w3.org/1999/xhtml", "span");
+      delBtn.className = "lc-local-mode-del";
+      delBtn.setAttribute("role", "button");
+      delBtn.textContent = "×";
+      delBtn.title = title;
+      const swallow = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation();
+      };
+      delBtn.addEventListener("pointerdown", swallow, true);
+      delBtn.addEventListener("mousedown", swallow, true);
+      delBtn.addEventListener("pointerup", swallow, true);
+      delBtn.addEventListener("mouseup", swallow, true);
+      delBtn.addEventListener(
+        "click",
+        (ev) => {
+          swallow(ev);
+          onDelete();
+        },
+        true
+      );
+      return delBtn;
+    };
+
+    const sr = item.shadowRoot;
+    if (sr) {
+      // Ждём рендера <button part="button"> внутри shadowRoot, не загрязняя light DOM
+      if (!sr.querySelector('button[part="button"]')) {
+        return false;
+      }
+      let styleEl = sr.getElementById("lc-panel-item-del-style");
+      if (!styleEl) {
+        styleEl = doc.createElementNS("http://www.w3.org/1999/xhtml", "style");
+        styleEl.id = "lc-panel-item-del-style";
+        styleEl.textContent = PANEL_ITEM_DEL_SHADOW_CSS;
+        sr.appendChild(styleEl);
+      } else if (styleEl.textContent !== PANEL_ITEM_DEL_SHADOW_CSS) {
+        styleEl.textContent = PANEL_ITEM_DEL_SHADOW_CSS;
+      }
+      if (!sr.querySelector(".lc-local-mode-del")) {
+        sr.appendChild(createDelBtn());
+      }
+      return true;
+    }
+
+    // Если это <panel-item>, но shadowRoot ещё не инициализирован — не пишем в light DOM (иначе «×» склеится с текстом)
+    if (String(item.localName || "").toLowerCase() === "panel-item") {
+      return false;
+    }
+
+    // Fallback только для обычных элементов без shadowRoot
+    if (!item.querySelector(".lc-local-mode-del")) {
+      item.appendChild(createDelBtn());
+    }
+    return true;
+  }
+
   function decorateUrlbarSearchSwitcher(win) {
     if (!win || win.__lcDecoratingUrlbarSwitcher) return;
     win.__lcDecoratingUrlbarSwitcher = true;
+    let needsShadowRetry = false;
     try {
       const doc = win?.document;
       if (!doc) return;
       const list = doc.querySelector(".searchmode-switcher-panel-list");
       if (!list) return;
+
+      // Гарантируем фиолетовую иконку Tor вместо стандартной лисы у пункта Tor в списке поисковиков
+      for (const torItem of list.querySelectorAll('[data-engine-name="Tor"]')) {
+        if (torItem.getAttribute("image") !== TOR_ICON_SVG) {
+          torItem.setAttribute("image", TOR_ICON_SVG);
+        }
+        if (torItem.hasAttribute("iconsrc") && torItem.getAttribute("iconsrc") !== TOR_ICON_SVG) {
+          torItem.setAttribute("iconsrc", TOR_ICON_SVG);
+          try { torItem.iconSrc = TOR_ICON_SVG; } catch {}
+        }
+        const torIconEl =
+          torItem.querySelector?.("img, .toolbarbutton-icon") ||
+          torItem.shadowRoot?.querySelector?.("img, .toolbarbutton-icon");
+        if (torIconEl && torIconEl.getAttribute("src") !== TOR_ICON_SVG) {
+          torIconEl.setAttribute("src", TOR_ICON_SVG);
+        }
+      }
+
+      const setElHidden = (el, hide) => {
+        if (!el) return;
+        if (hide) {
+          if (!el.hidden) el.hidden = true;
+          if (!el.classList.contains("lc-urlbar-hidden")) el.classList.add("lc-urlbar-hidden");
+          if (el.style.display !== "none") el.style.setProperty("display", "none", "important");
+        } else {
+          if (el.hidden) el.hidden = false;
+          if (el.classList.contains("lc-urlbar-hidden")) el.classList.remove("lc-urlbar-hidden");
+          if (el.style.display === "none") el.style.removeProperty("display");
+        }
+      };
+
       const hiddenSet = getHiddenLocalModes();
       const localBtns = Array.from(list.querySelectorAll(".searchmode-switcher-local"));
       let visibleLocalCount = 0;
@@ -1336,50 +1692,24 @@
         const key = resolveLocalModeKeyFromBtn(btn);
         if (!key) continue;
         if (hiddenSet.has(key)) {
-          if (!btn.hidden) btn.hidden = true;
-          if (btn.style.display !== "none") btn.style.setProperty("display", "none", "important");
+          setElHidden(btn, true);
           continue;
         }
         visibleLocalCount++;
-        if (btn.hidden) btn.hidden = false;
-        if (btn.style.display === "none") btn.style.removeProperty("display");
+        setElHidden(btn, false);
 
-        if (!btn.querySelector(".lc-local-mode-del")) {
-          const delBtn = doc.createElementNS("http://www.w3.org/1999/xhtml", "span");
-          delBtn.className = "lc-local-mode-del";
-          delBtn.textContent = "×";
-          delBtn.title = "Удалить этот виджет из адресной строки";
-          const onDel = (ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            ev.stopImmediatePropagation();
-            setLocalModeHidden(key, true);
-          };
-          delBtn.addEventListener("mousedown", (ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            ev.stopImmediatePropagation();
-          }, true);
-          delBtn.addEventListener("click", onDel, true);
-          btn.appendChild(delBtn);
-        }
-      }
-
-      // Если скрыты все 4 локальных виджета — скрываем лишний разделитель перед ними
-      if (localBtns.length > 0) {
-        const prevSep = localBtns[0]?.previousElementSibling;
-        if (prevSep && (prevSep.localName === "hr" || prevSep.localName === "toolbarseparator" || prevSep.localName === "menuseparator")) {
-          const wantHideSep = visibleLocalCount === 0;
-          if (prevSep.hidden !== wantHideSep) prevSep.hidden = wantHideSep;
-          if (wantHideSep && prevSep.style.display !== "none") prevSep.style.setProperty("display", "none", "important");
-          else if (!wantHideSep && prevSep.style.display === "none") prevSep.style.removeProperty("display");
+        if (!mountPanelItemDeleteButton(doc, btn, "Удалить этот виджет из адресной строки", () => setLocalModeHidden(key, true))) {
+          needsShadowRetry = true;
         }
       }
 
       // Компактная кнопка восстановления скрытых виджетов с возможностью её удаления (×)
-      let restoreEl = list.querySelector(".lc-local-mode-restore");
+      const footerSep = list.querySelector(".searchmode-switcher-panel-footer-separator");
       const hideRestore = getHideRestoreWidgets();
-      if (hiddenSet.size > 0 && !hideRestore) {
+      const showRestoreRow = hiddenSet.size > 0 && !hideRestore;
+      let restoreEl = list.querySelector(".lc-local-mode-restore");
+
+      if (showRestoreRow) {
         const wantText = `↩ Вернуть скрытые виджеты (${hiddenSet.size})`;
         if (!restoreEl) {
           restoreEl = doc.createElementNS("http://www.w3.org/1999/xhtml", "div");
@@ -1391,15 +1721,17 @@
           delBtn.className = "lc-local-mode-del";
           delBtn.textContent = "×";
           delBtn.title = "Убрать пункт «Вернуть скрытые виджеты»";
-          delBtn.addEventListener("mousedown", (ev) => {
+          const swallowRestoreDel = (ev) => {
             ev.preventDefault();
             ev.stopPropagation();
             ev.stopImmediatePropagation();
-          }, true);
+          };
+          delBtn.addEventListener("pointerdown", swallowRestoreDel, true);
+          delBtn.addEventListener("mousedown", swallowRestoreDel, true);
+          delBtn.addEventListener("pointerup", swallowRestoreDel, true);
+          delBtn.addEventListener("mouseup", swallowRestoreDel, true);
           delBtn.addEventListener("click", (ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            ev.stopImmediatePropagation();
+            swallowRestoreDel(ev);
             setHideRestoreWidgets(true);
           }, true);
           restoreEl.append(lblSpan, delBtn);
@@ -1413,12 +1745,6 @@
             ev.stopPropagation();
             restoreAllLocalModes();
           }, true);
-          const footerSep = list.querySelector(".searchmode-switcher-panel-footer-separator") || list.lastElementChild;
-          if (footerSep && footerSep.parentNode === list) {
-            list.insertBefore(restoreEl, footerSep);
-          } else {
-            list.appendChild(restoreEl);
-          }
         } else {
           const lblSpan = restoreEl.querySelector(".lc-local-mode-restore-label");
           if (lblSpan) {
@@ -1427,52 +1753,63 @@
             restoreEl.textContent = wantText;
           }
         }
-        if (restoreEl.hidden) restoreEl.hidden = false;
+        // Всегда позиционируем restoreEl в самом низу группы виджетов (перед footerSep или после последнего localBtn)
+        if (footerSep && footerSep.parentNode === list) {
+          if (restoreEl.nextElementSibling !== footerSep) {
+            list.insertBefore(restoreEl, footerSep);
+          }
+        } else {
+          const lastLocal = localBtns[localBtns.length - 1];
+          if (lastLocal && lastLocal.parentNode === list && lastLocal.nextElementSibling !== restoreEl) {
+            lastLocal.after(restoreEl);
+          } else if (restoreEl.parentNode !== list) {
+            list.appendChild(restoreEl);
+          }
+        }
+        setElHidden(restoreEl, false);
       } else if (restoreEl) {
+        setElHidden(restoreEl, true);
         restoreEl.remove();
+      }
+
+      // Разделитель 1 (после поисковых систем): видим, если есть хотя бы один локальный виджет ИЛИ строка возврата
+      let prevSep = list.querySelector(".searchmode-switcher-panel-installed-engine-separator");
+      if (!prevSep && localBtns.length > 0) {
+        const cand = localBtns[0]?.previousElementSibling;
+        if (cand && (cand.localName === "hr" || cand.localName === "toolbarseparator" || cand.localName === "menuseparator")) {
+          prevSep = cand;
+        }
+      }
+      if (prevSep && prevSep !== footerSep) {
+        const wantHideSep = visibleLocalCount === 0 && !showRestoreRow;
+        setElHidden(prevSep, wantHideSep);
       }
 
       // Кнопка «Настройки» внизу выпадающего списка — тоже с возможностью удаления (×)
       const hideSettings = getHideSearchSettings();
       const settingsBtn = list.querySelector(".searchmode-switcher-panel-search-settings-button");
-      const footerSep = list.querySelector(".searchmode-switcher-panel-footer-separator");
       if (settingsBtn) {
         if (hideSettings) {
-          if (!settingsBtn.hidden) settingsBtn.hidden = true;
-          if (settingsBtn.style.display !== "none") settingsBtn.style.setProperty("display", "none", "important");
+          setElHidden(settingsBtn, true);
         } else {
-          if (settingsBtn.hidden) settingsBtn.hidden = false;
-          if (settingsBtn.style.display === "none") settingsBtn.style.removeProperty("display");
-          if (!settingsBtn.querySelector(".lc-local-mode-del")) {
-            const delBtn = doc.createElementNS("http://www.w3.org/1999/xhtml", "span");
-            delBtn.className = "lc-local-mode-del";
-            delBtn.textContent = "×";
-            delBtn.title = "Убрать пункт «Настройки» из адресной строки";
-            delBtn.addEventListener("mousedown", (ev) => {
-              ev.preventDefault();
-              ev.stopPropagation();
-              ev.stopImmediatePropagation();
-            }, true);
-            delBtn.addEventListener("click", (ev) => {
-              ev.preventDefault();
-              ev.stopPropagation();
-              ev.stopImmediatePropagation();
-              setHideSearchSettings(true);
-            }, true);
-            settingsBtn.appendChild(delBtn);
+          setElHidden(settingsBtn, false);
+          if (!mountPanelItemDeleteButton(doc, settingsBtn, "Убрать пункт «Настройки» из адресной строки", () => setHideSearchSettings(true))) {
+            needsShadowRetry = true;
           }
         }
       }
       if (footerSep) {
-        if (footerSep.hidden !== hideSettings) footerSep.hidden = hideSettings;
-        if (hideSettings && footerSep.style.display !== "none") {
-          footerSep.style.setProperty("display", "none", "important");
-        } else if (!hideSettings && footerSep.style.display === "none") {
-          footerSep.style.removeProperty("display");
-        }
+        setElHidden(footerSep, hideSettings);
       }
     } catch {} finally {
       win.__lcDecoratingUrlbarSwitcher = false;
+    }
+    if (needsShadowRetry && !win.__lcSwitcherShadowRetryPending) {
+      win.__lcSwitcherShadowRetryPending = true;
+      win.setTimeout(() => {
+        win.__lcSwitcherShadowRetryPending = false;
+        decorateUrlbarSearchSwitcher(win);
+      }, 60);
     }
   }
 
@@ -1584,20 +1921,24 @@
       const doc = win?.document;
       if (!doc || doc.__lcUrlbarLocalSwitcherHooked) return;
       doc.__lcUrlbarLocalSwitcherHooked = true;
+      const runDecorateBurst = () => {
+        decorateUrlbarSearchSwitcher(win);
+        win.setTimeout(() => decorateUrlbarSearchSwitcher(win), 0);
+        win.setTimeout(() => decorateUrlbarSearchSwitcher(win), 40);
+        win.setTimeout(() => decorateUrlbarSearchSwitcher(win), 120);
+      };
       const attach = () => {
         const panel = doc.querySelector(".searchmode-switcher-panel");
         const list = doc.querySelector(".searchmode-switcher-panel-list");
         if (panel && !panel.__lcLocalHooked) {
           panel.__lcLocalHooked = true;
-          panel.addEventListener("popupshowing", () => {
-            decorateUrlbarSearchSwitcher(win);
-            win.setTimeout(() => decorateUrlbarSearchSwitcher(win), 0);
-            win.setTimeout(() => decorateUrlbarSearchSwitcher(win), 40);
-          });
+          panel.addEventListener("popupshowing", runDecorateBurst);
           panel.addEventListener("popupshown", () => decorateUrlbarSearchSwitcher(win));
         }
         if (list && !list.__lcLocalHooked) {
           list.__lcLocalHooked = true;
+          list.addEventListener("showing", runDecorateBurst);
+          list.addEventListener("shown", () => decorateUrlbarSearchSwitcher(win));
           list.addEventListener("rebuild", () => decorateUrlbarSearchSwitcher(win));
           let listDebounce = null;
           const obs = new win.MutationObserver(() => {
@@ -1611,6 +1952,20 @@
         }
         decorateUrlbarSearchSwitcher(win);
       };
+      // Страховочный перехват на уровне документа для лениво создаваемых панелей (включая новые окна Инкогнито)
+      const onSwitcherOpenEvent = (ev) => {
+        const t = ev.target;
+        if (!t || !t.classList) return;
+        if (
+          t.classList.contains("searchmode-switcher-panel") ||
+          t.classList.contains("searchmode-switcher-panel-list")
+        ) {
+          attach();
+          runDecorateBurst();
+        }
+      };
+      doc.addEventListener("popupshowing", onSwitcherOpenEvent, true);
+      doc.addEventListener("showing", onSwitcherOpenEvent, true);
       attach();
       win.setTimeout(attach, 350);
       win.setTimeout(attach, 1200);
@@ -1672,9 +2027,10 @@
             const MO = pwin ? pwin.MutationObserver : MutationObserver;
             let privTimer = null;
             const obs = new MO(() => {
-              if (inFilter || privTimer || !pwin) return;
+              if (inFilter || privTimer || !pwin || pwin.closed) return;
               privTimer = pwin.setTimeout(() => {
                 privTimer = null;
+                if (pwin.closed) return;
                 inFilter = true;
                 try {
                   filterSelectEl(privList, (lbl) => isAllowedIncognitoEngineName(lbl));
@@ -1684,6 +2040,19 @@
               }, 80);
             });
             obs.observe(privList, { childList: true, subtree: true });
+            if (pwin) {
+              pwin.addEventListener(
+                "unload",
+                () => {
+                  if (privTimer) {
+                    try { pwin.clearTimeout(privTimer); } catch {}
+                    privTimer = null;
+                  }
+                  try { obs.disconnect(); } catch {}
+                },
+                { once: true }
+              );
+            }
           }
         } finally {
           inFilter = false;
@@ -1699,9 +2068,10 @@
         const MO = pwin ? pwin.MutationObserver : MutationObserver;
         let paneTimer = null;
         const paneObs = new MO(() => {
-          if (inFilter || doc.__lcDecoratingLocalPrefs || paneTimer || !pwin) return;
+          if (inFilter || doc.__lcDecoratingLocalPrefs || paneTimer || !pwin || pwin.closed) return;
           paneTimer = pwin.setTimeout(() => {
             paneTimer = null;
+            if (pwin.closed) return;
             if (
               doc.getElementById("defaultPrivateEngine") ||
               doc.getElementById("setting-control-searchmode-bookmarks") ||
@@ -1712,6 +2082,19 @@
           }, 150);
         });
         paneObs.observe(mainPane, { childList: true, subtree: true });
+        if (pwin) {
+          pwin.addEventListener(
+            "unload",
+            () => {
+              if (paneTimer) {
+                try { pwin.clearTimeout(paneTimer); } catch {}
+                paneTimer = null;
+              }
+              try { paneObs.disconnect(); } catch {}
+            },
+            { once: true }
+          );
+        }
       }
     } catch {}
   }
@@ -2215,30 +2598,58 @@
   }
 
   function redirectLegacyGeneralPrefsHash(doc) {
+    if (!doc || doc.__lcRedirectingHome) return;
     try {
-      const pwin = doc?.defaultView;
-      if (!pwin || String(pwin.location?.hash || "").toLowerCase() !== "#general") return;
-      const genBtn = doc.getElementById("category-general");
-      const genVisible = Boolean(
-        genBtn &&
-          !genBtn.hidden &&
-          typeof genBtn.getBoundingClientRect === "function" &&
-          genBtn.getBoundingClientRect().height > 0
-      );
-      if (genVisible) return;
+      const pwin = doc.defaultView;
+      if (!pwin) return;
+      const syncBtn = doc.getElementById("category-sync");
+      if (syncBtn && !syncBtn.hidden) {
+        syncBtn.hidden = true;
+      }
+      const hash = String(pwin.location?.hash || "").toLowerCase();
       const nav = doc.querySelector("moz-page-nav, #categories");
-      const homeBtn = doc.getElementById("category-home");
-      if (typeof pwin.gotoPref === "function") {
-        try { pwin.gotoPref("paneHome"); } catch {}
+      const curView = String(nav?.currentView || nav?.getAttribute?.("current-view") || "");
+      const isLegacyGeneral = hash === "#general";
+      const isLegacySync =
+        hash === "#sync" ||
+        ((!hash || hash === "#sync") && curView === "paneSync");
+      if (!isLegacyGeneral && !isLegacySync) return;
+      if (isLegacyGeneral) {
+        const genBtn = doc.getElementById("category-general");
+        const genVisible = Boolean(
+          genBtn &&
+            !genBtn.hidden &&
+            typeof genBtn.getBoundingClientRect === "function" &&
+            genBtn.getBoundingClientRect().height > 0
+        );
+        if (genVisible) return;
       }
-      if (nav && nav.currentView !== "paneHome") {
-        try { nav.currentView = "paneHome"; } catch {}
-      }
-      if (String(pwin.location?.hash || "").toLowerCase() === "#general") {
-        try { pwin.location.hash = "#home"; } catch {}
-      }
-      if (homeBtn) {
-        try { homeBtn.click(); } catch {}
+      doc.__lcRedirectingHome = true;
+      try {
+        let switched = false;
+        if (typeof pwin.gotoPref === "function") {
+          try {
+            pwin.gotoPref("paneHome");
+            switched = true;
+          } catch {}
+        } else if (nav) {
+          try {
+            if (nav.currentView !== "paneHome") nav.currentView = "paneHome";
+            switched = true;
+          } catch {}
+        }
+        if (!switched) {
+          const homeBtn = doc.getElementById("category-home");
+          if (homeBtn) {
+            try { homeBtn.click(); } catch {}
+          }
+        }
+        const curHash = String(pwin.location?.hash || "").toLowerCase();
+        if (!curHash || curHash === "#general" || curHash === "#sync") {
+          try { pwin.history.replaceState(null, "", "#home"); } catch {}
+        }
+      } finally {
+        doc.__lcRedirectingHome = false;
       }
     } catch {}
   }
@@ -2252,13 +2663,15 @@
   }
 
   // ==================== 3.3 СМЕНА ЗНАЧКА БРАУЗЕРА (.exe, Рабочий стол, Меню «Пуск», Панель задач, Окна) ====================
-  const LC_ICON_PRESETS = [
-    { id: "default", label: "По умолчанию", bg1: "#202124", bg2: "#3c4043", accent: "#8ab4f8", isDefault: true },
-    { id: "minimal-dark", label: "Тёмный минимализм", bg1: "#111318", bg2: "#262b36", accent: "#e8eaed" },
-    { id: "minimal-light", label: "Светлый", bg1: "#f1f3f4", bg2: "#dadce0", accent: "#202124", lightText: true },
-    { id: "cobalt", label: "Кобальт", bg1: "#1a73e8", bg2: "#0d47a1", accent: "#ffffff" },
-    { id: "emerald", label: "Изумруд", bg1: "#137333", bg2: "#0b4f24", accent: "#a8dab5" },
-    { id: "crimson", label: "Рубин", bg1: "#c5221f", bg2: "#7a1210", accent: "#fad2cf" },
+  // Пресеты рендерятся нативно в Rust (vault-server /api/system/icon/presets и /api/system/icon/preset);
+  // локальный список используется лишь как лёгкий fallback при недоступности vault-server.
+  const LC_ICON_PRESETS_FALLBACK = [
+    { id: "default", label: "По умолчанию", is_default: true },
+    { id: "minimal-dark", label: "Тёмный минимализм" },
+    { id: "minimal-light", label: "Светлый" },
+    { id: "cobalt", label: "Кобальт" },
+    { id: "emerald", label: "Изумруд" },
+    { id: "crimson", label: "Рубин" },
   ];
 
   function bytesToBase64(bytes) {
@@ -2268,36 +2681,6 @@
       bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
     }
     return btoa(bin);
-  }
-
-  function renderPresetIconToCanvas(doc, preset, size) {
-    const htmlNs = "http://www.w3.org/1999/xhtml";
-    const canvas = doc.createElementNS(htmlNs, "canvas");
-    canvas.width = size;
-    canvas.height = size;
-    const ctx = canvas.getContext("2d");
-    ctx.clearRect(0, 0, size, size);
-    const pad = size * 0.06;
-    const r = (size - pad * 2) / 2;
-    const cx = size / 2;
-    const cy = size / 2;
-    const grad = ctx.createLinearGradient(0, 0, size, size);
-    grad.addColorStop(0, preset.bg1);
-    grad.addColorStop(1, preset.bg2);
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.fillStyle = grad;
-    ctx.fill();
-    ctx.lineWidth = Math.max(1.5, size * 0.065);
-    ctx.strokeStyle = preset.accent;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r * 0.68, -Math.PI * 0.72, Math.PI * 0.72);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(cx, cy, r * 0.28, 0, Math.PI * 2);
-    ctx.fillStyle = preset.accent;
-    ctx.fill();
-    return canvas;
   }
 
   async function buildIconPayloadFromImageSource(doc, imgSource, iconId, label) {
@@ -2311,17 +2694,12 @@
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = "high";
       ctx.clearRect(0, 0, sz, sz);
-      if (typeof imgSource === "function") {
-        const srcCanvas = imgSource(sz);
-        ctx.drawImage(srcCanvas, 0, 0, sz, sz);
-      } else {
-        const iw = imgSource.naturalWidth || imgSource.width || sz;
-        const ih = imgSource.naturalHeight || imgSource.height || sz;
-        const scale = Math.min(sz / iw, sz / ih);
-        const dw = Math.max(1, Math.round(iw * scale));
-        const dh = Math.max(1, Math.round(ih * scale));
-        ctx.drawImage(imgSource, Math.floor((sz - dw) / 2), Math.floor((sz - dh) / 2), dw, dh);
-      }
+      const iw = imgSource.naturalWidth || imgSource.width || sz;
+      const ih = imgSource.naturalHeight || imgSource.height || sz;
+      const scale = Math.min(sz / iw, sz / ih);
+      const dw = Math.max(1, Math.round(iw * scale));
+      const dh = Math.max(1, Math.round(ih * scale));
+      ctx.drawImage(imgSource, Math.floor((sz - dw) / 2), Math.floor((sz - dh) / 2), dw, dh);
       const rgba = ctx.getImageData(0, 0, sz, sz).data;
       frames.push({ size: sz, rgba_base64: bytesToBase64(rgba) });
     }
@@ -2332,16 +2710,12 @@
     ctx256.imageSmoothingEnabled = true;
     ctx256.imageSmoothingQuality = "high";
     ctx256.clearRect(0, 0, 256, 256);
-    if (typeof imgSource === "function") {
-      ctx256.drawImage(imgSource(256), 0, 0, 256, 256);
-    } else {
-      const iw = imgSource.naturalWidth || imgSource.width || 256;
-      const ih = imgSource.naturalHeight || imgSource.height || 256;
-      const scale = Math.min(256 / iw, 256 / ih);
-      const dw = Math.max(1, Math.round(iw * scale));
-      const dh = Math.max(1, Math.round(ih * scale));
-      ctx256.drawImage(imgSource, Math.floor((256 - dw) / 2), Math.floor((256 - dh) / 2), dw, dh);
-    }
+    const iw = imgSource.naturalWidth || imgSource.width || 256;
+    const ih = imgSource.naturalHeight || imgSource.height || 256;
+    const scale = Math.min(256 / iw, 256 / ih);
+    const dw = Math.max(1, Math.round(iw * scale));
+    const dh = Math.max(1, Math.round(ih * scale));
+    ctx256.drawImage(imgSource, Math.floor((256 - dw) / 2), Math.floor((256 - dh) / 2), dw, dh);
     const png256DataUrl = c256.toDataURL("image/png");
     const c64 = doc.createElementNS(htmlNs, "canvas");
     c64.width = 64;
@@ -2381,7 +2755,7 @@
   }
 
   function patchIconImgsRecursive(root, activeUrl, allowGenericSvg = false) {
-    if (!root) return;
+    if (!root || root.__lcIconPatchedUrl === activeUrl) return;
     try {
       const nodes = root.querySelectorAll ? root.querySelectorAll("*") : [];
       for (const el of nodes) {
@@ -2427,6 +2801,7 @@
       if (root.shadowRoot) {
         patchIconImgsRecursive(root.shadowRoot, activeUrl, allowGenericSvg);
       }
+      root.__lcIconPatchedUrl = activeUrl;
     } catch {}
   }
 
@@ -2499,6 +2874,14 @@
     const isOnBrowserIconView =
       String(pwin?.location?.hash || "").toLowerCase() === "#browsericon";
 
+    if (!isOnBrowserIconView) {
+      if (panel) {
+        if (!panel.hidden) panel.hidden = true;
+        if (panel.style.display !== "none") panel.style.setProperty("display", "none", "important");
+      }
+      return;
+    }
+
     if (!panel) {
       panel = doc.createElementNS(htmlNs, "section");
       panel.id = "lc-custom-icon-panel";
@@ -2536,22 +2919,17 @@
       statusEl.id = "lc-icon-apply-status";
       statusEl.style.cssText = "margin-top:12px;font-size:13px;min-height:20px;opacity:.9;";
 
-      const applyPayload = async (payload, isReset = false) => {
+      const applyIconEndpoint = async (url, bodyObj, fallbackId) => {
         statusEl.textContent = "⏳ Обновление значка (.exe, ярлыки, панель задач, реестр)…";
         try {
-          const r = await fetch(
-            isReset
-              ? "http://127.0.0.1:8765/api/system/icon/reset"
-              : "http://127.0.0.1:8765/api/system/icon",
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: isReset ? "{}" : JSON.stringify(payload),
-            }
-          );
+          const r = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(bodyObj || {}),
+          });
           const data = await r.json();
           if (data && data.ok) {
-            activeCustomIconId = data.icon_id || (isReset ? "default" : "custom");
+            activeCustomIconId = data.icon_id || fallbackId;
             activeCustomIconLabel = data.label || "По умолчанию (LittleChrome)";
             activeCustomIconDataUrl = data.preview_data_url || "";
             statusEl.textContent = `✓ ${data.message || "Значок обновлён!"}`;
@@ -2564,39 +2942,80 @@
         }
       };
 
-      const presetButtons = [];
-      for (const preset of LC_ICON_PRESETS) {
-        const btn = doc.createElementNS(htmlNs, "button");
-        btn.type = "button";
-        btn.dataset.presetId = preset.id;
-        btn.style.cssText =
-          "display:flex;flex-direction:column;align-items:center;gap:8px;padding:12px 8px;border-radius:10px;border:1px solid var(--in-content-box-border-color,rgba(128,128,128,.3));background:var(--in-content-button-background,rgba(128,128,128,.1));color:inherit;cursor:pointer;transition:border-color 120ms,transform 120ms;";
-        const thumb = doc.createElementNS(htmlNs, "img");
-        thumb.className = "lc-preset-thumb";
-        thumb.style.cssText = "width:40px;height:40px;border-radius:10px;object-fit:contain;";
-        thumb.src = preset.isDefault
-          ? LC_ICON_SVG
-          : renderPresetIconToCanvas(doc, preset, 64).toDataURL("image/png");
-        const lbl = doc.createElementNS(htmlNs, "span");
-        lbl.style.cssText = "font-size:12px;font-weight:500;";
-        lbl.textContent = preset.label;
-        btn.append(thumb, lbl);
-        btn.addEventListener("click", async () => {
-          if (preset.isDefault) {
-            await applyPayload(null, true);
-          } else {
-            const payload = await buildIconPayloadFromImageSource(
-              doc,
-              (sz) => renderPresetIconToCanvas(doc, preset, sz),
-              preset.id,
-              preset.label
-            );
-            await applyPayload(payload, false);
+      const applyPayload = (payload, isReset = false) =>
+        applyIconEndpoint(
+          isReset
+            ? "http://127.0.0.1:8765/api/system/icon/reset"
+            : "http://127.0.0.1:8765/api/system/icon",
+          isReset ? {} : payload,
+          isReset ? "default" : "custom"
+        );
+
+      const applyPresetById = (presetId, isDefault) => {
+        if (isDefault || presetId === "default") {
+          return applyPayload(null, true);
+        }
+        return applyIconEndpoint(
+          "http://127.0.0.1:8765/api/system/icon/preset",
+          { preset_id: presetId },
+          presetId
+        );
+      };
+
+      let presetButtons = [];
+      const renderPresetButtons = (presets) => {
+        presetGrid.textContent = "";
+        presetButtons = [];
+        for (const preset of presets) {
+          const isDef = Boolean(preset.is_default || preset.isDefault || preset.id === "default");
+          const btn = doc.createElementNS(htmlNs, "button");
+          btn.type = "button";
+          btn.dataset.presetId = preset.id;
+          btn.style.cssText =
+            "display:flex;flex-direction:column;align-items:center;gap:8px;padding:12px 8px;border-radius:10px;border:1px solid var(--in-content-box-border-color,rgba(128,128,128,.3));background:var(--in-content-button-background,rgba(128,128,128,.1));color:inherit;cursor:pointer;transition:border-color 120ms,transform 120ms;";
+          const thumb = doc.createElementNS(htmlNs, "img");
+          thumb.className = "lc-preset-thumb";
+          thumb.style.cssText = "width:40px;height:40px;border-radius:10px;object-fit:contain;";
+          thumb.src = preset.preview_data_url || preset.preview || preset.data_url || LC_ICON_SVG;
+          const lbl = doc.createElementNS(htmlNs, "span");
+          lbl.style.cssText = "font-size:12px;font-weight:500;";
+          lbl.textContent = preset.label || preset.id;
+          btn.append(thumb, lbl);
+          btn.addEventListener("click", () => applyPresetById(preset.id, isDef));
+          presetGrid.appendChild(btn);
+          presetButtons.push(btn);
+        }
+        updateIconPanelState();
+      };
+
+      const loadPresetsFromRust = async () => {
+        if (panel.__lcPresetsLoaded || panel.__lcPresetsLoading) return;
+        panel.__lcPresetsLoading = true;
+        try {
+          const resp = await fetch("http://127.0.0.1:8765/api/system/icon/presets", {
+            cache: "no-store",
+          });
+          if (resp.ok) {
+            const data = await resp.json().catch(() => null);
+            const list = Array.isArray(data)
+              ? data
+              : Array.isArray(data?.presets)
+                ? data.presets
+                : null;
+            if (list && list.length > 0) {
+              panel.__lcPresetsLoaded = true;
+              renderPresetButtons(list);
+              return;
+            }
           }
-        });
-        presetGrid.appendChild(btn);
-        presetButtons.push(btn);
-      }
+        } catch {} finally {
+          panel.__lcPresetsLoading = false;
+        }
+        if (presetButtons.length === 0) {
+          renderPresetButtons(LC_ICON_PRESETS_FALLBACK);
+        }
+      };
+      panel.__lcLoadPresets = loadPresetsFromRust;
 
       const actionsRow = doc.createElementNS(htmlNs, "div");
       actionsRow.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:10px;";
@@ -2677,6 +3096,9 @@
       hostParent.insertBefore(panel, basicGroup || bonusGroup);
     }
 
+    if (typeof panel.__lcLoadPresets === "function") {
+      panel.__lcLoadPresets();
+    }
     if (typeof panel.__lcUpdateState === "function") {
       panel.__lcUpdateState();
     }
@@ -2698,7 +3120,11 @@
         return Services.appinfo.processID;
       }
     } catch {}
-    return cachedProcInfo?.pid || null;
+    return typeof cachedProcInfo?.pid === "number" &&
+      Number.isInteger(cachedProcInfo.pid) &&
+      cachedProcInfo.pid > 0
+      ? cachedProcInfo.pid
+      : null;
   }
 
   function pushEngineContext(win, overrides = {}) {
@@ -2722,7 +3148,7 @@
 
       const extensionPids = [];
       for (const c of cachedProcInfo?.children || []) {
-        if (c && c.pid && c.type === "extension") {
+        if (c && typeof c.pid === "number" && Number.isInteger(c.pid) && c.pid > 0 && c.type === "extension") {
           extensionPids.push(c.pid);
         }
       }
@@ -2740,6 +3166,10 @@
           ? Boolean(overrides.focused)
           : Boolean(!minimized && Services.focus && Services.focus.activeWindow);
       const justRestored = Boolean(overrides.just_restored);
+      const navigating =
+        overrides.navigating !== undefined
+          ? Boolean(overrides.navigating)
+          : Boolean(targetWin?.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument);
 
       const payload = {
         parent_pid: parentPid,
@@ -2750,6 +3180,7 @@
         focused,
         minimized,
         just_restored: justRestored,
+        navigating,
       };
       const body = JSON.stringify(payload);
       if (!overrides.force && !justRestored && body === lastEngineContextJson) {
@@ -2942,6 +3373,11 @@
 
   let autoCleanTimerId = null;
   let autoCleanTimerWin = null;
+  let autoCleanRustActive = false;
+  let autoCleanRustEndpointMissing = false;
+  let autoCleanSyncSeq = 0;
+  let autoCleanLastSyncKey = "";
+  let autoCleanLastSyncAt = 0;
   let autoCleanNextAt = 0;
   let autoCleanLastSummary = "";
   const autoCleanPrefsSyncers = new Set();
@@ -3002,17 +3438,82 @@
     autoCleanTimerWin = null;
   }
 
-  function rescheduleAutoClean(delayOverrideMs = null) {
-    clearAutoCleanTimer();
-    const cfg = getAutoCleanConfig();
-    if (!cfg.enabled) {
-      autoCleanNextAt = 0;
-      notifyAutoCleanUI();
-      return;
+  function extractNextRunMsFromRust(data, fallbackSeconds) {
+    const absMs = Number(data?.next_run_ms);
+    if (Number.isFinite(absMs) && absMs > Date.now()) {
+      return Math.max(1000, Math.round(absMs - Date.now()));
     }
+    const raw =
+      data?.remaining_secs ??
+      data?.next_run_in_secs ??
+      data?.next_in_seconds ??
+      data?.remaining_seconds ??
+      data?.interval_seconds;
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.round(secs * 1000);
+    }
+    return Math.max(5, Number(fallbackSeconds) || 600) * 1000;
+  }
+
+  async function syncAutoCleanConfigToRust(cfg, force = false) {
+    const key = `${cfg.enabled ? 1 : 0}:${cfg.intervalSeconds}`;
+    const now = Date.now();
+    if (!force && autoCleanRustActive && key === autoCleanLastSyncKey && now - autoCleanLastSyncAt < 250) {
+      return true;
+    }
+    autoCleanLastSyncKey = key;
+    autoCleanLastSyncAt = now;
+    try {
+      const resp = await fetch("http://127.0.0.1:8765/api/engine/autoclean", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: Boolean(cfg.enabled),
+          interval_seconds: Number(cfg.intervalSeconds),
+        }),
+      });
+      if (resp.ok) {
+        const data = await resp.json().catch(() => null);
+        if (!data || data.ok !== false) {
+          autoCleanRustActive = true;
+          autoCleanRustEndpointMissing = false;
+          clearAutoCleanTimer();
+          autoCleanNextAt = cfg.enabled
+            ? Date.now() + extractNextRunMsFromRust(data, cfg.intervalSeconds)
+            : 0;
+          notifyAutoCleanUI();
+          return true;
+        }
+      } else if (resp.status === 404 || resp.status === 405) {
+        autoCleanRustEndpointMissing = true;
+      }
+    } catch {}
+    autoCleanRustActive = false;
+    return false;
+  }
+
+  async function fetchRustAutoCleanStatus() {
+    try {
+      const resp = await fetch("http://127.0.0.1:8765/api/engine/autoclean", { cache: "no-store" });
+      if (!resp.ok) return;
+      const data = await resp.json().catch(() => null);
+      if (!data || data.ok === false) return;
+      const cfg = getAutoCleanConfig();
+      if (cfg.enabled && data.enabled !== false) {
+        autoCleanRustActive = true;
+        clearAutoCleanTimer();
+        const nextMs = extractNextRunMsFromRust(data, cfg.intervalSeconds);
+        autoCleanNextAt = Date.now() + nextMs;
+        notifyAutoCleanUI();
+      }
+    } catch {}
+  }
+
+  function scheduleAutoCleanFallbackTimer(cfg, delayOverrideMs = null) {
+    clearAutoCleanTimer();
     const win = Services.wm.getMostRecentWindow("navigator:browser");
     if (!win) return;
-
     const delayMs = delayOverrideMs != null ? delayOverrideMs : cfg.intervalSeconds * 1000;
     autoCleanNextAt = Date.now() + delayMs;
     autoCleanTimerWin = win;
@@ -3039,8 +3540,41 @@
       } catch {}
       rescheduleAutoClean();
     }, delayMs);
-
     notifyAutoCleanUI();
+  }
+
+  function rescheduleAutoClean(delayOverrideMs = null) {
+    const seq = ++autoCleanSyncSeq;
+    clearAutoCleanTimer();
+    const cfg = getAutoCleanConfig();
+    if (!cfg.enabled) {
+      autoCleanNextAt = 0;
+      notifyAutoCleanUI();
+      syncAutoCleanConfigToRust(cfg).catch(() => {});
+      return;
+    }
+
+    if (delayOverrideMs != null) {
+      scheduleAutoCleanFallbackTimer(cfg, delayOverrideMs);
+      return;
+    }
+
+    autoCleanNextAt = Date.now() + cfg.intervalSeconds * 1000;
+    notifyAutoCleanUI();
+
+    syncAutoCleanConfigToRust(cfg)
+      .then((ok) => {
+        if (seq !== autoCleanSyncSeq) return;
+        if (!ok && getAutoCleanConfig().enabled) {
+          scheduleAutoCleanFallbackTimer(getAutoCleanConfig());
+        }
+      })
+      .catch(() => {
+        if (seq !== autoCleanSyncSeq) return;
+        if (getAutoCleanConfig().enabled) {
+          scheduleAutoCleanFallbackTimer(getAutoCleanConfig());
+        }
+      });
   }
 
   const autoCleanPrefObserver = {
@@ -3081,7 +3615,7 @@
         }
       }
 
-      // 1. Добавляем нативный пункт «Очистка памяти» с иконкой веника в боковое меню настроек
+      // 1. При загрузке about:preferences добавляем ТОЛЬКО лёгкую кнопку навигации «Очистка памяти»
       let navBtn = doc.getElementById("category-lc-memory");
       if (!navBtn) {
         navBtn = doc.createElementNS(htmlNs, "moz-page-nav-button");
@@ -3102,439 +3636,575 @@
         try { navBtn.iconSrc = BROOM_ICON_SVG; } catch {}
       }
 
-      // 2. Создаём саму страницу настроек автоочистки памяти в #mainPrefPane
+      // 2. Создаём только пустой контейнер-заглушку; 6 карточек DOM и сетевые запросы строятся лениво при переходе в #memory!
       const box = doc.createElementNS(htmlNs, "section");
       box.id = "lc-autoclean-group";
       box.setAttribute("data-category", "paneLcMemory");
       box.hidden = true;
-
-      const pageHeader = doc.createElementNS(htmlNs, "h1");
-      pageHeader.className = "lc-pref-page-heading";
-      pageHeader.textContent = "🧹 Очистка памяти LittleChrome";
-
-      const card = doc.createElementNS(htmlNs, "div");
-      card.className = "lc-pref-card";
-
-      const title = doc.createElementNS(htmlNs, "h2");
-      title.className = "lc-pref-title";
-      title.textContent = "Автоматическая очистка оперативной памяти";
-
-      const desc = doc.createElementNS(htmlNs, "p");
-      desc.className = "lc-pref-desc";
-      desc.textContent =
-        "Периодически запускает ту же полную очистку, что и кнопка в меню «трёх точек»: усыпляет фоновые вкладки без звука, сбрасывает кэши Gecko и сжимает память процессов через нативный Rust-движок.";
-
-      const toggleRow = doc.createElementNS(htmlNs, "label");
-      toggleRow.className = "lc-pref-check-row";
-      const checkbox = doc.createElementNS(htmlNs, "input");
-      checkbox.id = "lc-autoclean-enabled";
-      checkbox.type = "checkbox";
-      const checkLabel = doc.createElementNS(htmlNs, "span");
-      checkLabel.textContent = "Включить автоматическую очистку памяти";
-      toggleRow.append(checkbox, checkLabel);
-
-      const intervalRow = doc.createElementNS(htmlNs, "div");
-      intervalRow.className = "lc-pref-interval-row";
-
-      const intervalLabel = doc.createElementNS(htmlNs, "label");
-      intervalLabel.htmlFor = "lc-autoclean-preset";
-      intervalLabel.textContent = "Интервал очистки:";
-
-      const presetSelect = doc.createElementNS(htmlNs, "select");
-      presetSelect.id = "lc-autoclean-preset";
-      const presets = [
-        [15, "Каждые 15 секунд"],
-        [30, "Каждые 30 секунд"],
-        [60, "Каждую 1 минуту"],
-        [120, "Каждые 2 минуты"],
-        [300, "Каждые 5 минут"],
-        [600, "Каждые 10 минут"],
-        [900, "Каждые 15 минут"],
-        [1800, "Каждые 30 минут"],
-        [3600, "Каждый 1 час"],
-        [7200, "Каждые 2 часа"],
-        [14400, "Каждые 4 часа"],
-        [0, "Свой интервал…"],
-      ];
-      for (const [val, label] of presets) {
-        const opt = doc.createElementNS(htmlNs, "option");
-        opt.value = String(val);
-        opt.textContent = label;
-        presetSelect.appendChild(opt);
-      }
-
-      const customWrap = doc.createElementNS(htmlNs, "span");
-      customWrap.className = "lc-pref-custom-wrap";
-      const customLbl = doc.createElementNS(htmlNs, "span");
-      customLbl.textContent = "Свой:";
-      customLbl.style.opacity = "0.8";
-      const customInput = doc.createElementNS(htmlNs, "input");
-      customInput.id = "lc-autoclean-custom-val";
-      customInput.type = "number";
-      customInput.min = "1";
-      customInput.max = "86400";
-      customInput.step = "1";
-      customInput.placeholder = "10";
-      const unitSelect = doc.createElementNS(htmlNs, "select");
-      unitSelect.id = "lc-autoclean-custom-unit";
-      for (const [uVal, uLabel] of [
-        ["sec", "Секунды"],
-        ["min", "Минуты"],
-        ["hour", "Часы"],
-      ]) {
-        const uOpt = doc.createElementNS(htmlNs, "option");
-        uOpt.value = uVal;
-        uOpt.textContent = uLabel;
-        unitSelect.appendChild(uOpt);
-      }
-      const applyCustomBtn = doc.createElementNS(htmlNs, "button");
-      applyCustomBtn.id = "lc-autoclean-custom-apply";
-      applyCustomBtn.type = "button";
-      applyCustomBtn.textContent = "Применить";
-      applyCustomBtn.style.cssText =
-        "padding:5px 11px;border-radius:6px;border:1px solid var(--in-content-box-border-color,rgba(128,128,128,.35));background:var(--in-content-button-background,rgba(128,128,128,.14));color:var(--in-content-text-color,inherit);cursor:pointer;";
-      customWrap.append(customLbl, customInput, unitSelect, applyCustomBtn);
-
-      intervalRow.append(intervalLabel, presetSelect, customWrap);
-
-      const engineLine = doc.createElementNS(htmlNs, "div");
-      engineLine.id = "lc-rust-engine-stats";
-      engineLine.className = "lc-pref-engine-line";
-      engineLine.textContent = "Rust-движок памяти Gecko: измерение…";
-
-      const footerRow = doc.createElementNS(htmlNs, "div");
-      footerRow.className = "lc-pref-footer";
-
-      const cleanNowBtn = doc.createElementNS(htmlNs, "button");
-      cleanNowBtn.id = "lc-autoclean-now-btn";
-      cleanNowBtn.type = "button";
-      cleanNowBtn.textContent = "🧹 Очистить память сейчас";
-
-      const statusEl = doc.createElementNS(htmlNs, "span");
-      statusEl.id = "lc-autoclean-status";
-      statusEl.className = "lc-pref-status";
-
-      footerRow.append(cleanNowBtn, statusEl);
-      card.append(title, desc, toggleRow, intervalRow, engineLine, footerRow);
-
-      // --- Карточка 2: DNS-сервер (Cloudflare / Google / OpenDNS / Системный) ---
-      const dnsCard = doc.createElementNS(htmlNs, "div");
-      dnsCard.className = "lc-pref-card";
-      dnsCard.style.marginTop = "16px";
-      const dnsTitle = doc.createElementNS(htmlNs, "h2");
-      dnsTitle.className = "lc-pref-title";
-      dnsTitle.textContent = "DNS-сервер (DNS-over-HTTPS)";
-      const dnsRow = doc.createElementNS(htmlNs, "div");
-      dnsRow.className = "lc-pref-interval-row";
-      const dnsLabel = doc.createElementNS(htmlNs, "label");
-      dnsLabel.textContent = "Сервер DNS:";
-      const dnsSelect = doc.createElementNS(htmlNs, "select");
-      for (const [id, info] of Object.entries(DNS_PROVIDERS)) {
-        const opt = doc.createElementNS(htmlNs, "option");
-        opt.value = id;
-        opt.textContent = info.label;
-        dnsSelect.appendChild(opt);
-      }
-      dnsSelect.value = getActiveDnsProvider();
-      const dnsStatus = doc.createElementNS(htmlNs, "span");
-      dnsStatus.className = "lc-pref-status";
-      dnsSelect.addEventListener("change", () => {
-        const applied = applyDnsProvider(dnsSelect.value);
-        dnsStatus.textContent = `Применено: ${DNS_PROVIDERS[applied].label}`;
-      });
-      dnsRow.append(dnsLabel, dnsSelect, dnsStatus);
-      dnsCard.append(dnsTitle, dnsRow);
-
-      // --- Карточка 3: Поисковые системы (обычный и инкогнито) ---
-      const searchCard = doc.createElementNS(htmlNs, "div");
-      searchCard.className = "lc-pref-card";
-      searchCard.style.marginTop = "16px";
-      const searchTitle = doc.createElementNS(htmlNs, "h2");
-      searchTitle.className = "lc-pref-title";
-      searchTitle.textContent = "Поиск (обычный и инкогнито)";
-      const searchDesc = doc.createElementNS(htmlNs, "p");
-      searchDesc.className = "lc-pref-desc";
-      searchDesc.textContent = "В режиме инкогнито доступны только DuckDuckGo и Tor.";
-      const privSearchRow = doc.createElementNS(htmlNs, "div");
-      privSearchRow.className = "lc-pref-interval-row";
-      const privSearchLabel = doc.createElementNS(htmlNs, "label");
-      privSearchLabel.textContent = "Поиск в инкогнито:";
-      const privSearchSel = doc.createElementNS(htmlNs, "select");
-      for (const [val, lbl] of [["duckduckgo", "DuckDuckGo"], ["tor", "Tor"]]) {
-        const opt = doc.createElementNS(htmlNs, "option");
-        opt.value = val;
-        opt.textContent = lbl;
-        privSearchSel.appendChild(opt);
-      }
-      const privSearchStatus = doc.createElementNS(htmlNs, "span");
-      privSearchStatus.className = "lc-pref-status";
-      (async () => {
-        try {
-          const ss = getSearchService();
-          if (ss) {
-            if (typeof ss.init === "function") await ss.init();
-            const curPriv = await ss.getDefaultPrivate();
-            privSearchSel.value = String(curPriv?.name || "").toLowerCase() === "tor" ? "tor" : "duckduckgo";
-          }
-        } catch {}
-      })();
-      privSearchSel.addEventListener("change", async () => {
-        try {
-          await configureLittleChromeSearchEngines(true);
-          const ss = getSearchService();
-          if (!ss) return;
-          const all = await ss.getEngines();
-          const target = privSearchSel.value === "tor"
-            ? all.find((e) => String(e.name || "").toLowerCase() === "tor")
-            : all.find((e) => String(e.name || "").toLowerCase().includes("duckduckgo"));
-          if (target) {
-            const reason = ss.CHANGE_REASON?.USER ?? Ci.nsISearchService?.CHANGE_REASON_USER ?? 0;
-            await ss.setDefaultPrivate(target, reason);
-            privSearchStatus.textContent = `В инкогнито: ${target.name}`;
-          }
-        } catch {}
-      });
-      privSearchRow.append(privSearchLabel, privSearchSel, privSearchStatus);
-
-      // Статус сети Tor (.onion) + кнопки запуска/отключения по требованию (0 МБ ОЗУ в простое)
-      const torRow = doc.createElementNS(htmlNs, "div");
-      torRow.className = "lc-pref-interval-row";
-      const torBtn = doc.createElementNS(htmlNs, "button");
-      torBtn.id = "lc-tor-connect-btn";
-      torBtn.type = "button";
-      torBtn.textContent = "🧅 Подключить Tor (.onion)";
-      torBtn.style.cssText =
-        "padding:6px 12px;border-radius:6px;border:1px solid rgba(158,98,189,.55);background:rgba(125,70,152,.22);color:var(--in-content-text-color,inherit);cursor:pointer;";
-      const torStopBtn = doc.createElementNS(htmlNs, "button");
-      torStopBtn.id = "lc-tor-stop-btn";
-      torStopBtn.type = "button";
-      torStopBtn.textContent = "⏹ Отключить Tor";
-      torStopBtn.hidden = true;
-      torStopBtn.style.cssText =
-        "padding:6px 12px;border-radius:6px;border:1px solid var(--in-content-box-border-color,rgba(128,128,128,.35));background:transparent;color:var(--in-content-text-color,inherit);cursor:pointer;";
-      const torStatusEl = doc.createElementNS(htmlNs, "span");
-      torStatusEl.id = "lc-tor-status-text";
-      torStatusEl.className = "lc-pref-status";
-      torStatusEl.textContent = "Проверка Tor SOCKS5…";
-      const refreshTorStatus = async () => {
-        try {
-          const r = await fetch("http://127.0.0.1:8765/api/system/tor/status", { cache: "no-store" });
-          if (r.ok) {
-            const st = await r.json();
-            torStatusEl.textContent = st.message || (st.ready ? `Tor подключён (127.0.0.1:${st.port})` : "Tor не запущен");
-            torStopBtn.hidden = !st.running || Boolean(st.external);
-          }
-        } catch {
-          torStatusEl.textContent = "Встроенный Tor готов после запуска vault-server";
-          torStopBtn.hidden = true;
-        }
-      };
-      torBtn.addEventListener("click", async () => {
-        torBtn.disabled = true;
-        torStatusEl.textContent = "Запуск встроенного Tor SOCKS5…";
-        try {
-          const r = await fetch("http://127.0.0.1:8765/api/system/tor/ensure", { method: "POST" });
-          if (r.ok) {
-            const st = await r.json();
-            torStatusEl.textContent = st.message || "Подключение к сети Tor…";
-            torStopBtn.hidden = !st.running || Boolean(st.external);
-          }
-          pwin?.setTimeout(refreshTorStatus, 2500);
-          pwin?.setTimeout(refreshTorStatus, 6500);
-        } finally {
-          torBtn.disabled = false;
-        }
-      });
-      torStopBtn.addEventListener("click", async () => {
-        torStopBtn.disabled = true;
-        try {
-          const r = await fetch("http://127.0.0.1:8765/api/system/tor/stop", { method: "POST" });
-          if (r.ok) {
-            const st = await r.json();
-            torStatusEl.textContent = st.message || "Tor остановлен (0 МБ ОЗУ)";
-            torStopBtn.hidden = true;
-          }
-        } finally {
-          torStopBtn.disabled = false;
-        }
-      });
-      torRow.append(torBtn, torStopBtn, torStatusEl);
-      refreshTorStatus();
-
-      searchCard.append(searchTitle, searchDesc, privSearchRow, torRow);
-
-      // --- Карточка 4: Тема всего браузера ---
-      const themeCard = doc.createElementNS(htmlNs, "div");
-      themeCard.className = "lc-pref-card";
-      themeCard.style.marginTop = "16px";
-      const themeTitle = doc.createElementNS(htmlNs, "h2");
-      themeTitle.className = "lc-pref-title";
-      themeTitle.textContent = "Тема всего браузера";
-      const themeRow = doc.createElementNS(htmlNs, "div");
-      themeRow.className = "lc-pref-interval-row";
-      const themeLabel = doc.createElementNS(htmlNs, "label");
-      themeLabel.textContent = "Оформление:";
-      const themeSelect = doc.createElementNS(htmlNs, "select");
-      for (const [val, lbl] of [
-        ["system", "Системная"],
-        ["dark", "Тёмная (Chrome)"],
-        ["light", "Светлая"],
-        ["amoled", "AMOLED Чёрная"],
-        ["midnight", "Полночь (Синяя)"],
-        ["emerald", "Изумрудная"],
-      ]) {
-        const opt = doc.createElementNS(htmlNs, "option");
-        opt.value = val;
-        opt.textContent = lbl;
-        themeSelect.appendChild(opt);
-      }
-      themeSelect.value = getActiveBrowserTheme();
-      themeSelect.addEventListener("change", async () => {
-        const mode = themeSelect.value || "system";
-        applyBrowserThemePrefs(mode);
-        applyUrlbarThemeEverywhere({ ...currentTheme, browser_theme: mode });
-        applyBrowserThemeToDoc(doc, mode);
-        try {
-          await fetch("http://127.0.0.1:8765/api/system/theme", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ browser_theme: mode }),
-          });
-        } catch {}
-      });
-      themeRow.append(themeLabel, themeSelect);
-      themeCard.append(themeTitle, themeRow);
-
-      // --- Карточка 5: Приватность инкогнито и Удаление всех данных ---
-      const clearCard = doc.createElementNS(htmlNs, "div");
-      clearCard.className = "lc-pref-card";
-      clearCard.style.marginTop = "16px";
-      const clearTitle = doc.createElementNS(htmlNs, "h2");
-      clearTitle.className = "lc-pref-title";
-      clearTitle.textContent = "Приватность инкогнито и удаление всех данных";
-      const clearDesc = doc.createElementNS(htmlNs, "p");
-      clearDesc.className = "lc-pref-desc";
-      clearDesc.textContent = "В режиме инкогнито отключены сохранение файлов куки и все разрешения вкладок. Кнопка ниже полностью очищает историю, куки, кэш, хранилища сайтов, разрешения и открытые вкладки.";
-      const clearBtn = doc.createElementNS(htmlNs, "button");
-      clearBtn.type = "button";
-      clearBtn.textContent = "🗑️ Удалить все данные браузера";
-      clearBtn.style.cssText = "background:#b3261e;color:#fff;border:none;border-radius:18px;padding:8px 16px;font-weight:600;cursor:pointer;";
-      const clearStatus = doc.createElementNS(htmlNs, "span");
-      clearStatus.className = "lc-pref-status";
-      clearStatus.style.marginLeft = "12px";
-      clearBtn.addEventListener("click", async () => {
-        const ok = Services.prompt.confirm(
-          pwin,
-          "Удалить все данные LittleChrome?",
-          "Будут полностью удалены история, куки, кэш, данные сайтов, разрешения и закрыты все вкладки. Продолжить?"
-        );
-        if (!ok) return;
-        clearBtn.disabled = true;
-        clearBtn.textContent = "⏳ Удаление…";
-        await clearAllBrowserDataDesktop();
-        clearBtn.disabled = false;
-        clearBtn.textContent = "🗑️ Удалить все данные браузера";
-        clearStatus.textContent = "Все данные удалены ✓";
-      });
-      clearCard.append(clearTitle, clearDesc, clearBtn, clearStatus);
-
-      // --- Карточка 1.5: «Всегда активные вкладки и сайты» ---
-      const alwaysCard = doc.createElementNS(htmlNs, "div");
-      alwaysCard.className = "lc-pref-card";
-      alwaysCard.style.marginTop = "16px";
-      const alwaysTitle = doc.createElementNS(htmlNs, "h2");
-      alwaysTitle.className = "lc-pref-title";
-      alwaysTitle.textContent = "⚡ Всегда активные вкладки и сайты";
-      const alwaysDesc = doc.createElementNS(htmlNs, "p");
-      alwaysDesc.className = "lc-pref-desc";
-      alwaysDesc.textContent =
-        "Указанные сайты (а также вкладки, отмеченные через правый клик → «Всегда активная вкладка») никогда не засыпают по таймеру и не выгружаются при автоочистке памяти.";
-      const alwaysAddRow = doc.createElementNS(htmlNs, "div");
-      alwaysAddRow.className = "lc-pref-interval-row";
-      const alwaysInput = doc.createElementNS(htmlNs, "input");
-      alwaysInput.id = "lc-always-active-input";
-      alwaysInput.type = "text";
-      alwaysInput.placeholder = "Например: open.spotify.com или github.com";
-      alwaysInput.style.cssText =
-        "flex:1;min-width:220px;padding:6px 10px;border-radius:6px;border:1px solid var(--in-content-box-border-color,rgba(128,128,128,.4));background:var(--in-content-page-background,transparent);color:var(--in-content-text-color,inherit);";
-      const alwaysAddBtn = doc.createElementNS(htmlNs, "button");
-      alwaysAddBtn.id = "lc-always-active-add";
-      alwaysAddBtn.type = "button";
-      alwaysAddBtn.textContent = "Добавить сайт";
-      alwaysAddBtn.style.cssText =
-        "padding:6px 14px;border-radius:6px;border:1px solid var(--in-content-box-border-color,rgba(128,128,128,.35));background:var(--in-content-button-background,rgba(128,128,128,.14));color:var(--in-content-text-color,inherit);cursor:pointer;";
-      const alwaysChips = doc.createElementNS(htmlNs, "div");
-      alwaysChips.id = "lc-always-active-list";
-      alwaysChips.className = "lc-chip-list";
-
-      const renderAlwaysActiveList = () => {
-        if (!alwaysChips.isConnected) {
-          alwaysActiveSyncers.delete(renderAlwaysActiveList);
-          return;
-        }
-        alwaysChips.textContent = "";
-        const sites = getAlwaysActiveSites();
-        if (sites.length === 0) {
-          const empty = doc.createElementNS(htmlNs, "span");
-          empty.className = "lc-pref-status";
-          empty.textContent = "Пока нет добавленных сайтов. Вы также можете нажать ПКМ по любой вкладке → «Всегда активная вкладка».";
-          alwaysChips.appendChild(empty);
-          return;
-        }
-        for (const host of sites) {
-          const chip = doc.createElementNS(htmlNs, "span");
-          chip.className = "lc-site-chip";
-          const lbl = doc.createElementNS(htmlNs, "span");
-          lbl.textContent = `⚡ ${host}`;
-          const rm = doc.createElementNS(htmlNs, "button");
-          rm.type = "button";
-          rm.textContent = "×";
-          rm.title = `Убрать ${host}`;
-          rm.addEventListener("click", () => {
-            saveAlwaysActiveSites(getAlwaysActiveSites().filter((x) => x !== host));
-          });
-          chip.append(lbl, rm);
-          alwaysChips.appendChild(chip);
-        }
-      };
-
-      const addAlwaysSiteFromInput = () => {
-        const h = normalizeSiteHost(alwaysInput.value);
-        if (!h) return;
-        const cur = getAlwaysActiveSites();
-        if (!cur.includes(h)) saveAlwaysActiveSites([...cur, h]);
-        alwaysInput.value = "";
-      };
-      alwaysAddBtn.addEventListener("click", addAlwaysSiteFromInput);
-      alwaysInput.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter") {
-          ev.preventDefault();
-          addAlwaysSiteFromInput();
-        }
-      });
-      alwaysAddRow.append(alwaysInput, alwaysAddBtn);
-      alwaysCard.append(alwaysTitle, alwaysDesc, alwaysAddRow, alwaysChips);
-      alwaysActiveSyncers.add(renderAlwaysActiveList);
-      renderAlwaysActiveList();
-
-      box.append(pageHeader, card, alwaysCard, dnsCard, searchCard, themeCard, clearCard);
       mainPane.appendChild(box);
 
-      const refreshEngineLine = async () => {
-        if (!box.isConnected || box.hidden) return;
-        const rustMem = await fetchRustEngineMemory();
-        if (rustMem && rustMem.ok) {
-          const ramBytes =
-            rustMem.private_ws_bytes > 0 ? rustMem.private_ws_bytes : rustMem.working_set_bytes;
-          engineLine.textContent =
-            `Rust-движок памяти Gecko (${rustMem.engine || "littlechrome-rust-engine"}): ОЗУ ${formatRam(ramBytes)}` +
-            ` · Процессов Gecko: ${rustMem.process_count}`;
-        } else {
-          engineLine.textContent = "Rust-движок памяти Gecko: активен после запуска vault-server";
+      let paneBuilt = false;
+      let refreshEngineLine = () => {};
+      let updateStatusCountdown = () => {};
+      let refreshTorStatus = () => {};
+
+      const ensureMemoryPaneBuilt = () => {
+        if (paneBuilt) return;
+        paneBuilt = true;
+
+        const pageHeader = doc.createElementNS(htmlNs, "h1");
+        pageHeader.className = "lc-pref-page-heading";
+        pageHeader.textContent = "🧹 Очистка памяти LittleChrome";
+
+        const card = doc.createElementNS(htmlNs, "div");
+        card.className = "lc-pref-card";
+
+        const title = doc.createElementNS(htmlNs, "h2");
+        title.className = "lc-pref-title";
+        title.textContent = "Автоматическая очистка оперативной памяти";
+
+        const desc = doc.createElementNS(htmlNs, "p");
+        desc.className = "lc-pref-desc";
+        desc.textContent =
+          "Периодически запускает ту же полную очистку, что и кнопка в меню «трёх точек»: усыпляет фоновые вкладки без звука, сбрасывает кэши браузера и сжимает память процессов через нативный Rust-движок.";
+
+        const toggleRow = doc.createElementNS(htmlNs, "label");
+        toggleRow.className = "lc-pref-check-row";
+        const checkbox = doc.createElementNS(htmlNs, "input");
+        checkbox.id = "lc-autoclean-enabled";
+        checkbox.type = "checkbox";
+        const checkLabel = doc.createElementNS(htmlNs, "span");
+        checkLabel.textContent = "Включить автоматическую очистку памяти";
+        toggleRow.append(checkbox, checkLabel);
+
+        const intervalRow = doc.createElementNS(htmlNs, "div");
+        intervalRow.className = "lc-pref-interval-row";
+
+        const intervalLabel = doc.createElementNS(htmlNs, "label");
+        intervalLabel.htmlFor = "lc-autoclean-preset";
+        intervalLabel.textContent = "Интервал очистки:";
+
+        const presetSelect = doc.createElementNS(htmlNs, "select");
+        presetSelect.id = "lc-autoclean-preset";
+        const presets = [
+          [15, "Каждые 15 секунд"],
+          [30, "Каждые 30 секунд"],
+          [60, "Каждую 1 минуту"],
+          [120, "Каждые 2 минуты"],
+          [300, "Каждые 5 минут"],
+          [600, "Каждые 10 минут"],
+          [900, "Каждые 15 минут"],
+          [1800, "Каждые 30 минут"],
+          [3600, "Каждый 1 час"],
+          [7200, "Каждые 2 часа"],
+          [14400, "Каждые 4 часа"],
+          [0, "Свой интервал…"],
+        ];
+        for (const [val, label] of presets) {
+          const opt = doc.createElementNS(htmlNs, "option");
+          opt.value = String(val);
+          opt.textContent = label;
+          presetSelect.appendChild(opt);
         }
+
+        const customWrap = doc.createElementNS(htmlNs, "span");
+        customWrap.className = "lc-pref-custom-wrap";
+        const customLbl = doc.createElementNS(htmlNs, "span");
+        customLbl.textContent = "Свой:";
+        customLbl.style.opacity = "0.8";
+        const customInput = doc.createElementNS(htmlNs, "input");
+        customInput.id = "lc-autoclean-custom-val";
+        customInput.type = "number";
+        customInput.min = "1";
+        customInput.max = "86400";
+        customInput.step = "1";
+        customInput.placeholder = "10";
+        const unitSelect = doc.createElementNS(htmlNs, "select");
+        unitSelect.id = "lc-autoclean-custom-unit";
+        for (const [uVal, uLabel] of [
+          ["sec", "Секунды"],
+          ["min", "Минуты"],
+          ["hour", "Часы"],
+        ]) {
+          const uOpt = doc.createElementNS(htmlNs, "option");
+          uOpt.value = uVal;
+          uOpt.textContent = uLabel;
+          unitSelect.appendChild(uOpt);
+        }
+        const applyCustomBtn = doc.createElementNS(htmlNs, "button");
+        applyCustomBtn.id = "lc-autoclean-custom-apply";
+        applyCustomBtn.type = "button";
+        applyCustomBtn.textContent = "Применить";
+        applyCustomBtn.style.cssText =
+          "padding:5px 11px;border-radius:6px;border:1px solid var(--in-content-box-border-color,rgba(128,128,128,.35));background:var(--in-content-button-background,rgba(128,128,128,.14));color:var(--in-content-text-color,inherit);cursor:pointer;";
+        customWrap.append(customLbl, customInput, unitSelect, applyCustomBtn);
+
+        intervalRow.append(intervalLabel, presetSelect, customWrap);
+
+        const engineLine = doc.createElementNS(htmlNs, "div");
+        engineLine.id = "lc-rust-engine-stats";
+        engineLine.className = "lc-pref-engine-line";
+        engineLine.textContent = "Rust-движок памяти LittleChrome: измерение…";
+
+        const footerRow = doc.createElementNS(htmlNs, "div");
+        footerRow.className = "lc-pref-footer";
+
+        const cleanNowBtn = doc.createElementNS(htmlNs, "button");
+        cleanNowBtn.id = "lc-autoclean-now-btn";
+        cleanNowBtn.type = "button";
+        cleanNowBtn.textContent = "🧹 Очистить память сейчас";
+
+        const statusEl = doc.createElementNS(htmlNs, "span");
+        statusEl.id = "lc-autoclean-status";
+        statusEl.className = "lc-pref-status";
+
+        footerRow.append(cleanNowBtn, statusEl);
+        card.append(title, desc, toggleRow, intervalRow, engineLine, footerRow);
+
+        // --- Карточка 2: DNS-сервер (Cloudflare / Google / OpenDNS / Системный) ---
+        const dnsCard = doc.createElementNS(htmlNs, "div");
+        dnsCard.className = "lc-pref-card";
+        dnsCard.style.marginTop = "16px";
+        const dnsTitle = doc.createElementNS(htmlNs, "h2");
+        dnsTitle.className = "lc-pref-title";
+        dnsTitle.textContent = "DNS-сервер (DNS-over-HTTPS)";
+        const dnsRow = doc.createElementNS(htmlNs, "div");
+        dnsRow.className = "lc-pref-interval-row";
+        const dnsLabel = doc.createElementNS(htmlNs, "label");
+        dnsLabel.textContent = "Сервер DNS:";
+        const dnsSelect = doc.createElementNS(htmlNs, "select");
+        for (const [id, info] of Object.entries(DNS_PROVIDERS)) {
+          const opt = doc.createElementNS(htmlNs, "option");
+          opt.value = id;
+          opt.textContent = info.label;
+          dnsSelect.appendChild(opt);
+        }
+        dnsSelect.value = getActiveDnsProvider();
+        const dnsStatus = doc.createElementNS(htmlNs, "span");
+        dnsStatus.className = "lc-pref-status";
+        dnsSelect.addEventListener("change", () => {
+          const applied = applyDnsProvider(dnsSelect.value);
+          dnsStatus.textContent = `Применено: ${DNS_PROVIDERS[applied].label}`;
+        });
+        dnsRow.append(dnsLabel, dnsSelect, dnsStatus);
+        dnsCard.append(dnsTitle, dnsRow);
+
+        // --- Карточка 3: Поисковые системы (обычный и инкогнито) ---
+        const searchCard = doc.createElementNS(htmlNs, "div");
+        searchCard.className = "lc-pref-card";
+        searchCard.style.marginTop = "16px";
+        const searchTitle = doc.createElementNS(htmlNs, "h2");
+        searchTitle.className = "lc-pref-title";
+        searchTitle.textContent = "Поиск (обычный и инкогнито)";
+        const searchDesc = doc.createElementNS(htmlNs, "p");
+        searchDesc.className = "lc-pref-desc";
+        searchDesc.textContent = "В режиме инкогнито доступны только DuckDuckGo и Tor.";
+        const privSearchRow = doc.createElementNS(htmlNs, "div");
+        privSearchRow.className = "lc-pref-interval-row";
+        const privSearchLabel = doc.createElementNS(htmlNs, "label");
+        privSearchLabel.textContent = "Поиск в инкогнито:";
+        const privSearchSel = doc.createElementNS(htmlNs, "select");
+        for (const [val, lbl] of [["duckduckgo", "DuckDuckGo"], ["tor", "Tor"]]) {
+          const opt = doc.createElementNS(htmlNs, "option");
+          opt.value = val;
+          opt.textContent = lbl;
+          privSearchSel.appendChild(opt);
+        }
+        const privSearchStatus = doc.createElementNS(htmlNs, "span");
+        privSearchStatus.className = "lc-pref-status";
+        (async () => {
+          try {
+            const ss = getSearchService();
+            if (ss) {
+              if (typeof ss.init === "function") await ss.init();
+              const curPriv = await ss.getDefaultPrivate();
+              privSearchSel.value = String(curPriv?.name || "").toLowerCase() === "tor" ? "tor" : "duckduckgo";
+            }
+          } catch {}
+        })();
+        privSearchSel.addEventListener("change", async () => {
+          try {
+            await configureLittleChromeSearchEngines(true);
+            const ss = getSearchService();
+            if (!ss) return;
+            const all = await ss.getEngines();
+            const target = privSearchSel.value === "tor"
+              ? all.find((e) => String(e.name || "").toLowerCase() === "tor")
+              : all.find((e) => String(e.name || "").toLowerCase().includes("duckduckgo"));
+            if (target) {
+              const reason = ss.CHANGE_REASON?.USER ?? Ci.nsISearchService?.CHANGE_REASON_USER ?? 0;
+              await ss.setDefaultPrivate(target, reason);
+              privSearchStatus.textContent = `В инкогнито: ${target.name}`;
+            }
+          } catch {}
+        });
+        privSearchRow.append(privSearchLabel, privSearchSel, privSearchStatus);
+
+        // Статус сети Tor + кнопки запуска/отключения по требованию (0 МБ ОЗУ в простое)
+        const torRow = doc.createElementNS(htmlNs, "div");
+        torRow.className = "lc-pref-interval-row";
+        const torBtn = doc.createElementNS(htmlNs, "button");
+        torBtn.id = "lc-tor-connect-btn";
+        torBtn.type = "button";
+        torBtn.textContent = "🧅 Подключить сеть Tor";
+        torBtn.style.cssText =
+          "padding:6px 12px;border-radius:6px;border:1px solid rgba(158,98,189,.55);background:rgba(125,70,152,.22);color:var(--in-content-text-color,inherit);cursor:pointer;";
+        const torStopBtn = doc.createElementNS(htmlNs, "button");
+        torStopBtn.id = "lc-tor-stop-btn";
+        torStopBtn.type = "button";
+        torStopBtn.textContent = "⏹ Отключить Tor";
+        torStopBtn.hidden = true;
+        torStopBtn.style.cssText =
+          "padding:6px 12px;border-radius:6px;border:1px solid var(--in-content-box-border-color,rgba(128,128,128,.35));background:transparent;color:var(--in-content-text-color,inherit);cursor:pointer;";
+        const torStatusEl = doc.createElementNS(htmlNs, "span");
+        torStatusEl.id = "lc-tor-status-text";
+        torStatusEl.className = "lc-pref-status";
+        torStatusEl.textContent = "Проверка Tor SOCKS5…";
+        refreshTorStatus = async () => {
+          if (!box.isConnected || box.hidden) return;
+          try {
+            const r = await fetch("http://127.0.0.1:8765/api/system/tor/status", { cache: "no-store" });
+            if (r.ok) {
+              const st = await r.json();
+              torStatusEl.textContent = st.message || (st.ready ? `Tor подключён (127.0.0.1:${st.port})` : "Tor не запущен");
+              torStopBtn.hidden = !st.running || Boolean(st.external);
+            }
+          } catch {
+            torStatusEl.textContent = "Встроенный Tor готов после запуска vault-server";
+            torStopBtn.hidden = true;
+          }
+        };
+        torBtn.addEventListener("click", async () => {
+          torBtn.disabled = true;
+          torStatusEl.textContent = "Запуск встроенного Tor SOCKS5…";
+          try {
+            const r = await fetch("http://127.0.0.1:8765/api/system/tor/ensure", { method: "POST" });
+            if (r.ok) {
+              const st = await r.json();
+              torStatusEl.textContent = st.message || "Подключение к сети Tor…";
+              torStopBtn.hidden = !st.running || Boolean(st.external);
+            }
+            pwin?.setTimeout(refreshTorStatus, 2500);
+            pwin?.setTimeout(refreshTorStatus, 6500);
+          } finally {
+            torBtn.disabled = false;
+          }
+        });
+        torStopBtn.addEventListener("click", async () => {
+          torStopBtn.disabled = true;
+          try {
+            const r = await fetch("http://127.0.0.1:8765/api/system/tor/stop", { method: "POST" });
+            if (r.ok) {
+              const st = await r.json();
+              torStatusEl.textContent = st.message || "Tor остановлен (0 МБ ОЗУ)";
+              torStopBtn.hidden = true;
+            }
+          } finally {
+            torStopBtn.disabled = false;
+          }
+        });
+        torRow.append(torBtn, torStopBtn, torStatusEl);
+        searchCard.append(searchTitle, searchDesc, privSearchRow, torRow);
+
+        // --- Карточка 4: Тема всего браузера ---
+        const themeCard = doc.createElementNS(htmlNs, "div");
+        themeCard.className = "lc-pref-card";
+        themeCard.style.marginTop = "16px";
+        const themeTitle = doc.createElementNS(htmlNs, "h2");
+        themeTitle.className = "lc-pref-title";
+        themeTitle.textContent = "Тема всего браузера";
+        const themeRow = doc.createElementNS(htmlNs, "div");
+        themeRow.className = "lc-pref-interval-row";
+        const themeLabel = doc.createElementNS(htmlNs, "label");
+        themeLabel.textContent = "Оформление:";
+        const themeSelect = doc.createElementNS(htmlNs, "select");
+        for (const [val, lbl] of [
+          ["system", "Системная"],
+          ["dark", "Тёмная (Chrome)"],
+          ["light", "Светлая"],
+          ["amoled", "AMOLED Чёрная"],
+          ["midnight", "Полночь (Синяя)"],
+          ["emerald", "Изумрудная"],
+        ]) {
+          const opt = doc.createElementNS(htmlNs, "option");
+          opt.value = val;
+          opt.textContent = lbl;
+          themeSelect.appendChild(opt);
+        }
+        themeSelect.value = getActiveBrowserTheme();
+        themeSelect.addEventListener("change", async () => {
+          const mode = themeSelect.value || "system";
+          applyBrowserThemePrefs(mode);
+          applyUrlbarThemeEverywhere({ ...currentTheme, browser_theme: mode });
+          applyBrowserThemeToDoc(doc, mode);
+          try {
+            await fetch("http://127.0.0.1:8765/api/system/theme", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ browser_theme: mode }),
+            });
+          } catch {}
+        });
+        themeRow.append(themeLabel, themeSelect);
+        themeCard.append(themeTitle, themeRow);
+
+        // --- Карточка 5: Приватность инкогнито и Удаление всех данных ---
+        const clearCard = doc.createElementNS(htmlNs, "div");
+        clearCard.className = "lc-pref-card";
+        clearCard.style.marginTop = "16px";
+        const clearTitle = doc.createElementNS(htmlNs, "h2");
+        clearTitle.className = "lc-pref-title";
+        clearTitle.textContent = "Приватность инкогнито и удаление всех данных";
+        const clearDesc = doc.createElementNS(htmlNs, "p");
+        clearDesc.className = "lc-pref-desc";
+        clearDesc.textContent = "В режиме инкогнито отключены сохранение файлов куки и все разрешения вкладок. Кнопка ниже полностью очищает историю, куки, кэш, хранилища сайтов, разрешения и открытые вкладки.";
+        const clearBtn = doc.createElementNS(htmlNs, "button");
+        clearBtn.type = "button";
+        clearBtn.textContent = "🗑️ Удалить все данные браузера";
+        clearBtn.style.cssText = "background:#b3261e;color:#fff;border:none;border-radius:18px;padding:8px 16px;font-weight:600;cursor:pointer;";
+        const clearStatus = doc.createElementNS(htmlNs, "span");
+        clearStatus.className = "lc-pref-status";
+        clearStatus.style.marginLeft = "12px";
+        clearBtn.addEventListener("click", async () => {
+          const ok = Services.prompt.confirm(
+            pwin,
+            "Удалить все данные LittleChrome?",
+            "Будут полностью удалены история, куки, кэш, данные сайтов, разрешения и закрыты все вкладки. Продолжить?"
+          );
+          if (!ok) return;
+          clearBtn.disabled = true;
+          clearBtn.textContent = "⏳ Удаление…";
+          await clearAllBrowserDataDesktop();
+          clearBtn.disabled = false;
+          clearBtn.textContent = "🗑️ Удалить все данные браузера";
+          clearStatus.textContent = "Все данные удалены ✓";
+        });
+        clearCard.append(clearTitle, clearDesc, clearBtn, clearStatus);
+
+        // --- Карточка 1.5: «Всегда активные вкладки и сайты» ---
+        const alwaysCard = doc.createElementNS(htmlNs, "div");
+        alwaysCard.className = "lc-pref-card";
+        alwaysCard.style.marginTop = "16px";
+        const alwaysTitle = doc.createElementNS(htmlNs, "h2");
+        alwaysTitle.className = "lc-pref-title";
+        alwaysTitle.textContent = "⚡ Всегда активные вкладки и сайты";
+        const alwaysDesc = doc.createElementNS(htmlNs, "p");
+        alwaysDesc.className = "lc-pref-desc";
+        alwaysDesc.textContent =
+          "Указанные сайты (а также вкладки, отмеченные через правый клик → «Всегда активная вкладка») никогда не засыпают по таймеру и не выгружаются при автоочистке памяти.";
+        const alwaysAddRow = doc.createElementNS(htmlNs, "div");
+        alwaysAddRow.className = "lc-pref-interval-row";
+        const alwaysInput = doc.createElementNS(htmlNs, "input");
+        alwaysInput.id = "lc-always-active-input";
+        alwaysInput.type = "text";
+        alwaysInput.placeholder = "Например: open.spotify.com или github.com";
+        alwaysInput.style.cssText =
+          "flex:1;min-width:220px;padding:6px 10px;border-radius:6px;border:1px solid var(--in-content-box-border-color,rgba(128,128,128,.4));background:var(--in-content-page-background,transparent);color:var(--in-content-text-color,inherit);";
+        const alwaysAddBtn = doc.createElementNS(htmlNs, "button");
+        alwaysAddBtn.id = "lc-always-active-add";
+        alwaysAddBtn.type = "button";
+        alwaysAddBtn.textContent = "Добавить сайт";
+        alwaysAddBtn.style.cssText =
+          "padding:6px 14px;border-radius:6px;border:1px solid var(--in-content-box-border-color,rgba(128,128,128,.35));background:var(--in-content-button-background,rgba(128,128,128,.14));color:var(--in-content-text-color,inherit);cursor:pointer;";
+        const alwaysChips = doc.createElementNS(htmlNs, "div");
+        alwaysChips.id = "lc-always-active-list";
+        alwaysChips.className = "lc-chip-list";
+
+        const renderAlwaysActiveList = () => {
+          if (!alwaysChips.isConnected) {
+            alwaysActiveSyncers.delete(renderAlwaysActiveList);
+            return;
+          }
+          alwaysChips.textContent = "";
+          const sites = getAlwaysActiveSites();
+          if (sites.length === 0) {
+            const empty = doc.createElementNS(htmlNs, "span");
+            empty.className = "lc-pref-status";
+            empty.textContent = "Пока нет добавленных сайтов. Вы также можете нажать ПКМ по любой вкладке → «Всегда активная вкладка».";
+            alwaysChips.appendChild(empty);
+            return;
+          }
+          for (const host of sites) {
+            const chip = doc.createElementNS(htmlNs, "span");
+            chip.className = "lc-site-chip";
+            const lbl = doc.createElementNS(htmlNs, "span");
+            lbl.textContent = `⚡ ${host}`;
+            const rm = doc.createElementNS(htmlNs, "button");
+            rm.type = "button";
+            rm.textContent = "×";
+            rm.title = `Убрать ${host}`;
+            rm.addEventListener("click", () => {
+              saveAlwaysActiveSites(getAlwaysActiveSites().filter((x) => x !== host));
+            });
+            chip.append(lbl, rm);
+            alwaysChips.appendChild(chip);
+          }
+        };
+
+        const addAlwaysSiteFromInput = () => {
+          const h = normalizeSiteHost(alwaysInput.value);
+          if (!h) return;
+          const cur = getAlwaysActiveSites();
+          if (!cur.includes(h)) saveAlwaysActiveSites([...cur, h]);
+          alwaysInput.value = "";
+        };
+        alwaysAddBtn.addEventListener("click", addAlwaysSiteFromInput);
+        alwaysInput.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            addAlwaysSiteFromInput();
+          }
+        });
+        alwaysAddRow.append(alwaysInput, alwaysAddBtn);
+        alwaysCard.append(alwaysTitle, alwaysDesc, alwaysAddRow, alwaysChips);
+        alwaysActiveSyncers.add(renderAlwaysActiveList);
+        renderAlwaysActiveList();
+
+        box.append(pageHeader, card, alwaysCard, dnsCard, searchCard, themeCard, clearCard);
+
+        refreshEngineLine = async () => {
+          if (!box.isConnected || box.hidden) return;
+          const rustMem = await fetchRustEngineMemory();
+          if (rustMem && rustMem.ok) {
+            const ramBytes =
+              rustMem.private_ws_bytes > 0 ? rustMem.private_ws_bytes : rustMem.working_set_bytes;
+            engineLine.textContent =
+              `Rust-движок памяти LittleChrome (${rustMem.engine || "littlechrome-rust-engine"}): ОЗУ ${formatRam(ramBytes)}` +
+              ` · Процессов браузера: ${rustMem.process_count}`;
+          } else {
+            engineLine.textContent = "Rust-движок памяти LittleChrome: активен после запуска vault-server";
+          }
+        };
+
+        const presetValues = new Set([15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400]);
+
+        updateStatusCountdown = () => {
+          if (!box.isConnected) {
+            autoCleanCountdownTickers.delete(updateStatusCountdown);
+            ensureAutoCleanCountdownTicker();
+            return;
+          }
+          if (box.hidden) return;
+          const cfg = getAutoCleanConfig();
+          if (!cfg.enabled) {
+            statusEl.textContent = autoCleanLastSummary
+              ? `Автоочистка выключена · Последняя: ${autoCleanLastSummary}`
+              : "Автоочистка выключена";
+          } else {
+            const remainSec = autoCleanNextAt
+              ? Math.max(1, Math.ceil((autoCleanNextAt - Date.now()) / 1000))
+              : cfg.intervalSeconds;
+            const tail = autoCleanLastSummary ? ` · Последняя: ${autoCleanLastSummary}` : "";
+            statusEl.textContent = `Активна (каждые ${formatIntervalRu(cfg.intervalSeconds)} · следующая через ${formatIntervalRu(remainSec)})${tail}`;
+          }
+        };
+
+        const syncUIFromPrefs = () => {
+          if (!box.isConnected) {
+            autoCleanPrefsSyncers.delete(syncUIFromPrefs);
+            autoCleanCountdownTickers.delete(updateStatusCountdown);
+            ensureAutoCleanCountdownTicker();
+            return;
+          }
+          const cfg = getAutoCleanConfig();
+          checkbox.checked = cfg.enabled;
+          presetSelect.disabled = !cfg.enabled;
+          customInput.disabled = !cfg.enabled;
+          unitSelect.disabled = !cfg.enabled;
+          applyCustomBtn.disabled = !cfg.enabled;
+          intervalRow.toggleAttribute("data-disabled", !cfg.enabled);
+
+          if (presetValues.has(cfg.intervalSeconds)) {
+            presetSelect.value = String(cfg.intervalSeconds);
+          } else {
+            presetSelect.value = "0";
+          }
+          const split = splitSecondsToUnit(cfg.intervalSeconds);
+          customInput.value = String(split.value);
+          unitSelect.value = split.unit;
+
+          updateStatusCountdown();
+        };
+
+        const saveIntervalSeconds = (secs) => {
+          const clamped = Math.max(5, Math.min(86400, Math.round(Number(secs) || 600)));
+          const prev = getAutoCleanConfig().intervalSeconds;
+          Services.prefs.setIntPref(PREF_AUTOCLEAN_INTERVAL_SECS, clamped);
+          if (prev === clamped) rescheduleAutoClean();
+        };
+
+        const saveFromCustomInputs = () => {
+          const raw = Number(customInput.value);
+          const mult = unitSelect.value === "hour" ? 3600 : unitSelect.value === "min" ? 60 : 1;
+          saveIntervalSeconds((Number.isFinite(raw) && raw > 0 ? raw : 1) * mult);
+        };
+
+        checkbox.addEventListener("change", () => {
+          const next = Boolean(checkbox.checked);
+          const prev = getAutoCleanConfig().enabled;
+          Services.prefs.setBoolPref(PREF_AUTOCLEAN_ENABLED, next);
+          if (prev === next) rescheduleAutoClean();
+        });
+
+        presetSelect.addEventListener("change", () => {
+          const val = parseInt(presetSelect.value, 10);
+          if (val > 0) {
+            saveIntervalSeconds(val);
+          } else {
+            customInput.focus();
+            customInput.select();
+          }
+        });
+
+        customInput.addEventListener("change", saveFromCustomInputs);
+        customInput.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            saveFromCustomInputs();
+          }
+        });
+        unitSelect.addEventListener("change", saveFromCustomInputs);
+        applyCustomBtn.addEventListener("click", saveFromCustomInputs);
+
+        cleanNowBtn.addEventListener("click", async () => {
+          cleanNowBtn.disabled = true;
+          cleanNowBtn.textContent = "⏳ Очистка…";
+          try {
+            const bwin = Services.wm.getMostRecentWindow("navigator:browser");
+            if (bwin && typeof bwin.__lcTriggerMemoryClean === "function") {
+              await bwin.__lcTriggerMemoryClean("manual-prefs");
+            } else {
+              await minimizeMemoryNow(true);
+            }
+          } finally {
+            cleanNowBtn.disabled = false;
+            cleanNowBtn.textContent = "🧹 Очистить память сейчас";
+            syncUIFromPrefs();
+            refreshEngineLine();
+          }
+        });
+
+        autoCleanCountdownTickers.add(updateStatusCountdown);
+        if (pwin) {
+          pwin.addEventListener(
+            "unload",
+            () => {
+              autoCleanCountdownTickers.delete(updateStatusCountdown);
+              autoCleanPrefsSyncers.delete(syncUIFromPrefs);
+              alwaysActiveSyncers.delete(renderAlwaysActiveList);
+              ensureAutoCleanCountdownTicker();
+            },
+            { once: true }
+          );
+        }
+
+        autoCleanPrefsSyncers.add(syncUIFromPrefs);
+        ensureAutoCleanCountdownTicker();
+        syncUIFromPrefs();
       };
 
       const showLcMemoryPane = () => {
+        ensureMemoryPaneBuilt();
         for (const ch of Array.from(mainPane.children)) {
           if (ch !== box) ch.hidden = true;
         }
@@ -3543,6 +4213,9 @@
           nav.currentView = "paneLcMemory";
         } catch {}
         refreshEngineLine();
+        refreshTorStatus();
+        fetchRustAutoCleanStatus();
+        updateStatusCountdown();
       };
 
       const hideLcMemoryPane = () => {
@@ -3573,131 +4246,18 @@
         }
       });
 
-      if (pwin?.location?.hash === "#memory") {
+      if (pwin) {
+        pwin.addEventListener("hashchange", () => {
+          if (String(pwin.location?.hash || "").toLowerCase() === "#memory") {
+            showLcMemoryPane();
+          }
+        });
+      }
+
+      if (String(pwin?.location?.hash || "").toLowerCase() === "#memory") {
         pwin.setTimeout(showLcMemoryPane, 40);
         pwin.setTimeout(showLcMemoryPane, 320);
       }
-
-      const presetValues = new Set([15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400]);
-
-      const updateStatusCountdown = () => {
-        if (!box.isConnected) {
-          autoCleanCountdownTickers.delete(updateStatusCountdown);
-          ensureAutoCleanCountdownTicker();
-          return;
-        }
-        const cfg = getAutoCleanConfig();
-        if (!cfg.enabled) {
-          statusEl.textContent = autoCleanLastSummary
-            ? `Автоочистка выключена · Последняя: ${autoCleanLastSummary}`
-            : "Автоочистка выключена";
-        } else {
-          const remainSec = autoCleanNextAt
-            ? Math.max(1, Math.ceil((autoCleanNextAt - Date.now()) / 1000))
-            : cfg.intervalSeconds;
-          const tail = autoCleanLastSummary ? ` · Последняя: ${autoCleanLastSummary}` : "";
-          statusEl.textContent = `Активна (каждые ${formatIntervalRu(cfg.intervalSeconds)} · следующая через ${formatIntervalRu(remainSec)})${tail}`;
-        }
-      };
-
-      const syncUIFromPrefs = () => {
-        if (!box.isConnected) {
-          autoCleanPrefsSyncers.delete(syncUIFromPrefs);
-          autoCleanCountdownTickers.delete(updateStatusCountdown);
-          ensureAutoCleanCountdownTicker();
-          return;
-        }
-        const cfg = getAutoCleanConfig();
-        checkbox.checked = cfg.enabled;
-        presetSelect.disabled = !cfg.enabled;
-        customInput.disabled = !cfg.enabled;
-        unitSelect.disabled = !cfg.enabled;
-        applyCustomBtn.disabled = !cfg.enabled;
-        intervalRow.toggleAttribute("data-disabled", !cfg.enabled);
-
-        if (presetValues.has(cfg.intervalSeconds)) {
-          presetSelect.value = String(cfg.intervalSeconds);
-        } else {
-          presetSelect.value = "0";
-        }
-        const split = splitSecondsToUnit(cfg.intervalSeconds);
-        customInput.value = String(split.value);
-        unitSelect.value = split.unit;
-
-        updateStatusCountdown();
-      };
-
-      const saveIntervalSeconds = (secs) => {
-        const clamped = Math.max(5, Math.min(86400, Math.round(Number(secs) || 600)));
-        Services.prefs.setIntPref(PREF_AUTOCLEAN_INTERVAL_SECS, clamped);
-        rescheduleAutoClean();
-      };
-
-      const saveFromCustomInputs = () => {
-        const raw = Number(customInput.value);
-        const mult = unitSelect.value === "hour" ? 3600 : unitSelect.value === "min" ? 60 : 1;
-        saveIntervalSeconds((Number.isFinite(raw) && raw > 0 ? raw : 1) * mult);
-      };
-
-      checkbox.addEventListener("change", () => {
-        Services.prefs.setBoolPref(PREF_AUTOCLEAN_ENABLED, Boolean(checkbox.checked));
-        rescheduleAutoClean();
-      });
-
-      presetSelect.addEventListener("change", () => {
-        const val = parseInt(presetSelect.value, 10);
-        if (val > 0) {
-          saveIntervalSeconds(val);
-        } else {
-          customInput.focus();
-          customInput.select();
-        }
-      });
-
-      customInput.addEventListener("change", saveFromCustomInputs);
-      customInput.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter") {
-          ev.preventDefault();
-          saveFromCustomInputs();
-        }
-      });
-      unitSelect.addEventListener("change", saveFromCustomInputs);
-      applyCustomBtn.addEventListener("click", saveFromCustomInputs);
-
-      cleanNowBtn.addEventListener("click", async () => {
-        cleanNowBtn.disabled = true;
-        cleanNowBtn.textContent = "⏳ Очистка…";
-        try {
-          const bwin = Services.wm.getMostRecentWindow("navigator:browser");
-          if (bwin && typeof bwin.__lcTriggerMemoryClean === "function") {
-            await bwin.__lcTriggerMemoryClean("manual-prefs");
-          } else {
-            await minimizeMemoryNow(true);
-          }
-        } finally {
-          cleanNowBtn.disabled = false;
-          cleanNowBtn.textContent = "🧹 Очистить память сейчас";
-          syncUIFromPrefs();
-          refreshEngineLine();
-        }
-      });
-
-      autoCleanCountdownTickers.add(updateStatusCountdown);
-      if (pwin) {
-        pwin.addEventListener(
-          "unload",
-          () => {
-            autoCleanCountdownTickers.delete(updateStatusCountdown);
-            autoCleanPrefsSyncers.delete(syncUIFromPrefs);
-            ensureAutoCleanCountdownTicker();
-          },
-          { once: true }
-        );
-      }
-
-      autoCleanPrefsSyncers.add(syncUIFromPrefs);
-      ensureAutoCleanCountdownTicker();
-      syncUIFromPrefs();
     } catch {}
   }
 
@@ -3874,9 +4434,25 @@
     if (!win || win.__lcWindowAttached) return;
     win.__lcWindowAttached = true;
 
+    const wrapOpenPreferences = () => {
+      try {
+        if (typeof win.openPreferences === "function" && !win.__lcOpenPrefsWrapped) {
+          const origOpenPreferences = win.openPreferences.bind(win);
+          win.openPreferences = function lcOpenPreferences(paneID, extraArgs) {
+            const targetPane =
+              !paneID || paneID === "paneGeneral" || paneID === "paneSync" ? "paneHome" : paneID;
+            return origOpenPreferences(targetPane, extraArgs);
+          };
+          win.__lcOpenPrefsWrapped = true;
+        }
+      } catch {}
+    };
+    wrapOpenPreferences();
+
     attachRebranderToDoc(win.document);
 
     const setupFeatures = () => {
+      wrapOpenPreferences();
       const doc = win.document;
       if (!win.gBrowser || !win.gBrowser.tabContainer) return;
 
@@ -4773,14 +5349,8 @@
         }
       };
       syncAppMenuCustomItems();
-      const menuBtn = doc.getElementById("PanelUI-menu-button");
-      if (menuBtn && !menuBtn.__lcHideBmAttached) {
-        menuBtn.__lcHideBmAttached = true;
-        menuBtn.addEventListener("mousedown", () => win.setTimeout(syncAppMenuCustomItems, 0));
-        menuBtn.addEventListener("command", () => win.setTimeout(syncAppMenuCustomItems, 0));
-      }
-      const appMenuPopup = win.PanelUI?.panel || doc.getElementById("appMenu-popup");
       let appMenuLiveTimer = null;
+      const getAppMenuPopup = () => win.PanelUI?.panel || doc.getElementById("appMenu-popup");
       const stopAppMenuLiveTimer = () => {
         if (appMenuLiveTimer) {
           win.clearInterval(appMenuLiveTimer);
@@ -4788,23 +5358,89 @@
         }
       };
       const startAppMenuLiveTimer = () => {
+        if (
+          !doc.getElementById("appMenu-lc-memory-button") ||
+          !doc.getElementById("appMenu-lc-translate-button")
+        ) {
+          syncAppMenuCustomItems();
+        }
         refreshMemoryBtn(true);
         if (appMenuLiveTimer) return;
         appMenuLiveTimer = win.setInterval(() => {
-          if (win.closed || !appMenuPopup || appMenuPopup.state === "closed") {
+          const popup = getAppMenuPopup();
+          if (win.closed || !popup || popup.state === "closed") {
             stopAppMenuLiveTimer();
             return;
           }
           refreshMemoryBtn(true);
         }, 1000);
       };
-      if (appMenuPopup && !appMenuPopup.__lcHideBmAttached) {
-        appMenuPopup.__lcHideBmAttached = true;
-        appMenuPopup.addEventListener("popupshowing", syncAppMenuCustomItems);
-        appMenuPopup.addEventListener("ViewShowing", syncAppMenuCustomItems);
-        appMenuPopup.addEventListener("popupshown", startAppMenuLiveTimer);
-        appMenuPopup.addEventListener("popuphiding", stopAppMenuLiveTimer);
-        appMenuPopup.addEventListener("popuphidden", stopAppMenuLiveTimer);
+      const attachAppMenuPopupListeners = () => {
+        const popup = getAppMenuPopup();
+        if (popup && !popup.__lcHideBmAttached) {
+          popup.__lcHideBmAttached = true;
+          popup.addEventListener("popupshowing", syncAppMenuCustomItems);
+          popup.addEventListener("ViewShowing", syncAppMenuCustomItems);
+          popup.addEventListener("popupshown", startAppMenuLiveTimer);
+          popup.addEventListener("popuphiding", stopAppMenuLiveTimer);
+          popup.addEventListener("popuphidden", stopAppMenuLiveTimer);
+        }
+      };
+      attachAppMenuPopupListeners();
+      const menuBtn = doc.getElementById("PanelUI-menu-button");
+      if (menuBtn && !menuBtn.__lcHideBmAttached) {
+        menuBtn.__lcHideBmAttached = true;
+        const onMenuTrigger = () => {
+          attachAppMenuPopupListeners();
+          win.setTimeout(() => {
+            attachAppMenuPopupListeners();
+            syncAppMenuCustomItems();
+          }, 0);
+          win.setTimeout(() => {
+            attachAppMenuPopupListeners();
+            syncAppMenuCustomItems();
+          }, 50);
+        };
+        menuBtn.addEventListener("mousedown", onMenuTrigger);
+        menuBtn.addEventListener("command", onMenuTrigger);
+      }
+      // На случай ленивой инициализации #appMenu-popup/#appMenu-mainView (особенно в новых окнах Инкогнито)
+      if (!doc.__lcAppMenuDocCaptureAttached) {
+        doc.__lcAppMenuDocCaptureAttached = true;
+        const isAppMenuTarget = (t) =>
+          Boolean(
+            t &&
+              (t.id === "appMenu-popup" ||
+                t.id === "appMenu-mainView" ||
+                t.closest?.("#appMenu-popup"))
+          );
+        doc.addEventListener(
+          "popupshowing",
+          (ev) => {
+            if (!isAppMenuTarget(ev.target)) return;
+            attachAppMenuPopupListeners();
+            syncAppMenuCustomItems();
+          },
+          true
+        );
+        doc.addEventListener(
+          "ViewShowing",
+          (ev) => {
+            if (!isAppMenuTarget(ev.target)) return;
+            attachAppMenuPopupListeners();
+            syncAppMenuCustomItems();
+          },
+          true
+        );
+        doc.addEventListener(
+          "popupshown",
+          (ev) => {
+            if (!isAppMenuTarget(ev.target)) return;
+            attachAppMenuPopupListeners();
+            startAppMenuLiveTimer();
+          },
+          true
+        );
       }
 
       // --- 4.1 Карточка ОЗУ при наведении на вкладку ---
@@ -5083,7 +5719,7 @@
       const steadyRamTimer = win.setInterval(async () => {
         try {
           if (isTabDragActive(win) || win.windowState === win.STATE_MINIMIZED) return;
-          const snap = await fetchRustEngineMemorySummary(true);
+          const snap = await fetchRustEngineMemorySummary(false);
           if (!snap || !snap.ok) return;
           const curPriv = snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap.working_set_bytes || 0;
           if (curPriv <= 0) return;
@@ -5100,15 +5736,21 @@
           const grewBy = curPriv - lastSteadyPrivBytes;
           const activeSpec = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
           const isHome = activeSpec === "about:home" || activeSpec === "about:newtab" || activeSpec === "about:blank";
-          // Ядерные LRU-квоты Windows (`SetProcessWorkingSetSizeEx`) уже держат открытые процессы
-          // в пределах ~135–145 МБ без пилы 60→150 МБ; steadyRamTimer страхует только реальный > 175 МБ рост.
-          const ceilingBytes = isHome ? 155 * 1024 * 1024 : 175 * 1024 * 1024;
+          const anyAudible = Array.from(win.gBrowser?.tabs || []).some(
+            (t) => t && (t.soundPlaying || t.hasAttribute("soundplaying"))
+          );
+          // Страхуем плавный дрейф ОЗУ мягким `post_load` purge (с соблюдением cooldown и активного ввода).
+          const ceilingBytes = anyAudible
+            ? 260 * 1024 * 1024
+            : isHome
+              ? 130 * 1024 * 1024
+              : 180 * 1024 * 1024;
           if ((curPriv > ceilingBytes && grewBy >= 25 * 1024 * 1024) || curPriv > ceilingBytes + 30 * 1024 * 1024) {
             if (!isTabDragActive(win)) {
               await fetch("http://127.0.0.1:8765/api/engine/purge", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ mode: "tray_restore", exclude_pids: [] }),
+                body: JSON.stringify({ mode: "post_load", exclude_pids: [] }),
               }).catch(() => {});
               invalidateRustMemCache();
               const after = await fetchRustEngineMemorySummary(true);
@@ -5126,7 +5768,7 @@
             lastSteadyPrivBytes = curPriv;
           }
         } catch {}
-      }, 45000);
+      }, 90000);
 
       // Гидрационно-адаптивный неблокирующий пост-нагрузочный сброс кэшей (Home & SPA / Spotify):
       // координируется с Rust-губернатором через `mode: "post_load"` (`curPriv >= 88 МБ` после мягкого `heap-minimize`),
@@ -5138,6 +5780,10 @@
       let lastPostLoadShedAt = 0;
       let lastPostShedPrivBytes = 0;
       let lastPostLoadUri = "";
+
+      const isPrefsTabUri = (uri) =>
+        typeof uri === "string" &&
+        (uri.startsWith("about:preferences") || uri.startsWith("about:settings"));
 
       const schedulePostLoadSettle = () => {
         if (postLoadSettleTimer) win.clearTimeout(postLoadSettleTimer);
@@ -5151,7 +5797,7 @@
 
         const executePostLoadShed = async (settleWaitMs, fallbackPriv) => {
           // Мягкий асинхронный `heap-minimize` (БЕЗ сброса imgCache/cache2, чтобы картинки не перегружались!):
-          // даём Gecko декоммитить отработанную кучу старта/гидрации до однократного `post_load` purge.
+          // даём движку декоммитить отработанную кучу старта/гидрации до однократного `post_load` purge.
           await sleepMs(Math.min(settleWaitMs, 450));
           if (
             seq !== postLoadSettleSeq ||
@@ -5161,10 +5807,11 @@
             return null;
           }
 
+          const activeUri = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
           const anyAudible = Array.from(win.gBrowser?.tabs || []).some(
             (t) => t && (t.soundPlaying || t.hasAttribute("soundplaying"))
           );
-          if (!anyAudible) {
+          if (!anyAudible && !isPrefsTabUri(activeUri)) {
             triggerAsyncCacheShed(false);
             await sleepMs(550);
           }
@@ -5305,13 +5952,19 @@
             const elapsed = now - startedAt;
             const stabilizedAndHeavy =
               prevPriv !== null &&
-              Math.abs(curPriv - prevPriv) < 22 * MB &&
+              Math.abs(curPriv - prevPriv) < 16 * MB &&
               (curPriv >= 88 * MB || gpuCommit > 160 * MB);
-            const overdueAndHeavy = elapsed >= 7500 && curPriv > 120 * MB;
+            const overdueAndHeavy = elapsed >= 7500 && curPriv > 240 * MB;
             prevPriv = curPriv;
 
             if (stabilizedAndHeavy || overdueAndHeavy) {
               if (isTabDragActive(win)) return;
+              const anyAudible = Array.from(win.gBrowser?.tabs || []).some(
+                (t) => t && (t.soundPlaying || t.hasAttribute("soundplaying"))
+              );
+              if (anyAudible && curPriv < 220 * MB) {
+                return;
+              }
               const postPriv = await executePostLoadShed(1300, curPriv);
               if (postPriv !== null && shedCount === 1 && seq === postLoadSettleSeq) {
                 prevPriv = postPriv;
@@ -5322,12 +5975,15 @@
             }
 
             if (checkIdx < MAX_CHECKS) {
-              postLoadSettleTimer = win.setTimeout(runSettleCheck, 1800);
+              const nextDelay = checkIdx === 1 && !isPrefsTabUri(curUri) ? 1500 : 1800;
+              postLoadSettleTimer = win.setTimeout(runSettleCheck, nextDelay);
             }
           } catch {}
         };
 
-        postLoadSettleTimer = win.setTimeout(runSettleCheck, 2000);
+        const initUri = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
+        const firstDelay = isPrefsTabUri(initUri) ? 9000 : 1500;
+        postLoadSettleTimer = win.setTimeout(runSettleCheck, firstDelay);
       };
 
       const postLoadProgressListener = {
@@ -5336,11 +5992,11 @@
           const STOP = Ci.nsIWebProgressListener.STATE_STOP;
           const DOC = Ci.nsIWebProgressListener.STATE_IS_DOCUMENT;
           if ((stateFlags & START) && (stateFlags & DOC) && webProgress?.isTopLevel) {
-            // Сразу регистрируем active_tab_pid до начала загрузки HTML/картинок, чтобы контент-процесс не попал в EcoQoS!
-            pushEngineContext(win);
+            // Сразу регистрируем active_tab_pid + navigating до начала загрузки HTML/картинок, чтобы контент-процесс не попал в EcoQoS и получил 5с nav-grace!
+            pushEngineContext(win, { navigating: true, force: true });
             win.setTimeout(() => pushEngineContext(win), 150);
           } else if ((stateFlags & STOP) && (stateFlags & DOC) && webProgress?.isTopLevel) {
-            pushEngineContext(win);
+            pushEngineContext(win, { navigating: false });
             schedulePostLoadSettle();
           }
         },
@@ -5374,6 +6030,7 @@
       // --- 4.4 Автоусыпление неактивных вкладок (Мягкая заморозка БЕЗ перезагрузки и потери данных) ---
       const idleTimer = win.setInterval(async () => {
         try {
+          if ((win.gBrowser?.tabs?.length || 0) <= 1) return;
           const enabled = Services.prefs.getBoolPref("littlechrome.memorySaver.enabled", true);
           if (!enabled) return;
           const idleMins = Math.max(
@@ -5461,17 +6118,28 @@
   // Мост одиночного экземпляра для Windows Default Browser: открывает внешние URL в текущем окне
   async function startBrowserCommandSyncLoop() {
     let seq = 0;
+    let wasOffline = false;
     try {
       const initResp = await fetch("http://127.0.0.1:8765/api/system/command/wait", { cache: "no-store" });
       if (initResp.ok) {
         const initCmd = await initResp.json().catch(() => null);
         if (initCmd && typeof initCmd.seq === "number") seq = initCmd.seq;
+      } else {
+        wasOffline = true;
       }
-    } catch {}
+    } catch {
+      wasOffline = true;
+    }
     while (true) {
       try {
         const resp = await fetch(`http://127.0.0.1:8765/api/system/command/wait?seq=${seq}`, { cache: "no-store" });
         if (resp.ok) {
+          if (wasOffline) {
+            wasOffline = false;
+            if (!autoCleanRustActive && !autoCleanRustEndpointMissing && getAutoCleanConfig().enabled) {
+              rescheduleAutoClean();
+            }
+          }
           const cmd = await resp.json().catch(() => null);
           if (cmd && typeof cmd.seq === "number" && cmd.seq > seq) {
             seq = cmd.seq;
@@ -5480,6 +6148,33 @@
               const win = Services.wm.getMostRecentWindow("navigator:browser");
               if (win && win.windowState === win.STATE_MINIMIZED && !isTabDragActive(win)) {
                 triggerAsyncCacheShed(false);
+              }
+            } else if (cmd.action === "auto_clean") {
+              const cfg = getAutoCleanConfig();
+              if (cfg.enabled) {
+                const win = Services.wm.getMostRecentWindow("navigator:browser");
+                if (win) {
+                  if (isTabDragActive(win)) {
+                    rescheduleAutoClean(5000);
+                  } else {
+                    autoCleanNextAt = Date.now() + cfg.intervalSeconds * 1000;
+                    notifyAutoCleanUI();
+                    (async () => {
+                      try {
+                        if (typeof win.__lcTriggerMemoryClean === "function") {
+                          await win.__lcTriggerMemoryClean("auto");
+                        } else {
+                          await minimizeMemoryNow(true);
+                        }
+                      } catch {}
+                      const latest = getAutoCleanConfig();
+                      if (latest.enabled) {
+                        autoCleanNextAt = Date.now() + latest.intervalSeconds * 1000;
+                        notifyAutoCleanUI();
+                      }
+                    })();
+                  }
+                }
               }
             } else if (cmd.action === "icon_updated") {
               refreshActiveCustomIcon();
@@ -5502,9 +6197,11 @@
             }
           }
         } else {
+          wasOffline = true;
           await sleepMs(4000);
         }
       } catch {
+        wasOffline = true;
         await sleepMs(4000);
       }
     }
@@ -5547,13 +6244,59 @@
     const teardownDevTools = () => {
       if (rdpDestroyed) return;
       rdpDestroyed = true;
+      const tryDestroy = (srv) => {
+        if (!srv) return false;
+        const wasActive = Boolean(srv.initialized || (srv._listeners && srv._listeners.length > 0));
+        if (typeof srv.destroy === "function") {
+          try {
+            srv.destroy();
+          } catch {}
+        }
+        if (typeof srv.closeAllSocketListeners === "function") {
+          try {
+            srv.closeAllSocketListeners();
+          } catch {}
+        }
+        return wasActive;
+      };
+      // 1. Основной путь Gecko 163 (--start-debugger-server использует общий Loader.sys.mjs)
+      try {
+        const loaderMod = ChromeUtils.importESModule(
+          "resource://devtools/shared/loader/Loader.sys.mjs"
+        );
+        const req = loaderMod?.require || loaderMod?.loader?.require;
+        if (typeof req === "function") {
+          const srvMod = req("devtools/server/devtools-server");
+          if (tryDestroy(srvMod?.DevToolsServer)) return;
+        }
+      } catch {}
+      // 2. Резервный путь через общий DistinctSystemPrincipalLoader (если сервер поднят в отдельном principal loader)
+      try {
+        const distinctMod = ChromeUtils.importESModule(
+          "resource://devtools/shared/loader/DistinctSystemPrincipalLoader.sys.mjs"
+        );
+        if (typeof distinctMod?.useDistinctSystemPrincipalLoader === "function") {
+          const requester = {};
+          const distinctLoader = distinctMod.useDistinctSystemPrincipalLoader(requester);
+          try {
+            const req = distinctLoader?.require;
+            if (typeof req === "function") {
+              const srvMod = req("devtools/server/devtools-server");
+              if (tryDestroy(srvMod?.DevToolsServer)) return;
+            }
+          } finally {
+            try {
+              distinctMod.releaseDistinctSystemPrincipalLoader?.(requester);
+            } catch {}
+          }
+        }
+      } catch {}
+      // 3. Fallback для будущих версий Gecko с прямым ESM-модулем
       try {
         const mod = ChromeUtils.importESModule(
           "resource://devtools/server/devtools-server.sys.mjs"
         );
-        if (mod && mod.DevToolsServer && typeof mod.DevToolsServer.destroy === "function") {
-          mod.DevToolsServer.destroy();
-        }
+        tryDestroy(mod?.DevToolsServer);
       } catch {}
     };
     const scheduleRdpTeardown = (delayMs) => {

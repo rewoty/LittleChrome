@@ -52,6 +52,51 @@ pub struct UrlbarTheme {
     pub browser_theme: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct AutoCleanRuntimeState {
+    pub config: engine::bootstrap_core::AutoCleanConfig,
+    pub next_run_ms: u64,
+    pub last_summary: String,
+    pub persist_path: PathBuf,
+}
+
+impl AutoCleanRuntimeState {
+    pub fn load(persist_path: PathBuf) -> Self {
+        let config = std::fs::read_to_string(&persist_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<engine::bootstrap_core::AutoCleanConfig>(&s).ok())
+            .map(|c| c.normalized())
+            .unwrap_or_default();
+        let next_run_ms = if config.enabled {
+            now_epoch_ms().saturating_add(config.interval_seconds.saturating_mul(1000))
+        } else {
+            0
+        };
+        Self {
+            config,
+            next_run_ms,
+            last_summary: String::new(),
+            persist_path,
+        }
+    }
+
+    pub fn save_config(&self) {
+        if let Some(parent) = self.persist_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json_str) = serde_json::to_string_pretty(&self.config) {
+            let _ = std::fs::write(&self.persist_path, json_str);
+        }
+    }
+}
+
+pub fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
@@ -64,6 +109,9 @@ pub struct AppState {
     pub governor: engine::MemoryGovernor,
     pub governor_wake: Arc<Notify>,
     pub tor: crate::tor::TorManager,
+    pub autoclean: Arc<std::sync::Mutex<AutoCleanRuntimeState>>,
+    pub autoclean_wake: Arc<Notify>,
+    pub translator: Arc<engine::translator::TranslateEngine>,
 }
 
 pub fn load_theme_from_disk(path: &std::path::Path) -> UrlbarTheme {
@@ -994,8 +1042,13 @@ pub async fn post_system_command(
 }
 
 fn json_utf8_no_store<T: Serialize>(value: &T) -> Response {
+    json_utf8_status_no_store(StatusCode::OK, value)
+}
+
+fn json_utf8_status_no_store<T: Serialize>(status: StatusCode, value: &T) -> Response {
     let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     (
+        status,
         [
             (header::CONTENT_TYPE, "application/json; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
@@ -1003,6 +1056,40 @@ fn json_utf8_no_store<T: Serialize>(value: &T) -> Response {
         body,
     )
         .into_response()
+}
+
+fn is_loopback_host_header(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        match rest.find(']') {
+            Some(end) => &trimmed[..=end + 1],
+            None => return false,
+        }
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+fn require_loopback_host(headers: &HeaderMap) -> Result<(), Response> {
+    if is_loopback_host_header(headers) {
+        Ok(())
+    } else {
+        Err(json_utf8_status_no_store(
+            StatusCode::FORBIDDEN,
+            &serde_json::json!({
+                "ok": false,
+                "error": "loopback_only",
+                "message": "Криптографические маршруты доступны только с локального адреса (127.0.0.1 / localhost)"
+            }),
+        ))
+    }
 }
 
 pub async fn tor_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -1098,6 +1185,503 @@ pub async fn reset_custom_icon(State(state): State<AppState>) -> impl IntoRespon
             "error": err,
         })),
     }
+}
+
+pub async fn get_icon_presets() -> impl IntoResponse {
+    let presets = tokio::task::spawn_blocking(engine::bootstrap_core::list_icon_presets_with_previews)
+        .await
+        .unwrap_or_else(|_| engine::bootstrap_core::list_icon_presets_with_previews());
+    json_utf8_no_store(&serde_json::json!({
+        "ok": true,
+        "presets": presets,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct ApplyIconPresetRequest {
+    pub preset_id: String,
+}
+
+pub async fn set_icon_preset(
+    State(state): State<AppState>,
+    Json(req): Json<ApplyIconPresetRequest>,
+) -> Response {
+    let preset_id = req.preset_id.trim().to_string();
+    if preset_id.eq_ignore_ascii_case("default") {
+        return reset_custom_icon(State(state)).await.into_response();
+    }
+
+    let data_dir = state
+        .theme_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("data"));
+
+    let preset_for_worker = preset_id.clone();
+    let rendered = tokio::task::spawn_blocking(move || {
+        let payload = engine::bootstrap_core::build_preset_frames(&preset_for_worker)
+            .ok_or_else(|| (true, format!("Неизвестный пресет значка: {preset_for_worker}")))?;
+        crate::icon::apply_preset_icon(&data_dir, &payload).map_err(|e| (false, e))
+    })
+    .await
+    .unwrap_or_else(|e| Err((false, format!("Ошибка потока применения пресета: {e}"))));
+
+    match rendered {
+        Ok(report) => {
+            let next_seq = state.cmd_tx.borrow().seq.saturating_add(1);
+            let _ = state.cmd_tx.send(BrowserCommand {
+                seq: next_seq,
+                action: "icon_updated".to_string(),
+                arg: report.preview_data_url.clone(),
+            });
+            json_utf8_no_store(&report)
+        }
+        Err((is_bad_request, err)) => {
+            let status = if is_bad_request {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::OK
+            };
+            json_utf8_status_no_store(
+                status,
+                &serde_json::json!({
+                    "ok": false,
+                    "error": err,
+                }),
+            )
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct PostAutoCleanRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub interval_seconds: Option<i64>,
+    #[serde(default)]
+    pub last_summary: Option<String>,
+}
+
+pub async fn get_autoclean(State(state): State<AppState>) -> Response {
+    let now = now_epoch_ms();
+    let status = {
+        let guard = match state.autoclean.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        engine::bootstrap_core::AutoCleanStatus::from_state(
+            &guard.config,
+            guard.next_run_ms,
+            now,
+            guard.last_summary.clone(),
+        )
+    };
+    json_utf8_no_store(&status)
+}
+
+pub async fn set_autoclean(
+    State(state): State<AppState>,
+    Json(req): Json<PostAutoCleanRequest>,
+) -> Response {
+    let now = now_epoch_ms();
+    let (status, should_wake) = {
+        let mut guard = match state.autoclean.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut schedule_changed = false;
+        if let Some(raw_secs) = req.interval_seconds {
+            guard.config.interval_seconds =
+                engine::bootstrap_core::clamp_autoclean_interval_secs(raw_secs);
+            schedule_changed = true;
+        }
+        if let Some(enabled) = req.enabled {
+            guard.config.enabled = enabled;
+            schedule_changed = true;
+        }
+        if let Some(summary) = req.last_summary {
+            guard.last_summary = summary;
+        }
+        if schedule_changed {
+            if guard.config.enabled {
+                guard.next_run_ms =
+                    now.saturating_add(guard.config.interval_seconds.saturating_mul(1000));
+            } else {
+                guard.next_run_ms = 0;
+            }
+            guard.save_config();
+        }
+        let st = engine::bootstrap_core::AutoCleanStatus::from_state(
+            &guard.config,
+            guard.next_run_ms,
+            now,
+            guard.last_summary.clone(),
+        );
+        (st, schedule_changed)
+    };
+    if should_wake {
+        state.autoclean_wake.notify_one();
+    }
+    json_utf8_no_store(&status)
+}
+
+// ============================================================================
+// Rust Translator Batching & LRU Cache API
+// ============================================================================
+
+#[derive(Deserialize)]
+pub struct TranslatePlanRequest {
+    pub texts: Vec<String>,
+    pub target_lang: String,
+    #[serde(default)]
+    pub max_items: Option<usize>,
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+}
+
+pub async fn translate_plan(
+    State(state): State<AppState>,
+    Json(req): Json<TranslatePlanRequest>,
+) -> Response {
+    let max_items = req
+        .max_items
+        .filter(|&v| v > 0)
+        .unwrap_or(engine::translator::DEFAULT_BATCH_MAX_ITEMS);
+    let max_chars = req
+        .max_chars
+        .filter(|&v| v > 0)
+        .unwrap_or(engine::translator::DEFAULT_BATCH_MAX_CHARS);
+    let plan = state
+        .translator
+        .plan_batch(&req.texts, &req.target_lang, max_items, max_chars);
+    json_utf8_no_store(&serde_json::json!({
+        "ok": true,
+        "resolved": plan.resolved,
+        "chunks": plan.chunks,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct TranslateCommitRequest {
+    pub target_lang: String,
+    pub pairs: Vec<(String, String)>,
+}
+
+pub async fn translate_commit(
+    State(state): State<AppState>,
+    Json(req): Json<TranslateCommitRequest>,
+) -> Response {
+    let cached = state
+        .translator
+        .commit_results(&req.target_lang, &req.pairs);
+    json_utf8_no_store(&serde_json::json!({
+        "ok": true,
+        "cached": cached,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct TranslateParseClients5Request {
+    pub raw_json: String,
+    pub expected_len: usize,
+}
+
+pub async fn translate_parse_clients5(Json(req): Json<TranslateParseClients5Request>) -> Response {
+    let parsed = engine::translator::parse_clients5_response(&req.raw_json, req.expected_len);
+    json_utf8_no_store(&serde_json::json!({
+        "ok": true,
+        "parsed": parsed,
+    }))
+}
+
+pub async fn translate_stats(State(state): State<AppState>) -> Response {
+    let stats = state.translator.stats();
+    json_utf8_no_store(&serde_json::json!({
+        "ok": true,
+        "entries": stats.entries,
+        "max_entries": stats.max_entries,
+        "hits": stats.hits,
+        "misses": stats.misses,
+    }))
+}
+
+pub async fn translate_clear(State(state): State<AppState>) -> Response {
+    state.translator.clear();
+    json_utf8_no_store(&serde_json::json!({ "ok": true }))
+}
+
+// ============================================================================
+// Rust Vault CSV Import/Export API
+// ============================================================================
+
+#[derive(Deserialize)]
+pub struct VaultCsvParseRequest {
+    pub text: String,
+}
+
+pub async fn vault_csv_parse(Json(req): Json<VaultCsvParseRequest>) -> Response {
+    let now = now_epoch_ms();
+    match engine::vault_csv::parse_chrome_passwords_csv(&req.text, now) {
+        Ok(items) => json_utf8_no_store(&serde_json::json!({
+            "ok": true,
+            "items": items,
+        })),
+        Err(msg) => json_utf8_status_no_store(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({
+                "ok": false,
+                "error": "invalid_csv",
+                "message": msg,
+            }),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CsvExportItemInput {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default, alias = "notes")]
+    pub note: String,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+impl From<CsvExportItemInput> for engine::vault_csv::CsvVaultItem {
+    fn from(v: CsvExportItemInput) -> Self {
+        Self {
+            id: v.id,
+            name: v.name,
+            url: v.url,
+            username: v.username,
+            password: v.password,
+            note: v.note,
+            created_at: v.created_at,
+            updated_at: v.updated_at,
+            deleted: v.deleted,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct VaultCsvExportRequest {
+    pub items: Vec<CsvExportItemInput>,
+}
+
+pub async fn vault_csv_export(Json(req): Json<VaultCsvExportRequest>) -> Response {
+    let items: Vec<engine::vault_csv::CsvVaultItem> =
+        req.items.into_iter().map(Into::into).collect();
+    let csv = engine::vault_csv::export_chrome_passwords_csv(&items);
+    json_utf8_no_store(&serde_json::json!({
+        "ok": true,
+        "csv": csv,
+    }))
+}
+
+// ============================================================================
+// Localhost-Only Rust E2E Vault Cryptography API
+// ============================================================================
+
+#[derive(Deserialize)]
+pub struct VaultCryptoDeriveRequest {
+    pub email: String,
+    pub master_password: String,
+}
+
+pub async fn vault_crypto_derive(
+    headers: HeaderMap,
+    Json(req): Json<VaultCryptoDeriveRequest>,
+) -> Response {
+    if let Err(resp) = require_loopback_host(&headers) {
+        return resp;
+    }
+    let email = req.email;
+    let master_password = req.master_password;
+    let derived = tokio::task::spawn_blocking(move || {
+        engine::vault_crypto::derive_keys(&email, &master_password)
+    })
+    .await;
+    match derived {
+        Ok(keys) => json_utf8_no_store(&serde_json::json!({
+            "ok": true,
+            "encryption_key_b64": keys.encryption_key_b64,
+            "auth_hash": keys.auth_hash,
+        })),
+        Err(e) => json_utf8_status_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &serde_json::json!({
+                "ok": false,
+                "error": "derive_error",
+                "message": format!("Ошибка вывода ключей: {e}"),
+            }),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct VaultCryptoEncryptRequest {
+    pub encryption_key_b64: String,
+    pub plaintext_json: String,
+}
+
+pub async fn vault_crypto_encrypt(
+    headers: HeaderMap,
+    Json(req): Json<VaultCryptoEncryptRequest>,
+) -> Response {
+    if let Err(resp) = require_loopback_host(&headers) {
+        return resp;
+    }
+    match engine::vault_crypto::encrypt_json(&req.encryption_key_b64, &req.plaintext_json) {
+        Ok(enc) => json_utf8_no_store(&serde_json::json!({
+            "ok": true,
+            "iv": enc.iv,
+            "ciphertext": enc.ciphertext,
+        })),
+        Err(msg) => json_utf8_status_no_store(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({
+                "ok": false,
+                "error": "encrypt_error",
+                "message": msg,
+            }),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct VaultCryptoDecryptRequest {
+    pub encryption_key_b64: String,
+    pub iv: String,
+    pub ciphertext: String,
+}
+
+pub async fn vault_crypto_decrypt(
+    headers: HeaderMap,
+    Json(req): Json<VaultCryptoDecryptRequest>,
+) -> Response {
+    if let Err(resp) = require_loopback_host(&headers) {
+        return resp;
+    }
+    match engine::vault_crypto::decrypt_json(&req.encryption_key_b64, &req.iv, &req.ciphertext) {
+        Ok(plaintext_json) => json_utf8_no_store(&serde_json::json!({
+            "ok": true,
+            "plaintext_json": plaintext_json,
+        })),
+        Err(msg) => json_utf8_status_no_store(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({
+                "ok": false,
+                "error": "decrypt_error",
+                "message": msg,
+            }),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct VaultCryptoMergeRequest {
+    pub local_json: String,
+    pub remote_json: String,
+}
+
+pub async fn vault_crypto_merge(
+    headers: HeaderMap,
+    Json(req): Json<VaultCryptoMergeRequest>,
+) -> Response {
+    if let Err(resp) = require_loopback_host(&headers) {
+        return resp;
+    }
+    match engine::vault_crypto::merge_vaults(&req.local_json, &req.remote_json) {
+        Ok(merged_json) => json_utf8_no_store(&serde_json::json!({
+            "ok": true,
+            "merged_json": merged_json,
+        })),
+        Err(msg) => json_utf8_status_no_store(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({
+                "ok": false,
+                "error": "merge_error",
+                "message": msg,
+            }),
+        ),
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_pw_len() -> usize {
+    18
+}
+
+#[derive(Deserialize)]
+pub struct VaultCryptoGenerateRequest {
+    #[serde(default = "default_pw_len")]
+    pub length: usize,
+    #[serde(default = "default_true")]
+    pub upper: bool,
+    #[serde(default = "default_true")]
+    pub lower: bool,
+    #[serde(default = "default_true")]
+    pub digits: bool,
+    #[serde(default = "default_true")]
+    pub symbols: bool,
+}
+
+pub async fn vault_crypto_generate(
+    headers: HeaderMap,
+    Json(req): Json<VaultCryptoGenerateRequest>,
+) -> Response {
+    if let Err(resp) = require_loopback_host(&headers) {
+        return resp;
+    }
+    let password = engine::vault_crypto::generate_password(
+        req.length,
+        req.upper,
+        req.lower,
+        req.digits,
+        req.symbols,
+    );
+    json_utf8_no_store(&serde_json::json!({
+        "ok": true,
+        "password": password,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct VaultCryptoStrengthRequest {
+    pub password: String,
+}
+
+pub async fn vault_crypto_strength(
+    headers: HeaderMap,
+    Json(req): Json<VaultCryptoStrengthRequest>,
+) -> Response {
+    if let Err(resp) = require_loopback_host(&headers) {
+        return resp;
+    }
+    let st = engine::vault_crypto::evaluate_strength(&req.password);
+    json_utf8_no_store(&serde_json::json!({
+        "ok": true,
+        "score": st.score,
+        "label": st.label,
+        "level": st.level,
+    }))
 }
 
 #[derive(Deserialize, Default)]

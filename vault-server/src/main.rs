@@ -90,11 +90,38 @@ pub fn build_router_with_governor(
         .parent()
         .unwrap_or_else(|| std::path::Path::new("data"))
         .to_path_buf();
+    let autoclean_path = if theme_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("theme.json"))
+        .unwrap_or(false)
+    {
+        data_dir.join("autoclean.json")
+    } else {
+        theme_path.with_extension("autoclean.json")
+    };
+    let autoclean = Arc::new(std::sync::Mutex::new(routes::AutoCleanRuntimeState::load(
+        autoclean_path,
+    )));
+    let autoclean_wake = Arc::new(Notify::new());
+    let translator = Arc::new(engine::translator::TranslateEngine::default());
     let tor = tor::TorManager::new(data_dir);
     let (cmd_tx, cmd_rx) = tokio::sync::watch::channel(routes::BrowserCommand::default());
-    build_router_full(db, theme_path, governor, governor_wake, tor, cmd_tx, cmd_rx)
+    build_router_full(
+        db,
+        theme_path,
+        governor,
+        governor_wake,
+        tor,
+        cmd_tx,
+        cmd_rx,
+        autoclean,
+        autoclean_wake,
+        translator,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_router_full(
     db: Database,
     theme_path: PathBuf,
@@ -103,6 +130,9 @@ pub fn build_router_full(
     tor: tor::TorManager,
     cmd_tx: tokio::sync::watch::Sender<routes::BrowserCommand>,
     cmd_rx: tokio::sync::watch::Receiver<routes::BrowserCommand>,
+    autoclean: Arc<std::sync::Mutex<routes::AutoCleanRuntimeState>>,
+    autoclean_wake: Arc<Notify>,
+    translator: Arc<engine::translator::TranslateEngine>,
 ) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -132,6 +162,9 @@ pub fn build_router_full(
         governor,
         governor_wake,
         tor,
+        autoclean,
+        autoclean_wake,
+        translator,
     };
 
     Router::new()
@@ -156,6 +189,8 @@ pub fn build_router_full(
             get(routes::get_custom_icon).post(routes::set_custom_icon),
         )
         .route("/api/system/icon/reset", post(routes::reset_custom_icon))
+        .route("/api/system/icon/presets", get(routes::get_icon_presets))
+        .route("/api/system/icon/preset", post(routes::set_icon_preset))
         .route("/api/system/default-browser", get(routes::default_browser_status))
         .route(
             "/api/system/default-browser/open",
@@ -165,6 +200,32 @@ pub fn build_router_full(
         .route("/api/engine/memory", get(routes::engine_memory))
         .route("/api/engine/purge", post(routes::engine_purge))
         .route("/api/engine/context", post(routes::engine_context))
+        .route(
+            "/api/engine/autoclean",
+            get(routes::get_autoclean).post(routes::set_autoclean),
+        )
+        .route("/api/translate/plan", post(routes::translate_plan))
+        .route("/api/translate/commit", post(routes::translate_commit))
+        .route(
+            "/api/translate/parse-clients5",
+            post(routes::translate_parse_clients5),
+        )
+        .route("/api/translate/stats", get(routes::translate_stats))
+        .route("/api/translate/clear", post(routes::translate_clear))
+        .route("/api/vault/csv/parse", post(routes::vault_csv_parse))
+        .route("/api/vault/csv/export", post(routes::vault_csv_export))
+        .route("/api/vault/crypto/derive", post(routes::vault_crypto_derive))
+        .route("/api/vault/crypto/encrypt", post(routes::vault_crypto_encrypt))
+        .route("/api/vault/crypto/decrypt", post(routes::vault_crypto_decrypt))
+        .route("/api/vault/crypto/merge", post(routes::vault_crypto_merge))
+        .route(
+            "/api/vault/crypto/generate",
+            post(routes::vault_crypto_generate),
+        )
+        .route(
+            "/api/vault/crypto/strength",
+            post(routes::vault_crypto_strength),
+        )
         .route("/api/auth/register", post(routes::register))
         .route("/api/auth/login", post(routes::login))
         .route("/api/auth/logout", post(routes::logout))
@@ -455,12 +516,19 @@ async fn async_main() {
         .unwrap_or_else(|| std::path::Path::new("data"))
         .to_path_buf();
     let theme_path = data_dir.join("theme.json");
+    let autoclean_path = data_dir.join("autoclean.json");
     let governor = engine::MemoryGovernor::new();
     let governor_wake = Arc::new(Notify::new());
+    let autoclean = Arc::new(std::sync::Mutex::new(routes::AutoCleanRuntimeState::load(
+        autoclean_path,
+    )));
+    let autoclean_wake = Arc::new(Notify::new());
+    let translator = Arc::new(engine::translator::TranslateEngine::default());
     let tor = tor::TorManager::new(data_dir);
     let tor_shutdown = tor.clone();
     let (cmd_tx, cmd_rx) = tokio::sync::watch::channel(routes::BrowserCommand::default());
     let gov_cmd_tx = cmd_tx.clone();
+    let autoclean_cmd_tx = cmd_tx.clone();
     let app = build_router_full(
         db,
         theme_path,
@@ -469,6 +537,9 @@ async fn async_main() {
         tor,
         cmd_tx,
         cmd_rx,
+        autoclean.clone(),
+        autoclean_wake.clone(),
+        translator,
     );
 
     if let Some(perf_log_path) = cfg.perf_log.clone() {
@@ -490,31 +561,17 @@ async fn async_main() {
     println!("[vault-server] LittleChrome Менеджер паролей запущен: http://{addr}");
     println!("[vault-server] База данных: {}", cfg.db_path.display());
 
-    // Немедленный мягкий самосброс после инициализации SQLite/роутера + периодический каждые 30с
-    // (удерживает vault-server.exe < 3 МБ Private WS даже в простое или при перетаскивании вкладок).
+    // Однократный мягкий самосброс после инициализации SQLite/роутера (t=0 и t=+500мс);
+    // дальнейший редкий контроль (> 8 МБ раз в 120с) выполняет MemoryGovernor без трэшинга.
     trim_db.shrink_memory();
     let _ = engine::trim_current_process_working_set();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let db_boot = trim_db.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            db_boot.shrink_memory();
+            trim_db.shrink_memory();
             let _ = engine::trim_current_process_working_set();
         })
         .await;
-
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            let db_tick = trim_db.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                db_tick.shrink_memory();
-                let _ = engine::trim_current_process_working_set();
-            })
-            .await;
-        }
     });
 
     // Адаптивный фоновый Rust-губернатор памяти Gecko (`littlechrome-engine`):
@@ -535,6 +592,56 @@ async fn async_main() {
                         cmd.action = "soft_gc".to_string();
                         cmd.arg.clear();
                     });
+                }
+            }
+        }
+    });
+
+    // Фоновый Rust-планировщик авто-очистки ОЗУ (0% ЦП в выключенном состоянии — спит на Notify).
+    tokio::spawn(async move {
+        loop {
+            let wait_ms: Option<u64> = {
+                let mut guard = match autoclean.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if !guard.config.enabled {
+                    None
+                } else {
+                    let now = routes::now_epoch_ms();
+                    if guard.next_run_ms == 0 {
+                        guard.next_run_ms = now
+                            .saturating_add(guard.config.interval_seconds.saturating_mul(1000));
+                    }
+                    Some(guard.next_run_ms.saturating_sub(now))
+                }
+            };
+
+            match wait_ms {
+                None => {
+                    autoclean_wake.notified().await;
+                }
+                Some(0) => {
+                    let mut guard = match autoclean.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if guard.config.enabled {
+                        let now = routes::now_epoch_ms();
+                        guard.next_run_ms = now
+                            .saturating_add(guard.config.interval_seconds.saturating_mul(1000));
+                        autoclean_cmd_tx.send_modify(|cmd| {
+                            cmd.seq = cmd.seq.saturating_add(1);
+                            cmd.action = "auto_clean".to_string();
+                            cmd.arg.clear();
+                        });
+                    }
+                }
+                Some(ms) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
+                        _ = autoclean_wake.notified() => {}
+                    }
                 }
             }
         }
@@ -898,5 +1005,497 @@ mod tests {
             .unwrap();
         let stop_json: serde_json::Value = serde_json::from_slice(&stop_bytes).unwrap();
         assert_eq!(stop_json["running"], false);
+    }
+
+    #[tokio::test]
+    async fn test_icon_presets_endpoint_returns_six_presets_and_png_data_urls() {
+        let db = Database::open_in_memory().unwrap();
+        let app = build_router(db, std::env::temp_dir().join("lc_test_icon_presets.json"));
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/system/icon/presets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json; charset=utf-8")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 512)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["ok"], true);
+        let presets = json["presets"].as_array().expect("presets array");
+        assert_eq!(presets.len(), 6);
+        assert_eq!(presets[0]["id"], "default");
+        assert_eq!(presets[0]["is_default"], true);
+        assert!(presets[0]["preview_data_url"].is_null());
+
+        for preset in &presets[1..] {
+            let url = preset["preview_data_url"]
+                .as_str()
+                .expect("non-default preset must have preview_data_url");
+            assert!(url.starts_with("data:image/png;base64,"));
+            let png_bytes = icon::decode_base64(url).expect("valid base64 PNG");
+            assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_autoclean_get_and_post_clamping_and_ru_formatting() {
+        let db = Database::open_in_memory().unwrap();
+        let unique = uuid::Uuid::new_v4();
+        let theme_path = std::env::temp_dir().join(format!("lc_test_autoclean_{unique}.json"));
+        let ac_path = theme_path.with_extension("autoclean.json");
+        let app = build_router(db, theme_path);
+
+        // Initial GET: disabled, default 600s -> "10 мин"
+        let get_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/engine/autoclean")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_bytes = axum::body::to_bytes(get_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let initial: serde_json::Value = serde_json::from_slice(&get_bytes).unwrap();
+        assert_eq!(initial["enabled"], false);
+        assert_eq!(initial["interval_seconds"], 600);
+        assert_eq!(initial["formatted_interval"], "10 мин");
+
+        // POST with below-min interval (2s -> clamped to 5s) + enabled=true
+        let post_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/engine/autoclean")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "enabled": true,
+                            "interval_seconds": 2,
+                            "last_summary": "Очищено 84 МБ"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), StatusCode::OK);
+        let post_bytes = axum::body::to_bytes(post_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let updated: serde_json::Value = serde_json::from_slice(&post_bytes).unwrap();
+        assert_eq!(updated["enabled"], true);
+        assert_eq!(updated["interval_seconds"], 5);
+        assert_eq!(updated["formatted_interval"], "5 сек");
+        assert_eq!(updated["last_summary"], "Очищено 84 МБ");
+        assert!(updated["next_run_ms"].as_u64().unwrap() > 0);
+        assert!(updated["remaining_secs"].as_u64().unwrap() >= 1);
+        assert!(!updated["formatted_remaining"].as_str().unwrap().is_empty());
+
+        // POST with above-max interval (999999s -> clamped to 86400s -> "24 ч")
+        let max_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/engine/autoclean")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "enabled": false,
+                            "interval_seconds": 999999
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(max_resp.status(), StatusCode::OK);
+        let max_bytes = axum::body::to_bytes(max_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let max_json: serde_json::Value = serde_json::from_slice(&max_bytes).unwrap();
+        assert_eq!(max_json["enabled"], false);
+        assert_eq!(max_json["interval_seconds"], 86400);
+        assert_eq!(max_json["formatted_interval"], "24 ч");
+        assert_eq!(max_json["next_run_ms"], 0);
+
+        let _ = std::fs::remove_file(ac_path);
+    }
+
+    #[tokio::test]
+    async fn test_translate_plan_commit_and_stats_flow() {
+        let db = Database::open_in_memory().unwrap();
+        let app = build_router(db, std::env::temp_dir().join("lc_test_translate.json"));
+
+        // 1. Plan on cold cache -> all misses, deduplicated "Hello" -> indices [0, 2]
+        let plan1_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/translate/plan")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "texts": ["Hello", "World", "Hello"],
+                            "target_lang": "ru"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan1_resp.status(), StatusCode::OK);
+        let plan1_bytes = axum::body::to_bytes(plan1_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let plan1: serde_json::Value = serde_json::from_slice(&plan1_bytes).unwrap();
+        assert_eq!(plan1["ok"], true);
+        assert_eq!(plan1["resolved"], serde_json::json!([null, null, null]));
+        assert_eq!(plan1["chunks"].as_array().unwrap().len(), 1);
+        assert_eq!(plan1["chunks"][0].as_array().unwrap().len(), 2);
+        assert_eq!(plan1["chunks"][0][0]["text"], "Hello");
+        assert_eq!(plan1["chunks"][0][0]["indices"], serde_json::json!([0, 2]));
+
+        // 2. Commit translated pairs
+        let commit_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/translate/commit")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "target_lang": "ru",
+                            "pairs": [["Hello", "Привет"], ["World", "Мир"]]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(commit_resp.status(), StatusCode::OK);
+        let commit_bytes = axum::body::to_bytes(commit_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let commit_json: serde_json::Value = serde_json::from_slice(&commit_bytes).unwrap();
+        assert_eq!(commit_json["ok"], true);
+        assert_eq!(commit_json["cached"], 2);
+
+        // 3. Re-plan same texts -> 100% cache hits, 0 chunks!
+        let plan2_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/translate/plan")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "texts": ["Hello", "World", "Hello"],
+                            "target_lang": "ru"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan2_resp.status(), StatusCode::OK);
+        let plan2_bytes = axum::body::to_bytes(plan2_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let plan2: serde_json::Value = serde_json::from_slice(&plan2_bytes).unwrap();
+        assert_eq!(
+            plan2["resolved"],
+            serde_json::json!(["Привет", "Мир", "Привет"])
+        );
+        assert_eq!(plan2["chunks"].as_array().unwrap().len(), 0);
+
+        // 4. Stats reflect entries, hits, misses
+        let stats_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/translate/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stats_resp.status(), StatusCode::OK);
+        let stats_bytes = axum::body::to_bytes(stats_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let stats: serde_json::Value = serde_json::from_slice(&stats_bytes).unwrap();
+        assert_eq!(stats["ok"], true);
+        assert_eq!(stats["entries"], 2);
+        assert_eq!(stats["max_entries"], 6000);
+        assert_eq!(stats["hits"], 3);
+        assert_eq!(stats["misses"], 3);
+
+        // 5. Clear resets entries
+        let clear_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/translate/clear")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_vault_csv_parse_and_export_roundtrip() {
+        let db = Database::open_in_memory().unwrap();
+        let app = build_router(db, std::env::temp_dir().join("lc_test_csv.json"));
+
+        let sample_csv = "name,url,username,password,note\r\n\
+            GitHub,https://github.com/login,alice,\"p@ss,with\"\"quotes\"\"\",\"Line 1\nLine 2\"\r\n";
+
+        let parse_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vault/csv/parse")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "text": sample_csv }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(parse_resp.status(), StatusCode::OK);
+        let parse_bytes = axum::body::to_bytes(parse_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&parse_bytes).unwrap();
+        assert_eq!(parsed["ok"], true);
+        let items = parsed["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["name"], "GitHub");
+        assert_eq!(items[0]["password"], "p@ss,with\"quotes\"");
+        assert_eq!(items[0]["note"], "Line 1\nLine 2");
+
+        // Export back to CSV
+        let export_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vault/csv/export")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "items": items }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(export_resp.status(), StatusCode::OK);
+        let export_bytes = axum::body::to_bytes(export_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let exported: serde_json::Value = serde_json::from_slice(&export_bytes).unwrap();
+        assert_eq!(exported["ok"], true);
+        let csv_out = exported["csv"].as_str().unwrap();
+        assert!(csv_out.starts_with("name,url,username,password,note\r\n"));
+        assert!(csv_out.contains("GitHub"));
+
+        // Invalid CSV returns 400 with Russian error message
+        let bad_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vault/csv/parse")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "text": "foo,bar\n1,2\n" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_vault_crypto_derive_encrypt_decrypt_roundtrip_and_loopback_guard() {
+        let db = Database::open_in_memory().unwrap();
+        let app = build_router(db, std::env::temp_dir().join("lc_test_crypto.json"));
+
+        // 1. Non-loopback Host must be rejected with 403 Forbidden
+        let forbidden_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vault/crypto/strength")
+                    .header("host", "evil.example.com:8765")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "password": "TestPassword123!" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden_resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Derive keys on loopback Host
+        let derive_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vault/crypto/derive")
+                    .header("host", "127.0.0.1:8765")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "Alice@LittleChrome.app",
+                            "master_password": "MasterPass#2026"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(derive_resp.status(), StatusCode::OK);
+        let derive_bytes = axum::body::to_bytes(derive_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let derived: serde_json::Value = serde_json::from_slice(&derive_bytes).unwrap();
+        assert_eq!(derived["ok"], true);
+        let key_b64 = derived["encryption_key_b64"].as_str().unwrap().to_string();
+        assert!(!key_b64.is_empty());
+        assert!(!derived["auth_hash"].as_str().unwrap().is_empty());
+
+        // 3. Encrypt plaintext vault JSON
+        let payload = r#"{"schema":1,"items":[{"id":"1","name":"Spotify"}],"neverSave":[]}"#;
+        let enc_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vault/crypto/encrypt")
+                    .header("host", "localhost:8765")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "encryption_key_b64": key_b64,
+                            "plaintext_json": payload
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enc_resp.status(), StatusCode::OK);
+        let enc_bytes = axum::body::to_bytes(enc_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let enc: serde_json::Value = serde_json::from_slice(&enc_bytes).unwrap();
+        assert_eq!(enc["ok"], true);
+        let iv = enc["iv"].as_str().unwrap().to_string();
+        let ciphertext = enc["ciphertext"].as_str().unwrap().to_string();
+
+        // 4. Decrypt back to exact plaintext
+        let dec_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vault/crypto/decrypt")
+                    .header("host", "[::1]:8765")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "encryption_key_b64": key_b64,
+                            "iv": iv,
+                            "ciphertext": ciphertext
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dec_resp.status(), StatusCode::OK);
+        let dec_bytes = axum::body::to_bytes(dec_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let dec: serde_json::Value = serde_json::from_slice(&dec_bytes).unwrap();
+        assert_eq!(dec["ok"], true);
+        assert_eq!(dec["plaintext_json"], payload);
+
+        // 5. Generate + Strength sanity check
+        let gen_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vault/crypto/generate")
+                    .header("host", "127.0.0.1:8765")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "length": 20,
+                            "upper": true,
+                            "lower": true,
+                            "digits": true,
+                            "symbols": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gen_resp.status(), StatusCode::OK);
+        let gen_bytes = axum::body::to_bytes(gen_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let gen_json: serde_json::Value = serde_json::from_slice(&gen_bytes).unwrap();
+        assert_eq!(gen_json["ok"], true);
+        assert_eq!(gen_json["password"].as_str().unwrap().len(), 20);
     }
 }

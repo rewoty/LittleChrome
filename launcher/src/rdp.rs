@@ -101,7 +101,7 @@ where
             Err(err) => {
                 if Instant::now() >= deadline {
                     return Err(format!(
-                        "Не удалось подключиться к Firefox RDP на порту {port} за {}с: {err}",
+                        "Не удалось подключиться к RDP движка LittleChrome на порту {port} за {}с: {err}",
                         timeout.as_secs()
                     ));
                 }
@@ -225,7 +225,7 @@ where
                         .and_then(|v| v.as_str())
                         .unwrap_or(err);
                     addon_result = Some(Err(format!(
-                        "Ошибка установки расширения в Firefox: {detail}"
+                        "Ошибка установки встроенного расширения LittleChrome: {detail}"
                     )));
                     continue;
                 }
@@ -323,7 +323,7 @@ where
         if from == Some("root") {
             if let Some(err) = msg.get("error").and_then(|v| v.as_str()) {
                 if addons_actor.is_none() && addon_result.is_none() {
-                    addon_result = Some(Err(format!("Firefox getRoot вернул ошибку: {err}")));
+                    addon_result = Some(Err(format!("getRoot движка LittleChrome вернул ошибку: {err}")));
                 } else if script_opt.is_some()
                     && proc_descriptor_actor.is_none()
                     && runtime_result.is_none()
@@ -340,7 +340,7 @@ where
     let runtime_status = match runtime_result {
         Some(res) => res,
         None => {
-            let err = Err("Не получен ответ evaluationResult от Firefox RDP".into());
+            let err = Err("Не получен ответ evaluationResult от RDP движка LittleChrome".into());
             if !runtime_notified {
                 on_runtime_ready(&err);
             }
@@ -383,7 +383,7 @@ where
     let addon_id = match addon_result {
         Some(Ok(id)) => id,
         Some(Err(e)) => return Err(e),
-        None => return Err("Не получен ответ installTemporaryAddon от Firefox RDP".into()),
+        None => return Err("Не получен ответ installTemporaryAddon от RDP движка LittleChrome".into()),
     };
 
     Ok(RdpSetupResult {

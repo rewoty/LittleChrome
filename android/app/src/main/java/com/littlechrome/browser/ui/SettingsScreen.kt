@@ -32,6 +32,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -57,8 +58,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.littlechrome.browser.BuildConfig
 import com.littlechrome.browser.engine.BrowserSettingsState
-import com.littlechrome.browser.engine.LittleChromeNative
 import com.littlechrome.browser.engine.MemorySnapshot
+import com.littlechrome.browser.engine.TorEngine
+import com.littlechrome.browser.engine.TorPhase
+import com.littlechrome.browser.engine.TorStatus
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
@@ -66,10 +69,13 @@ import kotlinx.coroutines.isActive
 fun SettingsScreen(
     settings: BrowserSettingsState,
     memory: MemorySnapshot,
+    torStatus: TorStatus,
     isCleaningMemory: Boolean,
     lastCleanSummary: String?,
     autoCleanNextAtMs: Long,
     onUpdateSettings: ((BrowserSettingsState) -> BrowserSettingsState) -> Unit,
+    onConnectTor: () -> Unit,
+    onDisconnectTor: () -> Unit,
     onCleanMemoryNow: () -> Unit,
     onClearAllData: (wipeLocalVault: Boolean) -> Unit,
     onOpenVault: () -> Unit = {},
@@ -124,7 +130,7 @@ fun SettingsScreen(
         ) {
             // 1. Memory Saver & Auto-Clean (with Broom icon + sec/min/hr intervals & live countdown)
             SettingsCard(
-                title = "Очистка памяти (Rust + Gecko Memory Saver)",
+                title = "Очистка памяти (LittleChrome Memory Saver)",
                 icon = LittleChromeIcons.Broom,
             ) {
                 Text(
@@ -167,7 +173,7 @@ fun SettingsScreen(
 
                 SettingSwitchRow(
                     title = "Автоматическая очистка памяти",
-                    subtitle = "Усыпляет фоновые вкладки, сбрасывает кэш Gecko и сжимает Rust/native heap",
+                    subtitle = "Усыпляет фоновые вкладки, сбрасывает кэш браузера и сжимает Rust/native heap",
                     checked = settings.autoCleanEnabled,
                     onCheckedChange = { enabled ->
                         onUpdateSettings { it.copy(autoCleanEnabled = enabled) }
@@ -439,15 +445,15 @@ fun SettingsScreen(
                 }
             }
 
-            // 3. Search Engines & Real Tor .onion Support
-            SettingsCard(title = "Поисковые системы и сеть Tor (.onion)") {
+            // 3. Search Engines & Built-in On-Demand Tor
+            SettingsCard(title = "Поисковые системы и сеть Tor") {
                 Text("Обычный режим", color = colors.onSurfaceVariant, fontSize = 12.sp)
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val normalEngines = listOf(
                         BrowserSettingsState.SEARCH_GOOGLE to "Google",
                         BrowserSettingsState.SEARCH_DUCKDUCKGO to "DuckDuckGo",
-                        BrowserSettingsState.SEARCH_TOR to "Tor (.onion)",
+                        BrowserSettingsState.SEARCH_TOR to "Tor",
                     )
                     for ((value, label) in normalEngines) {
                         FilterChip(
@@ -464,7 +470,7 @@ fun SettingsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val privateEngines = listOf(
                         BrowserSettingsState.SEARCH_DUCKDUCKGO to "DuckDuckGo",
-                        BrowserSettingsState.SEARCH_TOR to "Tor (.onion)",
+                        BrowserSettingsState.SEARCH_TOR to "Tor",
                     )
                     for ((value, label) in privateEngines) {
                         FilterChip(
@@ -475,51 +481,86 @@ fun SettingsScreen(
                     }
                 }
 
-                Spacer(Modifier.height(12.dp))
-                SettingSwitchRow(
-                    title = "Прокси Tor SOCKS5 для .onion сайтов",
-                    subtitle = "Включает прямое открытие *.onion и DuckDuckGo .onion через Orbot / локальный Tor (remote DNS включён)",
-                    checked = settings.torOnionProxyEnabled,
-                    onCheckedChange = { enabled ->
-                        onUpdateSettings { it.copy(torOnionProxyEnabled = enabled) }
-                    },
+                Spacer(Modifier.height(14.dp))
+                val torStatusText = when (torStatus.phase) {
+                    TorPhase.IDLE -> if (torStatus.available) {
+                        "Встроенный Tor готов к запуску по требованию (0 МБ ОЗУ в простое)"
+                    } else {
+                        "Встроенный Tor недоступен в этой сборке"
+                    }
+                    TorPhase.CONNECTING -> {
+                        val tr = torStatus.transport.takeIf { it.isNotBlank() }?.let {
+                            " · ${TorEngine.transportLabel(it)}"
+                        }.orEmpty()
+                        "Подключение: ${torStatus.bootstrapPct}%$tr"
+                    }
+                    TorPhase.CONNECTED -> {
+                        val tr = torStatus.transport.takeIf { it.isNotBlank() }?.let {
+                            " · ${TorEngine.transportLabel(it)}"
+                        }.orEmpty()
+                        "Подключён$tr (127.0.0.1:${torStatus.port})"
+                    }
+                    TorPhase.ERROR -> torStatus.message.ifBlank { "Не удалось подключиться к сети Tor" }
+                }
+                val torStatusColor = when (torStatus.phase) {
+                    TorPhase.CONNECTED -> Color(0xFFB37CE8)
+                    TorPhase.ERROR -> colors.error
+                    else -> colors.onSurface
+                }
+
+                Text(
+                    text = "Встроенная сеть Tor",
+                    color = colors.onSurface,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
                 )
-                if (settings.torOnionProxyEnabled) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = torStatusText,
+                    color = torStatusColor,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "В обычном режиме Tor полностью выключен (0 МБ ОЗУ, 0% ЦП) и запускается автоматически при поиске через Tor с обходом блокировок (obfs4 / Snowflake).",
+                    color = colors.onSurfaceVariant,
+                    fontSize = 12.sp,
+                )
+
+                if (torStatus.phase == TorPhase.CONNECTING) {
                     Spacer(Modifier.height(8.dp))
-                    var hostText by remember(settings.torProxyHost) { mutableStateOf(settings.torProxyHost) }
-                    var portText by remember(settings.torProxyPort) { mutableStateOf(settings.torProxyPort.toString()) }
-                    Row(
+                    LinearProgressIndicator(
+                        progress = { torStatus.bootstrapPct.coerceIn(5, 100) / 100f },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = Color(0xFF9C5EC2),
+                        trackColor = colors.surfaceVariant,
+                    )
+                }
+
+                Spacer(Modifier.height(10.dp))
+                if (torStatus.isActive) {
+                    OutlinedButton(
+                        onClick = onDisconnectTor,
+                        shape = RoundedCornerShape(18.dp),
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        OutlinedTextField(
-                            value = hostText,
-                            onValueChange = { hostText = it },
-                            label = { Text("Хост SOCKS5", fontSize = 11.sp) },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        OutlinedTextField(
-                            value = portText,
-                            onValueChange = { raw -> portText = raw.filter { it.isDigit() }.take(5) },
-                            label = { Text("Порт", fontSize = 11.sp) },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.width(96.dp),
-                        )
-                        Button(
-                            onClick = {
-                                val p = portText.toIntOrNull()?.coerceIn(1, 65535) ?: 9050
-                                onUpdateSettings {
-                                    it.copy(
-                                        torProxyHost = hostText.trim().ifEmpty { "127.0.0.1" },
-                                        torProxyPort = p,
-                                    )
-                                }
-                            },
-                            shape = RoundedCornerShape(14.dp),
-                        ) { Text("ОК") }
+                        Text("Отключить Tor")
+                    }
+                } else {
+                    Button(
+                        onClick = onConnectTor,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF7D4698),
+                            contentColor = Color.White,
+                        ),
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Подключить Tor")
                     }
                 }
             }
@@ -735,7 +776,7 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "Движок: Mozilla GeckoView 162 + ${LittleChromeNative.engineVersion()}\nБез ИИ-функций и телеметрии.",
+                    text = "Движок: LittleChrome Engine (Rust + WebRender)\nБез ИИ-функций и телеметрии.",
                     color = colors.onSurfaceVariant,
                     fontSize = 12.sp,
                 )

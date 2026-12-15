@@ -133,8 +133,66 @@ const VaultCsv = (() => {
     return [header, ...lines].join("\r\n");
   }
 
+  function isLoopbackOrigin() {
+    try {
+      const p = window.location && window.location.protocol;
+      const h = (window.location && window.location.hostname || "").toLowerCase();
+      return (
+        (p === "http:" || p === "https:") &&
+        (h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]")
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  async function parseChromePasswordsCsvAsync(text) {
+    if (isLoopbackOrigin()) {
+      try {
+        const resp = await fetch("/api/vault/csv/parse", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: String(text || "") }),
+        });
+        const data = await resp.json().catch(() => null);
+        if (resp.ok && data && data.ok && Array.isArray(data.items)) {
+          return data.items;
+        }
+        if (resp.status === 400 && data && data.message) {
+          throw new Error(data.message);
+        }
+      } catch (err) {
+        if (err && err.message && /колонки url/i.test(err.message)) {
+          throw err;
+        }
+      }
+    }
+    return parseChromePasswordsCsv(text);
+  }
+
+  async function exportChromePasswordsCsvAsync(items) {
+    if (isLoopbackOrigin()) {
+      try {
+        const resp = await fetch("/api/vault/csv/export", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ items: Array.isArray(items) ? items : [] }),
+        });
+        const data = await resp.json().catch(() => null);
+        if (resp.ok && data && data.ok && typeof data.csv === "string") {
+          return data.csv;
+        }
+      } catch {
+        // Fallback to sync JS exporter
+      }
+    }
+    return exportChromePasswordsCsv(items);
+  }
+
   return {
     parseChromePasswordsCsv,
     exportChromePasswordsCsv,
+    parseChromePasswordsCsvAsync,
+    exportChromePasswordsCsvAsync,
   };
 })();

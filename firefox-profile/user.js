@@ -294,7 +294,7 @@ user_pref("gfx.webrender.low-memory", true);
 user_pref("gfx.webrender.max-shared-surface-size", 1024);
 user_pref("gfx.webrender.program-binary-disk", true);
 user_pref("gfx.webrender.max-partial-present-rects", 4);
-user_pref("gfx.content.skia-font-cache-size", 6);
+user_pref("gfx.content.skia-font-cache-size", 4);
 user_pref("layout.throttled_frame_rate", 1);
 user_pref("browser.cache.disk.smart_size.enabled", false);
 user_pref("browser.cache.disk.capacity", 65536);
@@ -322,17 +322,20 @@ user_pref("javascript.options.mem.gc_high_frequency_heap_growth_min", 108);
 user_pref("javascript.options.mem.gc_low_frequency_heap_growth", 108);
 user_pref("javascript.options.mem.high_water_mark", 12);
 user_pref("javascript.options.mem.gc_allocation_threshold_mb", 8);
+user_pref("javascript.options.mem.gc_dynamic_heap_growth", false);
+user_pref("javascript.options.mem.gc_malloc_threshold_base_mb", 16);
 user_pref("javascript.options.mem.gc_min_empty_chunk_count", 0);
 user_pref("javascript.options.mem.gc_max_empty_chunk_count", 1);
 user_pref("javascript.options.mem.nursery.max_kb", 1024);
 user_pref("javascript.options.mem.gc_incremental_slice_ms", 4);
 user_pref("javascript.options.compact_on_user_inactive", true);
-user_pref("javascript.options.compact_on_user_inactive_delay", 12000);
+user_pref("javascript.options.compact_on_user_inactive_delay", 15000);
 user_pref("javascript.options.blinterp.threshold", 10);
-user_pref("javascript.options.baselinejit.threshold", 20);
-user_pref("javascript.options.ion.threshold", 1500);
+user_pref("javascript.options.baselinejit.threshold", 1000);
+user_pref("javascript.options.ion.threshold", 2500);
 user_pref("javascript.options.wasm_optimizingjit", true);
 user_pref("javascript.options.discardSystemSource", true);
+user_pref("memory.ghost_window_timeout_seconds", 30);
 
 // Мягкое замедление фоновых таймеров (сохраняет лёгкие TCP/WebSocket соединения и снижает CPU в Spotify)
 user_pref("dom.min_background_timeout_value", 10000);
@@ -406,10 +409,8 @@ user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("media.eme.enabled", true);
 user_pref("media.gmp-widevinecdm.enabled", true);
 user_pref("media.gmp-widevinecdm.visible", true);
-// Разрешаем маршрутизацию .onion-доменов через Tor SOCKS5 (remote DNS) и прямой ввод *.onion в адресной строке
-user_pref("network.dns.blockDotOnion", false);
+// Удалённый DNS через SOCKS5 при использовании Tor
 user_pref("network.proxy.socks_remote_dns", true);
-user_pref("browser.fixup.domainsuffixwhitelist.onion", true);
 
 // Настройки встроенного Memory Saver LittleChrome (автоусыпление неактивных вкладок через 2 мин)
 user_pref("littlechrome.memorySaver.enabled", true);
@@ -426,6 +427,11 @@ user_pref("browser.search.separatePrivateDefault.ui.enabled", true);
 // Список провайдеров DNS-over-HTTPS для нативных настроек Firefox (Cloudflare, Google, OpenDNS — без NextDNS)
 user_pref("doh-rollout.provider-list", "[{\"id\":\"cloudflare\",\"uri\":\"https://mozilla.cloudflare-dns.com/dns-query\",\"UIName\":\"Cloudflare (1.1.1.1)\",\"http3First\":true,\"autoDefault\":true,\"canonicalName\":\"\"},{\"id\":\"google\",\"uri\":\"https://dns.google/dns-query\",\"UIName\":\"Google (8.8.8.8)\",\"http3First\":true,\"autoDefault\":false,\"canonicalName\":\"\"},{\"id\":\"opendns\",\"uri\":\"https://doh.opendns.com/dns-query\",\"UIName\":\"OpenDNS (208.67.222.222)\",\"http3First\":false,\"autoDefault\":false,\"canonicalName\":\"\"}]");
 user_pref("network.trr.default_provider_uri", "https://mozilla.cloudflare-dns.com/dns-query");
+// Принудительно включаем режим «Только HTTPS» во всех окнах (обычных и приватных)
+user_pref("dom.security.https_only_mode", true);
+user_pref("dom.security.https_only_mode_pbm", true);
+user_pref("dom.security.https_only_mode_ever_enabled", true);
+user_pref("dom.security.https_only_mode_ever_enabled_pbm", true);
 
 // --- 12. Отключение фоновых +30с задач обновлений / порталов / SafeBrowsing (Widevine DRM media.eme/gmp не затронуты) ---
 user_pref("extensions.update.enabled", false);
@@ -434,6 +440,10 @@ user_pref("extensions.systemAddon.update.enabled", false);
 user_pref("extensions.systemAddon.update.url", "");
 user_pref("app.update.auto", false);
 user_pref("app.update.checkInstallTime", false);
+// Обновления без службы Windows Maintenance Service (pending вместо pending-service — ноль UAC!)
+user_pref("app.update.service.enabled", false);
+user_pref("app.update.staging.enabled", true);
+user_pref("app.feedback.baseURL", "");
 user_pref("browser.search.update", false);
 user_pref("network.captive-portal-service.enabled", false);
 user_pref("captivedetect.canonicalURL", "");
@@ -462,3 +472,37 @@ user_pref("browser.search.serpEventTelemetry.enabled", false);
 user_pref("browser.search.serpEventTelemetryCategorization.enabled", false);
 user_pref("browser.newtabpage.activity-stream.discoverystream.enabled", false);
 user_pref("toolkit.telemetry.server", "data:,");
+
+// --- 13. Подавление +30с / +60с фоновых задач свежего профиля (Widevine DRM, DoH, Поиск и обновления приложения сохранены!) ---
+user_pref("services.settings.server", "");
+user_pref("services.settings.poll_interval", 86400);
+user_pref("security.remote_settings.onecrl.enabled", false);
+user_pref("browser.topsites.contile.enabled", false);
+user_pref("browser.topsites.useRemoteSetting", false);
+user_pref("browser.newtabpage.activity-stream.default.sites", "");
+user_pref("browser.newtabpage.activity-stream.feeds.favicon", false);
+user_pref("browser.newtabpage.activity-stream.feeds.places", false);
+user_pref("browser.newtabpage.activity-stream.feeds.systemtick", false);
+user_pref("browser.newtabpage.activity-stream.asrouter.useRemoteL10n", false);
+user_pref("browser.newtabpage.activity-stream.improvesearch.topSiteSearchShortcuts", false);
+user_pref("doh-rollout.disable-heuristics", true);
+user_pref("media.gmp-gmpopenh264.enabled", false);
+user_pref("media.gmp-gmpopenh264.autoupdate", false);
+user_pref("browser.laterrun.enabled", false);
+user_pref("browser.shell.didSkipDefaultBrowserCheckOnFirstRun", true);
+user_pref("datareporting.policy.firstRunURL", "");
+user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+user_pref("toolkit.telemetry.ecosystemtelemetry.enabled", false);
+user_pref("toolkit.telemetry.hybridContent.enabled", false);
+user_pref("network.trr.confirmation_telemetry_enabled", false);
+user_pref("extensions.getAddons.showPane", false);
+user_pref("extensions.webservice.discoverURL", "");
+user_pref("extensions.update.background.url", "");
+// Устранение +31..35с всплеска UpdateTimerManager (Widevine DRM media.gmp-widevinecdm.* не затронут!)
+user_pref("app.update.timerFirstInterval", 600000);
+user_pref("app.update.timerMinimumDelay", 300);
+user_pref("app.update.background.scheduling.enabled", false);
+user_pref("app.update.bits.enabled", false);
+user_pref("extensions.quarantinedDomains.enabled", false);
+user_pref("extensions.getAddons.discovery.api_url", "");
+user_pref("browser.safebrowsing.downloads.remote.url", "");

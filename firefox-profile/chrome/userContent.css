@@ -180,6 +180,15 @@
     display: none !important;
   }
 
+  /* Defense-in-depth: скрыть баннер корпоративных политик («Браузером управляет ваша организация») */
+  #policies-container,
+  #policies-container-content,
+  .policies-container,
+  nav-notice[data-l10n-id="managed-notice-nav"],
+  [data-l10n-id*="managed-notice"] {
+    display: none !important;
+  }
+
   /* В настройках «Поиск» для режима инкогнито оставляем ТОЛЬКО DuckDuckGo и Tor */
   #defaultPrivateEngine moz-option:not([label="DuckDuckGo"]):not([label="Tor"]),
   #defaultPrivateEngine option:not([label="DuckDuckGo"]):not([label="Tor"]) {

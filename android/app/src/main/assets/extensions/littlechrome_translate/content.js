@@ -5,6 +5,34 @@
   if (window.__lcTranslatorLoaded) return;
   window.__lcTranslatorLoaded = true;
 
+  function isPdfDocument() {
+    try {
+      if (document.contentType === "application/pdf") return true;
+      if (document.querySelector("#viewer.pdfViewer, #viewerContainer")) return true;
+      if (typeof location !== "undefined" && /\.pdf(?:$|[?#])/i.test(location.pathname || "")) {
+        if (document.querySelector("embed[type='application/pdf'], #outerContainer")) return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function injectPdfScrollFix() {
+    try {
+      if (document.getElementById("lc-pdf-scroll-fix")) return;
+      const style = document.createElement("style");
+      style.id = "lc-pdf-scroll-fix";
+      style.textContent =
+        "#viewerContainer, #viewer, .pdfViewer, .page { overflow-anchor: none !important; }";
+      const target = document.head || document.documentElement;
+      if (target) target.appendChild(style);
+    } catch (_) {}
+  }
+
+  if (isPdfDocument()) {
+    injectPdfScrollFix();
+    return;
+  }
+
   const SKIP_TAGS = new Set([
     "SCRIPT", "STYLE", "NOSCRIPT", "CODE", "PRE", "KBD", "SAMP", "VAR",
     "TEXTAREA", "SVG", "MATH", "CANVAS", "IFRAME", "OBJECT", "EMBED", "TEMPLATE",
@@ -382,6 +410,10 @@
   }
 
   async function runTranslate(targetLang, force) {
+    if (isPdfDocument()) {
+      injectPdfScrollFix();
+      return "skip";
+    }
     activeLang = targetLang || "ru";
     if (!force) {
       const check = checkNeedsTranslation(activeLang);

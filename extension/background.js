@@ -148,6 +148,10 @@ async function pullVault() {
     if (!res.ok) {
       throw new Error(res.data.message || "Ошибка загрузки с сервера");
     }
+    if (state.lastSyncAt > 0 && res.data.version === state.version) {
+      state.lastSyncAt = Date.now();
+      return state.vault;
+    }
     const decrypted = await VaultCrypto.decryptVault(
       state.encryptionKey,
       res.data.iv,
@@ -236,7 +240,11 @@ async function handleLogin({ email, password, serverUrl, isRegister }) {
   }
 
   try {
-    const { encryptionKey, authHash } = await VaultCrypto.deriveKeys(normEmail, password);
+    const { encryptionKey, authHash } = await VaultCrypto.deriveKeys(
+      normEmail,
+      password,
+      state.serverUrl
+    );
 
     if (isRegister) {
       if (password.length < 8) {
@@ -482,6 +490,8 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     case "LOCK":
       return (async () => {
         state.encryptionKey = null;
+        state.version = 0;
+        state.lastSyncAt = 0;
         state.vault = { schema: 1, items: [], neverSave: [] };
         stopVaultSyncInterval();
         await clearPersistedLocalSession();
@@ -496,6 +506,8 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         }
         state.token = null;
         state.encryptionKey = null;
+        state.version = 0;
+        state.lastSyncAt = 0;
         state.vault = { schema: 1, items: [], neverSave: [] };
         stopVaultSyncInterval();
         await clearPersistedLocalSession();
@@ -729,29 +741,78 @@ async function fetchTranslateChunk(chunk, tl) {
 
 async function translateBatchFast(texts, targetLang) {
   const tl = targetLang || "ru";
-  const result = new Array(texts.length).fill(null);
-  const miss = [];
-  for (let i = 0; i < texts.length; i++) {
-    const hit = tCacheGet(`${tl}|${texts[i]}`);
-    if (hit !== undefined) result[i] = hit;
-    else miss.push({ idx: i, text: texts[i] });
-  }
-  if (!miss.length) return result;
+  let result = null;
+  let chunks = null;
+  let usedRustPlan = false;
 
-  // POST не ограничен длиной GET-URL (нет HTTP 414) — пакуем до 25 сегментов / 2400 символов
-  const chunks = [];
-  let cur = [], curLen = 0;
-  for (const item of miss) {
-    if (cur.length >= 25 || (cur.length > 0 && curLen + item.text.length > 2400)) {
-      chunks.push(cur);
-      cur = [];
-      curLen = 0;
+  if (state.serverUrl) {
+    try {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 1500) : null;
+      try {
+        const resp = await fetch(`${state.serverUrl}/api/translate/plan`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            texts,
+            target_lang: tl,
+            max_items: 25,
+            max_chars: 2400,
+          }),
+          signal: controller ? controller.signal : undefined,
+        });
+        if (resp.ok) {
+          const data = await resp.json().catch(() => null);
+          if (data && data.ok && Array.isArray(data.resolved) && Array.isArray(data.chunks)) {
+            result = data.resolved;
+            chunks = data.chunks;
+            usedRustPlan = true;
+          }
+        }
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    } catch {
+      // Transparent fallback to local JS LRU cache
     }
-    cur.push(item);
-    curLen += item.text.length;
   }
-  if (cur.length) chunks.push(cur);
 
+  if (!usedRustPlan) {
+    result = new Array(texts.length).fill(null);
+    const miss = [];
+    const missByText = new Map();
+    for (let i = 0; i < texts.length; i++) {
+      const hit = tCacheGet(`${tl}|${texts[i]}`);
+      if (hit !== undefined) {
+        result[i] = hit;
+      } else if (missByText.has(texts[i])) {
+        missByText.get(texts[i]).indices.push(i);
+      } else {
+        const entry = { indices: [i], text: texts[i] };
+        missByText.set(texts[i], entry);
+        miss.push(entry);
+      }
+    }
+    if (!miss.length) return result;
+
+    // POST не ограничен длиной GET-URL (нет HTTP 414) — пакуем до 25 сегментов / 2400 символов
+    chunks = [];
+    let cur = [], curLen = 0;
+    for (const item of miss) {
+      if (cur.length >= 25 || (cur.length > 0 && curLen + item.text.length > 2400)) {
+        chunks.push(cur);
+        cur = [];
+        curLen = 0;
+      }
+      cur.push(item);
+      curLen += item.text.length;
+    }
+    if (cur.length) chunks.push(cur);
+  }
+
+  if (!chunks || !chunks.length) return result;
+
+  const newlyTranslated = [];
   let cursor = 0;
   async function worker() {
     while (cursor < chunks.length) {
@@ -775,8 +836,15 @@ async function translateBatchFast(texts, targetLang) {
         for (let j = 0; j < chunk.length; j++) {
           const tr = parsed[j];
           if (typeof tr === "string" && tr.length > 0) {
-            result[chunk[j].idx] = tr;
-            tCacheSet(`${tl}|${chunk[j].text}`, tr);
+            const item = chunk[j];
+            const indices = Array.isArray(item.indices) ? item.indices : [item.idx];
+            for (const idx of indices) {
+              if (idx >= 0 && idx < result.length) {
+                result[idx] = tr;
+              }
+            }
+            tCacheSet(`${tl}|${item.text}`, tr);
+            newlyTranslated.push([item.text, tr]);
           }
         }
       }
@@ -785,22 +853,45 @@ async function translateBatchFast(texts, targetLang) {
 
   const lanes = Math.min(4, chunks.length);
   await Promise.all(Array.from({ length: lanes }, () => worker()));
+
+  if (usedRustPlan && newlyTranslated.length > 0 && state.serverUrl) {
+    await fetch(`${state.serverUrl}/api/translate/commit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target_lang: tl,
+        pairs: newlyTranslated,
+      }),
+    }).catch(() => {});
+  }
+
   return result;
 }
 
-// Фоновая синхронизация каждые 30 секунд работает ТОЛЬКО пока хранилище разблокировано
+function isLocalVaultServerUrl(url) {
+  try {
+    const h = new URL(url || DEFAULT_SERVER_URL).hostname.toLowerCase();
+    return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+  } catch {
+    return /127\.0\.0\.1|localhost/i.test(String(url || ""));
+  }
+}
+
+// Фоновая синхронизация работает ТОЛЬКО пока хранилище разблокировано
+// (120с для локального сервера, 60с для удалённого)
 let vaultSyncTimer = null;
 
 function startVaultSyncInterval() {
   if (vaultSyncTimer !== null) return;
   if (!state.encryptionKey || !state.token) return;
+  const intervalMs = isLocalVaultServerUrl(state.serverUrl) ? 120000 : 60000;
   vaultSyncTimer = setInterval(() => {
     if (!state.encryptionKey || !state.token) {
       stopVaultSyncInterval();
       return;
     }
     pullVault().catch(() => {});
-  }, 30000);
+  }, intervalMs);
 }
 
 function stopVaultSyncInterval() {
@@ -850,13 +941,53 @@ initStorage();
 startCommandSyncLoop();
 LiteBlocker.init();
 
-// ==================== ПОДДЕРЖКА .ONION САЙТОВ ЧЕРЕЗ TOR SOCKS5 (proxyDNS: true) ====================
+// ==================== МАРШРУТИЗАЦИЯ ВКЛАДОК ПОИСКА TOR ЧЕРЕЗ TOR SOCKS5 (proxyDNS: true) ====================
 const torProxyState = {
   port: 9150,
   ready: false,
   lastCheckAt: 0,
   ensurePromise: null,
 };
+
+const torTabIds = new Set();
+let torAutoStopTimer = null;
+
+function isLocalhostHost(host) {
+  return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+}
+
+function isNonTorInternalUrl(url) {
+  if (!url || typeof url !== "string") return false;
+  const lower = url.toLowerCase();
+  return (
+    lower.startsWith("about:home") ||
+    lower.startsWith("about:newtab") ||
+    lower.startsWith("about:preferences") ||
+    lower.startsWith("about:settings")
+  );
+}
+
+function cancelTorAutoStop() {
+  if (torAutoStopTimer != null) {
+    clearTimeout(torAutoStopTimer);
+    torAutoStopTimer = null;
+  }
+}
+
+function scheduleTorAutoStopIfIdle() {
+  cancelTorAutoStop();
+  if (torTabIds.size > 0) return;
+  torAutoStopTimer = setTimeout(() => {
+    torAutoStopTimer = null;
+    if (torTabIds.size > 0) return;
+    torProxyState.ready = false;
+    torProxyState.lastCheckAt = 0;
+    fetch(`${state.serverUrl}/api/system/tor/stop`, {
+      method: "POST",
+      cache: "no-store",
+    }).catch(() => {});
+  }, 15000);
+}
 
 async function ensureTorSocksReady() {
   const now = Date.now();
@@ -880,9 +1011,9 @@ async function ensureTorSocksReady() {
           torProxyState.lastCheckAt = Date.now();
           return torProxyState.port;
         }
-        // Если Tor только стартует — ждём до 22с готовности цепочки Tor, чтобы .onion открылся с первой попытки
+        // Ждём до 60с готовности цепочки Tor (включая автопереход direct -> obfs4 -> snowflake)
         if (st && st.running) {
-          for (let i = 0; i < 44; i++) {
+          for (let i = 0; i < 120; i++) {
             await new Promise((r) => setTimeout(r, 500));
             const pr = await fetch(`${state.serverUrl}/api/system/tor/status`, { cache: "no-store" });
             if (pr.ok) {
@@ -899,12 +1030,47 @@ async function ensureTorSocksReady() {
         }
       }
     } catch {}
+    torProxyState.ready = false;
     torProxyState.lastCheckAt = Date.now();
-    return torProxyState.port;
+    return null;
   })().finally(() => {
     torProxyState.ensurePromise = null;
   });
   return torProxyState.ensurePromise;
+}
+
+if (typeof browser !== "undefined" && browser.tabs) {
+  if (browser.tabs.onCreated) {
+    browser.tabs.onCreated.addListener((tab) => {
+      if (
+        tab &&
+        tab.id != null &&
+        tab.openerTabId != null &&
+        torTabIds.has(tab.openerTabId) &&
+        !isNonTorInternalUrl(tab.url)
+      ) {
+        torTabIds.add(tab.id);
+        cancelTorAutoStop();
+      }
+    });
+  }
+  if (browser.tabs.onRemoved) {
+    browser.tabs.onRemoved.addListener((tabId) => {
+      if (torTabIds.delete(tabId)) {
+        scheduleTorAutoStopIfIdle();
+      }
+    });
+  }
+  if (browser.tabs.onUpdated) {
+    browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
+      if (changeInfo && typeof changeInfo.url === "string" && torTabIds.has(tabId)) {
+        if (isNonTorInternalUrl(changeInfo.url)) {
+          torTabIds.delete(tabId);
+          scheduleTorAutoStopIfIdle();
+        }
+      }
+    });
+  }
 }
 
 if (typeof browser !== "undefined" && browser.proxy && browser.proxy.onRequest) {
@@ -912,14 +1078,53 @@ if (typeof browser !== "undefined" && browser.proxy && browser.proxy.onRequest) 
     async (requestInfo) => {
       try {
         const u = new URL(requestInfo.url);
-        if (u.hostname && u.hostname.toLowerCase().endsWith(".onion")) {
+        const host = (u.hostname || "").toLowerCase();
+        const tabId = typeof requestInfo.tabId === "number" ? requestInfo.tabId : -1;
+
+        if (isLocalhostHost(host)) {
+          if (tabId >= 0) {
+            if (u.pathname === "/tor" || u.pathname.startsWith("/tor/")) {
+              torTabIds.add(tabId);
+              cancelTorAutoStop();
+            } else if (
+              u.pathname === "/api/system/tor/stop" ||
+              (u.pathname === "/api/system/tor/status" && u.searchParams.get("direct") === "1")
+            ) {
+              torTabIds.delete(tabId);
+              if (u.pathname === "/api/system/tor/stop") {
+                torProxyState.ready = false;
+                torProxyState.lastCheckAt = 0;
+              }
+              scheduleTorAutoStopIfIdle();
+            }
+          }
+          return { type: "direct" };
+        }
+
+        const isOnion = host.endsWith(".onion");
+        const isTorTab = tabId >= 0 && torTabIds.has(tabId);
+        if (isTorTab || isOnion) {
+          if (tabId >= 0 && isOnion) {
+            torTabIds.add(tabId);
+            cancelTorAutoStop();
+          }
           const port = await ensureTorSocksReady();
-          return {
-            type: "socks",
-            host: "127.0.0.1",
-            port,
-            proxyDNS: true,
-          };
+          if (port) {
+            return {
+              type: "socks",
+              host: "127.0.0.1",
+              port,
+              proxyDNS: true,
+            };
+          }
+          if (isOnion) {
+            return {
+              type: "socks",
+              host: "127.0.0.1",
+              port: torProxyState.port,
+              proxyDNS: true,
+            };
+          }
         }
       } catch {}
       return { type: "direct" };

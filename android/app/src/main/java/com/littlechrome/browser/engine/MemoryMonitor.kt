@@ -5,6 +5,8 @@ import android.app.Application
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.os.Debug
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -14,6 +16,8 @@ import org.mozilla.geckoview.GeckoPreferenceController
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.StorageController
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 data class MemorySnapshot(
     val totalPssMb: Int,
@@ -39,9 +43,6 @@ class MemoryMonitor(private val context: Context) {
      */
     fun ensureGeckoConfigFile(settings: BrowserSettingsState = BrowserSettingsState()): File {
         val dns = BrowserSettingsState.resolveDns(settings.dnsProvider, settings.customDohUri)
-        val proxyType = if (settings.torOnionProxyEnabled) 1 else 0
-        val proxyHost = settings.torProxyHost.replace("\"", "").trim().ifEmpty { "127.0.0.1" }
-        val proxyPort = settings.torProxyPort.coerceIn(1, 65535)
         val cfgFile = File(context.filesDir, "littlechrome-gecko.yaml")
         val yaml = """
             prefs:
@@ -59,20 +60,20 @@ class MemoryMonitor(private val context: Context) {
               browser.cache.offline.enable: false
               browser.tabs.remote.tabCacheSize: 0
               browser.sessionstore.max_tabs_undo: 0
-              image.mem.surfacecache.max_size_kb: 10240
+              image.mem.surfacecache.max_size_kb: 24576
               image.mem.surfacecache.min_expiration_ms: 15000
               image.mem.surfacecache.discard_factor: 2
-              image.mem.max_decoded_image_kb: 16384
+              image.mem.max_decoded_image_kb: 24576
               image.mem.discardable: true
               image.mem.animated.discardable: true
               image.mem.decode_bytes_at_a_time: 262144
               image.mem.shared.unmap.min_expiration_ms: 8000
               image.mem.shared.unmap.force-enabled: true
               gfx.webrender.precache-shaders: false
-              gfx.webrender.max-shared-surface-size: 2048
-              gfx.webrender.max-partial-present-rects: 1
-              gfx.canvas.accelerated.cache-items: 512
-              gfx.canvas.accelerated.cache-size: 4
+              gfx.webrender.max-shared-surface-size: 4096
+              gfx.webrender.max-partial-present-rects: 4
+              gfx.canvas.accelerated.cache-items: 1024
+              gfx.canvas.accelerated.cache-size: 24
               gfx.content.skia-font-cache-size: 2
               javascript.options.mem.gc_compacting: true
               javascript.options.mem.gc_per_zone: true
@@ -105,6 +106,10 @@ class MemoryMonitor(private val context: Context) {
               reader.parse-on-load.enabled: false
               browser.places.interactions.enabled: false
               layout.css.visited_links_enabled: false
+              # Prevent GeckoView + PDF.js CSS Scroll Anchoring auto-scroll loop during pinch-zoom (covers https/file/content/blob PDFs)
+              layout.css.scroll-anchoring.enabled: false
+              pdfjs.enableAltText: false
+              pdfjs.enableAltTextForEnglish: false
               dom.ipc.processCount: 1
               dom.ipc.processCount.webIsolated: 1
               dom.ipc.processCount.webLargeAllocation: 1
@@ -132,18 +137,17 @@ class MemoryMonitor(private val context: Context) {
               network.trr.uri: "${dns.dohUri}"
               network.trr.custom_uri: "${if (settings.dnsProvider == BrowserSettingsState.DNS_CUSTOM) dns.dohUri else " "}"
               network.trr.bootstrapAddr: "${dns.bootstrapAddr}"
-              # Tor .onion support (remote DNS over SOCKS5 when Tor/Orbot proxy enabled)
-              network.dns.blockDotOnion: false
+              # On-demand built-in Tor SOCKS5 proxy (strictly disabled at startup: type = 0)
               network.proxy.socks_remote_dns: true
-              browser.fixup.domainsuffixwhitelist.onion: true
-              network.proxy.type: $proxyType
-              network.proxy.socks: "$proxyHost"
-              network.proxy.socks_port: $proxyPort
+              network.proxy.type: 0
+              network.proxy.socks: "127.0.0.1"
+              network.proxy.socks_port: 9150
               network.proxy.socks_version: 5
-              # Privacy parity with Windows
-              dom.security.https_only_mode: ${settings.httpsOnlyMode}
-              dom.security.https_only_mode_pbm: ${settings.httpsOnlyMode}
-              dom.security.https_only_mode_ever_enabled: ${settings.httpsOnlyMode}
+              # Privacy parity with Windows — forcibly enforce HTTPS-Only in ALL windows (normal + private)
+              dom.security.https_only_mode: true
+              dom.security.https_only_mode_pbm: true
+              dom.security.https_only_mode_ever_enabled: true
+              dom.security.https_only_mode_ever_enabled_pbm: true
               privacy.donottrackheader.enabled: ${settings.doNotTrackEnabled}
               # Zero AI, zero local 80MB WASM translator bloat, 100% zero telemetry (Glean, Usage Ping, DAP, PPA, Crash Reports, Studies)
               browser.translations.enable: false
@@ -199,16 +203,13 @@ class MemoryMonitor(private val context: Context) {
     }
 
     /**
-     * Applies DNS-over-HTTPS, Tor .onion SOCKS5 proxy, HTTPS-Only & Do Not Track live
+     * Applies DNS-over-HTTPS, HTTPS-Only & Do Not Track live
      * to the running GeckoRuntime AND updates `littlechrome-gecko.yaml`.
      */
     @OptIn(ExperimentalGeckoViewApi::class)
     fun applyNetworkAndPrivacyRuntime(settings: BrowserSettingsState) {
         ensureGeckoConfigFile(settings)
         val dns = BrowserSettingsState.resolveDns(settings.dnsProvider, settings.customDohUri)
-        val proxyType = if (settings.torOnionProxyEnabled) 1 else 0
-        val proxyHost = settings.torProxyHost.trim().ifEmpty { "127.0.0.1" }
-        val proxyPort = settings.torProxyPort.coerceIn(1, 65535)
         runCatching {
             val branch = GeckoPreferenceController.PREF_BRANCH_USER
             GeckoPreferenceController.setGeckoPrefs(
@@ -221,19 +222,63 @@ class MemoryMonitor(private val context: Context) {
                         branch,
                     ),
                     GeckoPreferenceController.SetGeckoPreference.setStringPref("network.trr.bootstrapAddr", dns.bootstrapAddr, branch),
-                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("network.dns.blockDotOnion", false, branch),
                     GeckoPreferenceController.SetGeckoPreference.setBoolPref("network.proxy.socks_remote_dns", true, branch),
-                    GeckoPreferenceController.SetGeckoPreference.setIntPref("network.proxy.type", proxyType, branch),
-                    GeckoPreferenceController.SetGeckoPreference.setStringPref("network.proxy.socks", proxyHost, branch),
-                    GeckoPreferenceController.SetGeckoPreference.setIntPref("network.proxy.socks_port", proxyPort, branch),
-                    GeckoPreferenceController.SetGeckoPreference.setIntPref("network.proxy.socks_version", 5, branch),
-                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode", settings.httpsOnlyMode, branch),
-                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode_pbm", settings.httpsOnlyMode, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode", true, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode_pbm", true, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode_ever_enabled", true, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode_ever_enabled_pbm", true, branch),
                     GeckoPreferenceController.SetGeckoPreference.setBoolPref("privacy.donottrackheader.enabled", settings.doNotTrackEnabled, branch),
                     GeckoPreferenceController.SetGeckoPreference.setBoolPref("datareporting.usage.uploadEnabled", false, branch),
                     GeckoPreferenceController.SetGeckoPreference.setBoolPref("datareporting.policy.dataSubmissionEnabled", false, branch),
                 )
             )
+        }
+    }
+
+    /**
+     * Dynamically enables or disables GeckoView's SOCKS5 proxy at runtime for on-demand Tor.
+     * Guarantees `network.proxy.type = 0` when disabled so normal browsing never routes through Tor.
+     */
+    @OptIn(ExperimentalGeckoViewApi::class)
+    fun applyTorProxy(
+        runtime: GeckoRuntime,
+        enabled: Boolean,
+        host: String = "127.0.0.1",
+        port: Int = 9150,
+    ) {
+        val safeHost = host.replace("\"", "").trim().ifEmpty { "127.0.0.1" }
+        val safePort = port.coerceIn(1, 65535)
+        val proxyType = if (enabled) 1 else 0
+        val applyBlock = {
+            @Suppress("UNUSED_VARIABLE")
+            val activeRuntime = runtime
+            runCatching {
+                val branch = GeckoPreferenceController.PREF_BRANCH_USER
+                GeckoPreferenceController.setGeckoPrefs(
+                    listOf(
+                        GeckoPreferenceController.SetGeckoPreference.setIntPref("network.proxy.type", proxyType, branch),
+                        GeckoPreferenceController.SetGeckoPreference.setStringPref("network.proxy.socks", safeHost, branch),
+                        GeckoPreferenceController.SetGeckoPreference.setIntPref("network.proxy.socks_port", safePort, branch),
+                        GeckoPreferenceController.SetGeckoPreference.setIntPref("network.proxy.socks_version", 5, branch),
+                        GeckoPreferenceController.SetGeckoPreference.setBoolPref("network.proxy.socks_remote_dns", true, branch),
+                    )
+                )
+            }
+            Unit
+        }
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyBlock()
+        } else {
+            val latch = CountDownLatch(1)
+            Handler(Looper.getMainLooper()).post {
+                try {
+                    applyBlock()
+                } finally {
+                    latch.countDown()
+                }
+            }
+            runCatching { latch.await(1_500L, TimeUnit.MILLISECONDS) }
         }
     }
 

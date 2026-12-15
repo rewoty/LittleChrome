@@ -1,18 +1,29 @@
 use std::path::Path;
 
-/// Заменяет брендинг Firefox в заголовке окна на `LittleChrome`.
+/// Заменяет упоминания стороннего брендинга в заголовке окна на `LittleChrome`.
 pub fn rewrite_window_title(title: &str) -> Option<String> {
-    let patterns = [
-        "Firefox Developer Edition",
-        "Mozilla Firefox",
-        "Firefox Nightly",
+    let replacements = [
+        ("Firefox Developer Edition", "LittleChrome"),
+        ("Mozilla Firefox", "LittleChrome"),
+        ("Firefox Nightly", "LittleChrome"),
+        ("Firefox Developer", "LittleChrome"),
+        ("Developer Edition", "LittleChrome"),
+        ("Firefox", "LittleChrome"),
+        ("— Mozilla", "— LittleChrome"),
     ];
-    for pat in patterns {
-        if title.contains(pat) {
-            return Some(title.replace(pat, "LittleChrome"));
+    let mut out = title.to_string();
+    let mut changed = false;
+    for (pat, rep) in replacements {
+        if out.contains(pat) {
+            out = out.replace(pat, rep);
+            changed = true;
         }
     }
-    None
+    if changed {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -825,7 +836,7 @@ pub fn register_windows_default_browser(
     set_reg_sz(
         r"Software\Clients\StartMenuInternet\LittleChrome\Capabilities",
         Some("ApplicationDescription"),
-        "LittleChrome — быстрый и лёгкий браузер на Rust + Gecko",
+        "Быстрый и лёгкий браузер LittleChrome с экономией памяти и встроенным менеджером паролей",
     )?;
     set_reg_sz(
         r"Software\Clients\StartMenuInternet\LittleChrome\Capabilities",
@@ -1205,14 +1216,15 @@ pub fn rebrand_browser_windows(
         fn GetWindowTextW(h_wnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn SetWindowTextW(h_wnd: HWND, lp_string: *const u16) -> BOOL;
         fn GetClassNameW(h_wnd: HWND, lp_class: *mut u16, n_max_count: i32) -> i32;
-        fn SendMessageW(h_wnd: HWND, msg: u32, w_param: WPARAM, l_param: LPARAM) -> isize;
+        fn SendNotifyMessageW(h_wnd: HWND, msg: u32, w_param: WPARAM, l_param: LPARAM) -> BOOL;
     }
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let mut cls = [0u16; 64];
         let cls_len = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
-        let is_mozilla_win =
-            cls_len > 0 && eq_ascii_utf16(&cls[..cls_len as usize], "MozillaWindowClass");
+        let is_mozilla_win = cls_len > 0
+            && (eq_ascii_utf16(&cls[..cls_len as usize], "MozillaWindowClass")
+                || eq_ascii_utf16(&cls[..cls_len as usize], "MozillaDialogClass"));
         if !is_mozilla_win {
             return 1;
         }
@@ -1250,10 +1262,10 @@ pub fn rebrand_browser_windows(
                     *count += 1;
                 }
                 if !ctx.small_icon.is_null() {
-                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, ctx.small_icon as LPARAM);
+                    SendNotifyMessageW(hwnd, WM_SETICON, ICON_SMALL, ctx.small_icon as LPARAM);
                 }
                 if !ctx.big_icon.is_null() {
-                    SendMessageW(hwnd, WM_SETICON, ICON_BIG, ctx.big_icon as LPARAM);
+                    SendNotifyMessageW(hwnd, WM_SETICON, ICON_BIG, ctx.big_icon as LPARAM);
                 }
                 if let Some(id) = ctx.identity {
                     apply_window_taskbar_identity(hwnd, id);
@@ -1330,6 +1342,22 @@ mod tests {
         assert_eq!(
             rewrite_window_title("GitHub — Mozilla Firefox"),
             Some("GitHub — LittleChrome".to_string())
+        );
+        assert_eq!(
+            rewrite_window_title("О Firefox Developer"),
+            Some("О LittleChrome".to_string())
+        );
+        assert_eq!(
+            rewrite_window_title("About Developer Edition"),
+            Some("About LittleChrome".to_string())
+        );
+        assert_eq!(
+            rewrite_window_title("Firefox"),
+            Some("LittleChrome".to_string())
+        );
+        assert_eq!(
+            rewrite_window_title("Настройки — Mozilla"),
+            Some("Настройки — LittleChrome".to_string())
         );
         assert_eq!(rewrite_window_title("Visual Studio Code"), None);
     }

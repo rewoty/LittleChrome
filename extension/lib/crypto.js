@@ -30,8 +30,66 @@ const VaultCrypto = (() => {
     return String(email || "").trim().toLowerCase();
   }
 
-  async function deriveKeys(email, masterPassword) {
+  function resolveLoopbackBaseUrl(serverUrl) {
+    if (serverUrl) {
+      try {
+        const parsed = new URL(serverUrl);
+        const h = parsed.hostname.toLowerCase();
+        if (
+          (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+          (h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]")
+        ) {
+          return parsed.origin;
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    }
+    try {
+      if (typeof window !== "undefined" && window.location) {
+        const p = window.location.protocol;
+        const h = (window.location.hostname || "").toLowerCase();
+        if (
+          (p === "http:" || p === "https:") &&
+          (h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]")
+        ) {
+          return window.location.origin;
+        }
+      }
+    } catch {}
+    return null;
+  }
+
+  async function deriveKeys(email, masterPassword, serverUrl = null) {
     const normEmail = normalizeEmail(email);
+
+    const loopbackBase = resolveLoopbackBaseUrl(serverUrl);
+    if (loopbackBase) {
+      try {
+        const resp = await fetch(`${loopbackBase}/api/vault/crypto/derive`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: normEmail,
+            master_password: String(masterPassword || ""),
+          }),
+        });
+        if (resp.ok) {
+          const data = await resp.json().catch(() => null);
+          if (data && data.ok && data.encryption_key_b64 && data.auth_hash) {
+            const encryptionKey = await importKeyBase64(data.encryption_key_b64);
+            return {
+              encryptionKey,
+              authHash: data.auth_hash,
+            };
+          }
+        }
+      } catch {
+        // Transparent fallback to local WebCrypto PBKDF2 + HKDF
+      }
+    }
+
     const baseKey = await crypto.subtle.importKey(
       "raw",
       encoder.encode(masterPassword),

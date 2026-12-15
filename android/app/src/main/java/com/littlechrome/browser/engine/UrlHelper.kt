@@ -9,7 +9,6 @@ object UrlHelper {
 
     private val SCHEME_RE = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://.*")
     private val ABOUT_RE = Regex("^about:[a-zA-Z0-9_-]+.*")
-    private val ONION_RE = Regex("^([a-zA-Z0-9-]+\\.)+onion(:\\d+)?(/.*)?$", RegexOption.IGNORE_CASE)
     private val HOST_RE = Regex("^([a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}(:\\d+)?(/.*)?$")
     private val IP_OR_LOCAL_RE = Regex("^(localhost|\\d{1,3}(\\.\\d{1,3}){3})(:\\d+)?(/.*)?$")
 
@@ -73,19 +72,22 @@ object UrlHelper {
         return url == HOME_URL || url == "about:blank" || url == "about:home" || url == "about:newtab"
     }
 
-    fun isOnionUrl(url: String?): Boolean {
-        if (url.isNullOrBlank()) return false
-        val host = extractHost(url).ifEmpty {
-            url.trim().removePrefix("http://").removePrefix("https://").substringBefore("/").substringBefore(":").lowercase()
+    fun isSearchQueryInput(rawInput: String): Boolean {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return false
+        if (SCHEME_RE.matches(trimmed) || ABOUT_RE.matches(trimmed)) return false
+        if (!trimmed.contains(' ')) {
+            if (IP_OR_LOCAL_RE.matches(trimmed) || HOST_RE.matches(trimmed)) {
+                return false
+            }
         }
-        return host.endsWith(".onion")
+        return true
     }
 
     fun normalizeInputToUrl(
         rawInput: String,
         searchEngine: String,
         isPrivate: Boolean = false,
-        torOnionProxyEnabled: Boolean = false,
     ): String {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return HOME_URL
@@ -95,9 +97,6 @@ object UrlHelper {
         }
 
         if (!trimmed.contains(' ')) {
-            if (ONION_RE.matches(trimmed)) {
-                return "http://$trimmed"
-            }
             if (IP_OR_LOCAL_RE.matches(trimmed)) {
                 return "http://$trimmed"
             }
@@ -106,7 +105,6 @@ object UrlHelper {
             }
         }
 
-        // Prefer zero-allocation Rust native engine for normal clearnet queries when Tor SOCKS5 isn't forcing .onion DDG
         val effectiveEngine = if (isPrivate) {
             BrowserSettingsState.sanitizePrivateSearch(searchEngine)
         } else {
@@ -114,13 +112,8 @@ object UrlHelper {
         }
         if (effectiveEngine == BrowserSettingsState.SEARCH_TOR) {
             val encoded = URLEncoder.encode(trimmed, StandardCharsets.UTF_8.name())
-            return if (torOnionProxyEnabled) {
-                // Real .onion DuckDuckGo hidden service over Tor SOCKS5 (Orbot / local Tor)
-                "https://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/?q=$encoded"
-            } else {
-                // Ahmia indexes real .onion hidden services even without active Orbot
-                "https://ahmia.fi/search/?q=$encoded"
-            }
+            // Executed through built-in on-demand Tor SOCKS5 once TorEngine reaches CONNECTED
+            return "https://duckduckgo.com/?q=$encoded"
         }
 
         LittleChromeNative.normalizeUrl(rawInput, searchEngine, isPrivate)?.let { return it }

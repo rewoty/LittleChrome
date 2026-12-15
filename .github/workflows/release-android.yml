@@ -65,6 +65,88 @@ jobs:
           cp android-core/target/aarch64-linux-android/release/liblittlechrome_core.so android/app/src/main/jniLibs/arm64-v8a/
           ls -lh android/app/src/main/jniLibs/arm64-v8a/liblittlechrome_core.so
 
+      - name: Download & bundle official Android ARM64 Tor + Lyrebird (on-demand engine)
+        if: ${{ inputs.existing_run_id == '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/src/main/assets/tor /tmp/tor-android
+          PAGE="$(curl -fsSL --retry 4 --retry-delay 5 --retry-all-errors https://www.torproject.org/download/tor/)"
+          TOR_URL="$(printf '%s' "$PAGE" | grep -Eo 'https://(archive|dist|www)\.torproject\.org/(tor-package-archive/|dist/)?torbrowser/[A-Za-z0-9._/-]+/tor-expert-bundle-android-aarch64-[A-Za-z0-9._-]+\.tar\.gz' | head -n 1 || true)"
+          if [ -z "$TOR_URL" ]; then
+            REL_PATH="$(printf '%s' "$PAGE" | grep -Eo '/dist/torbrowser/[A-Za-z0-9._/-]+/tor-expert-bundle-android-aarch64-[A-Za-z0-9._-]+\.tar\.gz' | head -n 1 || true)"
+            if [ -n "$REL_PATH" ]; then
+              TOR_URL="https://www.torproject.org${REL_PATH}"
+            fi
+          fi
+          if [ -z "$TOR_URL" ]; then
+            echo "::error::Could not locate tor-expert-bundle-android-aarch64-*.tar.gz on torproject.org"
+            exit 1
+          fi
+          echo "Downloading Tor Expert Bundle (Android ARM64): $TOR_URL"
+          curl -fSL --retry 4 --retry-delay 5 --retry-all-errors "$TOR_URL" -o /tmp/tor-android/tor-bundle.tar.gz
+          tar -xzf /tmp/tor-android/tor-bundle.tar.gz -C /tmp/tor-android
+          find /tmp/tor-android -maxdepth 3 -ls
+
+          TOR_BIN=""
+          for cand in /tmp/tor-android/tor/tor /tmp/tor-android/tor/libtor.so; do
+            if [ -f "$cand" ]; then
+              TOR_BIN="$cand"
+              break
+            fi
+          done
+          if [ -z "$TOR_BIN" ]; then
+            echo "::error::Tor binary (tor/tor) not found inside extracted bundle"
+            exit 1
+          fi
+          cp "$TOR_BIN" android/app/src/main/jniLibs/arm64-v8a/libtor.so
+          chmod +x android/app/src/main/jniLibs/arm64-v8a/libtor.so
+
+          LYRE_BIN=""
+          for cand in /tmp/tor-android/tor/pluggable_transports/lyrebird /tmp/tor-android/tor/pluggable_transports/liblyrebird.so; do
+            if [ -f "$cand" ]; then
+              LYRE_BIN="$cand"
+              break
+            fi
+          done
+          if [ -n "$LYRE_BIN" ]; then
+            cp "$LYRE_BIN" android/app/src/main/jniLibs/arm64-v8a/liblyrebird.so
+            chmod +x android/app/src/main/jniLibs/arm64-v8a/liblyrebird.so
+          else
+            echo "::warning::lyrebird pluggable transport binary not found inside Tor bundle"
+          fi
+
+          for sofile in /tmp/tor-android/tor/*.so; do
+            if [ -f "$sofile" ]; then
+              base="$(basename "$sofile")"
+              if [ "$base" != "libtor.so" ]; then
+                cp "$sofile" "android/app/src/main/jniLibs/arm64-v8a/$base"
+              fi
+            fi
+          done
+
+          for ptcfg in /tmp/tor-android/tor/pluggable_transports/pt_config.json /tmp/tor-android/tor/pt_config.json; do
+            if [ -f "$ptcfg" ]; then
+              cp "$ptcfg" android/app/src/main/assets/tor/pt_config.json
+              break
+            fi
+          done
+          for g4 in /tmp/tor-android/data/geoip /tmp/tor-android/tor/geoip; do
+            if [ -f "$g4" ]; then
+              cp "$g4" android/app/src/main/assets/tor/geoip
+              break
+            fi
+          done
+          for g6 in /tmp/tor-android/data/geoip6 /tmp/tor-android/tor/geoip6; do
+            if [ -f "$g6" ]; then
+              cp "$g6" android/app/src/main/assets/tor/geoip6
+              break
+            fi
+          done
+
+          file android/app/src/main/jniLibs/arm64-v8a/libtor.so
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/ android/app/src/main/assets/tor/
+          rm -rf /tmp/tor-android
+
       - name: Set up JDK 17 (fresh tag build)
         if: ${{ inputs.existing_run_id == '' }}
         uses: actions/setup-java@v4
@@ -125,15 +207,16 @@ jobs:
           cat <<EOF > release_notes.md
           ## LittleChrome для Android (${TAG})
 
-          Полноценный браузер на **Mozilla GeckoView 162** + нативное Rust-ядро (\`liblittlechrome_core.so\`, arm64-v8a).
+          Полноценный браузер на **LittleChrome Engine (Rust + WebRender)** + нативное Rust-ядро (\`liblittlechrome_core.so\`, arm64-v8a).
 
           ### Новое в ${TAG}
+          - **Встроенный Tor по требованию (0 МБ ОЗУ в простое)**: нативный клиент Tor + Lyrebird (автообход блокировок \`obfs4\` / \`Snowflake\`), полностью отключённый в обычном режиме и запускающийся только при поиске Tor или ручном включении.
           - **Обновление поверх предыдущей версии**: постоянный релизный ключ подписи — все будущие версии устанавливаются напрямую без удаления приложения и потери данных.
-          - **Нативное Rust-ядро (\`liblittlechrome_core.so\`)**: мягкий сброс кучи Gecko и \`mallopt(M_PURGE)\` для стабильно низкого ОЗУ (включая Spotify), сверхбыстрый фильтр трекеров (< 250 нс) и ускоренная прогрузка изображений.
+          - **Нативное Rust-ядро (\`liblittlechrome_core.so\`)**: мягкий сброс кучи и \`mallopt(M_PURGE)\` для стабильно низкого ОЗУ (включая Spotify), сверхбыстрый фильтр трекеров (< 250 нс) и ускоренная прогрузка изображений.
           - **Всегда активные вкладки и мягкая заморозка**: выбранные вкладки/сайты не усыпляются по таймеру, а фоновые вкладки сохраняют состояние без потери введённых данных.
           - **Надёжное сохранение паролей**: зашифрованная сессия Vault сохраняется между перезапусками браузера (Android Keystore).
           - **Полностраничный быстрый переводчик**: POST-пакетный перевод всей страницы целиком (видимая часть мгновенно + остальная страница + Shadow DOM + кнопка в меню).
-          - **DNS-over-HTTPS и поиск**: Cloudflare (1.1.1.1), Google (8.8.8.8), OpenDNS (208.67.222.222); поиск Google / DuckDuckGo / Tor (приватный поиск Brave); в Инкогнито только DuckDuckGo и Tor, без куки и разрешений.
+          - **DNS-over-HTTPS и поиск**: Cloudflare (1.1.1.1), Google (8.8.8.8), OpenDNS (208.67.222.222); поиск Google / DuckDuckGo / Tor; в Инкогнито только DuckDuckGo и Tor, без куки и разрешений.
 
           ### Установка
           1. **Только при переходе с v1.1.1 (debug-подпись) на v1.1.2 (постоянная подпись)** потребуется один раз удалить старую версию. Все последующие обновления (\`v1.1.3+\`) будут ставиться прямо поверх без удаления!

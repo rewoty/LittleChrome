@@ -12,6 +12,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,6 +30,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -47,6 +49,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -86,11 +89,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import androidx.core.view.WindowCompat
 import com.littlechrome.browser.engine.BrowserSettingsState
 import com.littlechrome.browser.engine.LittleChromeNative
 import com.littlechrome.browser.engine.MemorySnapshot
 import com.littlechrome.browser.engine.PendingLoginPrompt
+import com.littlechrome.browser.engine.TorEngine
+import com.littlechrome.browser.engine.TorPhase
+import com.littlechrome.browser.engine.TorStatus
 import com.littlechrome.browser.engine.UrlHelper
 import com.littlechrome.browser.ui.HomeScreen
 import com.littlechrome.browser.ui.LittleChromeIcons
@@ -103,6 +110,8 @@ import com.littlechrome.browser.ui.parseHexColor
 import com.littlechrome.browser.ui.resolveThemeIsLight
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -116,12 +125,20 @@ private enum class ActiveScreen {
     VAULT,
 }
 
+private data class PendingTorNavigation(
+    val tabId: String,
+    val targetUrl: String,
+    val queryDisplay: String,
+)
+
 class MainActivity : ComponentActivity() {
 
     private val app: LittleChromeApp
         get() = application as LittleChromeApp
 
     private val activeScreenState = mutableStateOf(ActiveScreen.BROWSER)
+    private val pendingTorNavState = mutableStateOf<PendingTorNavigation?>(null)
+    private val manualTorEnabledState = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -132,6 +149,10 @@ class MainActivity : ComponentActivity() {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    if (pendingTorNavState.value != null) {
+                        cancelPendingTor()
+                        return
+                    }
                     if (activeScreenState.value != ActiveScreen.BROWSER) {
                         activeScreenState.value = ActiveScreen.BROWSER
                         return
@@ -147,14 +168,78 @@ class MainActivity : ComponentActivity() {
             val settings by app.settings.state.collectAsState()
             val tabsState by app.tabManager.state.collectAsState()
             val vaultState by app.vaultManager.state.collectAsState()
+            val torStatus by app.torEngine.status.collectAsState()
             val snackbarHostState = remember { SnackbarHostState() }
             val scope = rememberCoroutineScope()
 
-            var memorySnapshot by remember { mutableStateOf(MemorySnapshot(totalPssMb = 1, privateDirtyMb = 1, processCount = 1)) }
+            val memorySnapshotFlow = remember {
+                MutableStateFlow(MemorySnapshot(totalPssMb = 1, privateDirtyMb = 1, processCount = 1))
+            }
             var isCleaningMemory by remember { mutableStateOf(false) }
             var lastCleanSummary by remember { mutableStateOf<String?>(null) }
             var autoCleanNextAtMs by remember { mutableLongStateOf(0L) }
             var lastCrashReport by remember { mutableStateOf(app.consumeLastCrashLog()) }
+
+            fun disconnectTor(showNotice: Boolean = false) {
+                manualTorEnabledState.value = false
+                pendingTorNavState.value = null
+                app.tabManager.clearAllTorFlags()
+                app.torEngine.stop()
+                if (showNotice) {
+                    scope.launch {
+                        snackbarHostState.showSnackbar("Tor отключён")
+                    }
+                }
+            }
+
+            fun handleNavigate(input: String) {
+                val active = app.tabManager.state.value.activeTab ?: return
+                val effectiveSearch = if (active.isPrivate) {
+                    settings.privateSearchEngine
+                } else {
+                    settings.searchEngine
+                }
+                val targetUrl = UrlHelper.normalizeInputToUrl(
+                    rawInput = input,
+                    searchEngine = effectiveSearch,
+                    isPrivate = active.isPrivate,
+                )
+                if (UrlHelper.isHomeUrl(targetUrl)) {
+                    pendingTorNavState.value = null
+                    app.tabManager.goHome()
+                    if (!manualTorEnabledState.value && app.torEngine.status.value.isActive) {
+                        app.torEngine.stop()
+                    }
+                    return
+                }
+
+                val isTorSearch = effectiveSearch == BrowserSettingsState.SEARCH_TOR &&
+                    UrlHelper.isSearchQueryInput(input)
+                val shouldUseTor = isTorSearch || active.isTorTab || manualTorEnabledState.value
+
+                if (shouldUseTor) {
+                    app.tabManager.setTabTorMode(active.id, true)
+                    val curTor = app.torEngine.status.value
+                    if (curTor.phase == TorPhase.CONNECTED && curTor.port > 0) {
+                        app.applyTorProxyRuntime(enabled = true, port = curTor.port)
+                        app.torEngine.touchActivity()
+                        pendingTorNavState.value = null
+                        app.tabManager.navigateTabToUrl(active.id, targetUrl, isTorTab = true)
+                    } else {
+                        pendingTorNavState.value = PendingTorNavigation(
+                            tabId = active.id,
+                            targetUrl = targetUrl,
+                            queryDisplay = input.trim(),
+                        )
+                        app.torEngine.ensureStarted()
+                    }
+                } else {
+                    if (!manualTorEnabledState.value && app.torEngine.status.value.isActive) {
+                        app.torEngine.stop()
+                    }
+                    app.tabManager.navigateTabToUrl(active.id, targetUrl, isTorTab = false)
+                }
+            }
 
             fun updateSettingsAndApply(transform: (BrowserSettingsState) -> BrowserSettingsState) {
                 val prev = app.settings.current
@@ -165,9 +250,6 @@ class MainActivity : ComponentActivity() {
                 }
                 if (next.dnsProvider != prev.dnsProvider ||
                     next.customDohUri != prev.customDohUri ||
-                    next.torOnionProxyEnabled != prev.torOnionProxyEnabled ||
-                    next.torProxyHost != prev.torProxyHost ||
-                    next.torProxyPort != prev.torProxyPort ||
                     next.httpsOnlyMode != prev.httpsOnlyMode ||
                     next.doNotTrackEnabled != prev.doNotTrackEnabled
                 ) {
@@ -190,7 +272,7 @@ class MainActivity : ComponentActivity() {
                         hibernateBackgroundTabs = { app.tabManager.hibernateInactiveTabs() },
                         clearDiskCaches = !isAuto,
                     )
-                    memorySnapshot = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
+                    memorySnapshotFlow.value = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
                     val summary = if (result.freedMb > 0) {
                         "−${result.freedMb} МБ (сейчас ${result.afterMb} МБ)"
                     } else {
@@ -211,7 +293,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(Unit) {
                 while (isActive) {
                     val snap = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
-                    memorySnapshot = snap
+                    memorySnapshotFlow.value = snap
                     if (!isCleaningMemory) {
                         val activeTabs = app.tabManager.state.value.tabs.count { !it.isHibernated }
                         val action = LittleChromeNative.governorTick(
@@ -219,7 +301,24 @@ class MainActivity : ComponentActivity() {
                             privateDirtyMb = snap.privateDirtyMb,
                             activeTabs = activeTabs,
                         )
-                        if ((action and LittleChromeNative.GOVERNOR_ACTION_DEEP_CLEAN) != 0) {
+                        val isPdfActive = app.tabManager.isActiveTabPdf()
+                        val isCriticalOom = snap.displayMb > 350
+                        if (isPdfActive && !isCriticalOom) {
+                            // Never fire TRIM_MEMORY_COMPLETE while viewing/zooming a PDF —
+                            // it evicts HiDPI PDF.js <canvas> tiles and causes reflow/scroll jumps.
+                            if ((action and LittleChromeNative.GOVERNOR_ACTION_DEEP_CLEAN) != 0) {
+                                if (activeTabs > 1) {
+                                    app.tabManager.hibernateInactiveTabs()
+                                }
+                                withContext(Dispatchers.Default) {
+                                    LittleChromeNative.reclaimNativeHeap()
+                                }
+                            } else if ((action and (LittleChromeNative.GOVERNOR_ACTION_HEAP_MINIMIZE or LittleChromeNative.GOVERNOR_ACTION_RECLAIM_HEAP)) != 0) {
+                                withContext(Dispatchers.Default) {
+                                    LittleChromeNative.reclaimNativeHeap()
+                                }
+                            }
+                        } else if ((action and LittleChromeNative.GOVERNOR_ACTION_DEEP_CLEAN) != 0) {
                             triggerMemoryClean(isAuto = true)
                         } else if ((action and LittleChromeNative.GOVERNOR_ACTION_HEAP_MINIMIZE) != 0) {
                             app.memoryMonitor.softHeapMinimize(app)
@@ -243,7 +342,65 @@ class MainActivity : ComponentActivity() {
                 while (isActive) {
                     autoCleanNextAtMs = System.currentTimeMillis() + intervalMs
                     delay(intervalMs)
-                    triggerMemoryClean(isAuto = true)
+                    if (!app.tabManager.isActiveTabPdf()) {
+                        triggerMemoryClean(isAuto = true)
+                    } else {
+                        app.tabManager.hibernateInactiveTabs()
+                    }
+                }
+            }
+
+            // Complete pending Tor navigation as soon as TorEngine reaches CONNECTED
+            LaunchedEffect(torStatus.phase, torStatus.port, pendingTorNavState.value) {
+                val pending = pendingTorNavState.value
+                if (pending != null && torStatus.phase == TorPhase.CONNECTED && torStatus.port > 0) {
+                    app.applyTorProxyRuntime(enabled = true, port = torStatus.port)
+                    app.torEngine.touchActivity()
+                    pendingTorNavState.value = null
+                    app.tabManager.navigateTabToUrl(pending.tabId, pending.targetUrl, isTorTab = true)
+                } else if (pending == null && torStatus.phase == TorPhase.ERROR) {
+                    manualTorEnabledState.value = false
+                }
+            }
+
+            // Strict on-demand Tor lifecycle: auto-stop Tor & reset proxy when leaving Tor tabs
+            LaunchedEffect(tabsState.activeTabId, tabsState.activeTab?.isTorTab, manualTorEnabledState.value) {
+                val active = tabsState.activeTab
+                val isActiveTor = active?.isTorTab == true
+                if (!isActiveTor && !manualTorEnabledState.value) {
+                    pendingTorNavState.value = null
+                    if (app.torEngine.status.value.isActive) {
+                        app.torEngine.stop()
+                    }
+                } else if (isActiveTor && active != null) {
+                    val curTor = app.torEngine.status.value
+                    if (!curTor.isActive && pendingTorNavState.value == null) {
+                        if (!active.isHome) {
+                            pendingTorNavState.value = PendingTorNavigation(
+                                tabId = active.id,
+                                targetUrl = active.url,
+                                queryDisplay = UrlHelper.extractHost(active.url).ifEmpty { active.url },
+                            )
+                        }
+                        app.torEngine.ensureStarted()
+                    } else if (curTor.phase == TorPhase.CONNECTED && curTor.port > 0) {
+                        app.applyTorProxyRuntime(enabled = true, port = curTor.port)
+                        app.torEngine.touchActivity()
+                    }
+                }
+            }
+
+            // Auto-stop Tor after 10 minutes of inactivity when no Tor tab is active
+            LaunchedEffect(Unit) {
+                while (isActive) {
+                    delay(30_000L)
+                    val stopped = app.torEngine.checkIdleTimeout(
+                        hasActiveTorTab = app.tabManager.isActiveTabTor(),
+                    )
+                    if (stopped) {
+                        manualTorEnabledState.value = false
+                        pendingTorNavState.value = null
+                    }
                 }
             }
 
@@ -289,12 +446,24 @@ class MainActivity : ComponentActivity() {
 
                 when (activeScreenState.value) {
                     ActiveScreen.TABS -> {
+                        val memorySnapshot by memorySnapshotFlow.collectAsState()
                         TabSwitcherScreen(
                             tabs = tabsState.tabs,
                             activeTabId = tabsState.activeTabId,
                             ramDisplayMb = memorySnapshot.displayMb,
                             onSelectTab = { id ->
-                                app.tabManager.selectTab(id)
+                                val target = tabsState.tabs.firstOrNull { it.id == id }
+                                if (target != null && target.isTorTab && !target.isHome && !app.torEngine.status.value.isConnected) {
+                                    app.tabManager.selectTab(id, deferLoad = true)
+                                    pendingTorNavState.value = PendingTorNavigation(
+                                        tabId = target.id,
+                                        targetUrl = target.url,
+                                        queryDisplay = UrlHelper.extractHost(target.url).ifEmpty { target.url },
+                                    )
+                                    app.torEngine.ensureStarted()
+                                } else {
+                                    app.tabManager.selectTab(id)
+                                }
                                 activeScreenState.value = ActiveScreen.BROWSER
                             },
                             onCloseTab = { id ->
@@ -306,7 +475,7 @@ class MainActivity : ComponentActivity() {
                             onHibernateTab = { id ->
                                 app.tabManager.hibernateTab(id)
                                 scope.launch {
-                                    memorySnapshot = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
+                                    memorySnapshotFlow.value = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
                                 }
                             },
                             onToggleAlwaysActive = { id ->
@@ -315,7 +484,7 @@ class MainActivity : ComponentActivity() {
                             onHibernateAll = {
                                 app.tabManager.hibernateInactiveTabs()
                                 scope.launch {
-                                    memorySnapshot = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
+                                    memorySnapshotFlow.value = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
                                 }
                             },
                             onNewTab = { isPrivate ->
@@ -327,15 +496,24 @@ class MainActivity : ComponentActivity() {
                     }
 
                     ActiveScreen.SETTINGS -> {
+                        val memorySnapshot by memorySnapshotFlow.collectAsState()
                         SettingsScreen(
                             settings = settings,
                             memory = memorySnapshot,
+                            torStatus = torStatus,
                             isCleaningMemory = isCleaningMemory,
                             lastCleanSummary = lastCleanSummary,
                             autoCleanNextAtMs = autoCleanNextAtMs,
                             onUpdateSettings = ::updateSettingsAndApply,
+                            onConnectTor = {
+                                manualTorEnabledState.value = true
+                                app.torEngine.ensureStarted()
+                            },
+                            onDisconnectTor = { disconnectTor(showNotice = true) },
                             onCleanMemoryNow = { triggerMemoryClean(isAuto = false) },
                             onClearAllData = { wipeVault ->
+                                manualTorEnabledState.value = false
+                                pendingTorNavState.value = null
                                 app.clearAllBrowserData(wipeVault)
                                 activeScreenState.value = ActiveScreen.BROWSER
                                 scope.launch {
@@ -365,14 +543,22 @@ class MainActivity : ComponentActivity() {
                             activeSession = tabsState.activeSession,
                             isFullscreen = tabsState.isFullscreen,
                             pendingPrompt = tabsState.pendingPrompt,
-                            memorySnapshot = memorySnapshot,
+                            torStatus = torStatus,
+                            pendingTorNav = pendingTorNavState.value,
+                            memorySnapshotFlow = memorySnapshotFlow,
                             isCleaningMemory = isCleaningMemory,
                             snackbarHostState = snackbarHostState,
-                            onNavigate = { input -> app.tabManager.navigateActiveTab(input) },
+                            onNavigate = { input -> handleNavigate(input) },
                             onSelectPrivateSearch = { engine ->
                                 updateSettingsAndApply { it.copy(privateSearchEngine = engine) }
                             },
-                            onGoHome = { app.tabManager.goHome() },
+                            onDisconnectTor = { disconnectTor(showNotice = true) },
+                            onCancelTor = { cancelPendingTor() },
+                            onRetryTor = { app.torEngine.ensureStarted() },
+                            onGoHome = {
+                                pendingTorNavState.value = null
+                                app.tabManager.goHome()
+                            },
                             onBack = { app.tabManager.goBack() },
                             onForward = { app.tabManager.goForward() },
                             onReloadOrStop = { app.tabManager.reloadOrStop() },
@@ -386,6 +572,8 @@ class MainActivity : ComponentActivity() {
                             onNewTab = { isPrivate -> app.tabManager.openNewTab(isPrivate = isPrivate, switchTo = true) },
                             onCleanMemory = { triggerMemoryClean(isAuto = false) },
                             onClearAllDataQuick = {
+                                manualTorEnabledState.value = false
+                                pendingTorNavState.value = null
                                 app.clearAllBrowserData(wipeLocalVault = false)
                                 scope.launch {
                                     snackbarHostState.showSnackbar("Все данные браузера удалены")
@@ -406,11 +594,36 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
+    override fun onDestroy() {
+        runCatching { app.torEngine.stop() }
+        super.onDestroy()
+    }
+
+    private fun cancelPendingTor() {
+        val cancelled = pendingTorNavState.value
+        pendingTorNavState.value = null
+        if (cancelled != null) {
+            val curState = app.tabManager.state.value
+            val tab = curState.tabs.firstOrNull { it.id == cancelled.tabId }
+            if (tab != null) {
+                if (tab.isHome) {
+                    app.tabManager.setTabTorMode(cancelled.tabId, false)
+                } else if (curState.activeTabId == cancelled.tabId && curState.activeSession == null) {
+                    app.tabManager.goHome()
+                }
+            }
+        }
+        if (!manualTorEnabledState.value) {
+            app.torEngine.stop()
+        }
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_VIEW) {
             val uri = intent.dataString
             if (!uri.isNullOrBlank()) {
-                app.tabManager.openNewTab(url = uri, switchTo = true)
+                val isPdfIntent = intent.type.equals("application/pdf", ignoreCase = true)
+                app.tabManager.openNewTab(url = uri, switchTo = true, isPdfHint = isPdfIntent)
                 activeScreenState.value = ActiveScreen.BROWSER
             }
         }
@@ -425,11 +638,16 @@ private fun BrowserMainScreen(
     activeSession: GeckoSession?,
     isFullscreen: Boolean,
     pendingPrompt: PendingLoginPrompt?,
-    memorySnapshot: MemorySnapshot,
+    torStatus: TorStatus,
+    pendingTorNav: PendingTorNavigation?,
+    memorySnapshotFlow: StateFlow<MemorySnapshot>,
     isCleaningMemory: Boolean,
     snackbarHostState: SnackbarHostState,
     onNavigate: (String) -> Unit,
     onSelectPrivateSearch: (String) -> Unit,
+    onDisconnectTor: () -> Unit,
+    onCancelTor: () -> Unit,
+    onRetryTor: () -> Unit,
     onGoHome: () -> Unit,
     onBack: () -> Unit,
     onForward: () -> Unit,
@@ -559,41 +777,20 @@ private fun BrowserMainScreen(
                         }
                     }
 
+                    if (torStatus.phase == TorPhase.CONNECTED) {
+                        Spacer(Modifier.width(6.dp))
+                        ToolbarTorPill(onDisconnectTor = onDisconnectTor)
+                    }
+
                     if (settings.showMemoryPillInToolbar) {
                         Spacer(Modifier.width(6.dp))
 
-                        // Live RAM pill with spinning indicator (optional; also available in 3-dot menu)
-                        Row(
-                            modifier = Modifier
-                                .height(34.dp)
-                                .clip(RoundedCornerShape(17.dp))
-                                .background(colors.surfaceVariant)
-                                .clickable(enabled = !isCleaningMemory) { onCleanMemory() }
-                                .padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (isCleaningMemory) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
-                                    strokeWidth = 2.dp,
-                                    color = colors.secondary,
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = LittleChromeIcons.Eco,
-                                    contentDescription = "Очистить ОЗУ",
-                                    tint = colors.secondary,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                            }
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = "${memorySnapshot.displayMb}",
-                                color = colors.onSurface,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
+                        // Isolated child composable so 3s RAM updates never recompose BrowserMainScreen or GeckoView
+                        ToolbarMemoryPill(
+                            memoryFlow = memorySnapshotFlow,
+                            isCleaningMemory = isCleaningMemory,
+                            onCleanMemory = onCleanMemory,
+                        )
                     }
 
                     Spacer(Modifier.width(6.dp))
@@ -692,9 +889,9 @@ private fun BrowserMainScreen(
                             )
                             DropdownMenuItem(
                                 text = {
-                                    Text(
-                                        if (isCleaningMemory) "Очистка памяти…"
-                                        else "Очистить память · ${memorySnapshot.displayMb} МБ"
+                                    CleanMemoryMenuLabel(
+                                        memoryFlow = memorySnapshotFlow,
+                                        isCleaningMemory = isCleaningMemory,
                                     )
                                 },
                                 leadingIcon = { Icon(LittleChromeIcons.Broom, contentDescription = null) },
@@ -763,17 +960,6 @@ private fun BrowserMainScreen(
                         }
                     }
                 }
-
-                if (activeTab?.isLoading == true && activeTab.progress in 1..99) {
-                    LinearProgressIndicator(
-                        progress = { activeTab.progress / 100f },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(2.dp),
-                        color = colors.primary,
-                        trackColor = Color.Transparent,
-                    )
-                }
             }
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -787,12 +973,17 @@ private fun BrowserMainScreen(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                             )
+                            setDynamicToolbarMaxHeight(0)
+                            setVerticalClipping(0)
                             coverUntilFirstPaint(coverArgb)
                             visibility = View.INVISIBLE
                         }
                     },
                     update = { view ->
-                        view.visibility = if (showWeb) View.VISIBLE else View.INVISIBLE
+                        val targetVis = if (showWeb) View.VISIBLE else View.INVISIBLE
+                        if (view.visibility != targetVis) {
+                            view.visibility = targetVis
+                        }
                         if (!showWeb) {
                             if (view.session != null) {
                                 runCatching { view.releaseSession() }
@@ -829,12 +1020,38 @@ private fun BrowserMainScreen(
                     )
                 }
 
+                // Overlay progress bar inside the content Box so GeckoView height never shifts by 2dp
+                if (!isFullscreen && activeTab?.isLoading == true && activeTab.progress in 1..99) {
+                    LinearProgressIndicator(
+                        progress = { activeTab.progress / 100f },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .height(2.dp)
+                            .zIndex(2f),
+                        color = colors.primary,
+                        trackColor = Color.Transparent,
+                    )
+                }
+
                 if (pendingPrompt != null) {
                     LoginPromptBanner(
                         prompt = pendingPrompt,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(12.dp),
+                    )
+                }
+
+                if (pendingTorNav != null) {
+                    TorConnectingOverlay(
+                        torStatus = torStatus,
+                        queryDisplay = pendingTorNav.queryDisplay,
+                        onCancel = onCancelTor,
+                        onRetry = onRetryTor,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(3f),
                     )
                 }
             }
@@ -859,6 +1076,241 @@ private fun BrowserMainScreen(
             },
         )
     }
+}
+
+@Composable
+private fun ToolbarTorPill(
+    onDisconnectTor: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .height(30.dp)
+            .clip(RoundedCornerShape(15.dp))
+            .background(Color(0xFF7D4698))
+            .clickable { onDisconnectTor() }
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = LittleChromeIcons.Shield,
+            contentDescription = "Отключить Tor",
+            tint = Color.White,
+            modifier = Modifier.size(13.dp),
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = "Tor",
+            color = Color.White,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Spacer(Modifier.width(2.dp))
+        Icon(
+            imageVector = Icons.Rounded.Close,
+            contentDescription = "Отключить Tor",
+            tint = Color.White.copy(alpha = 0.85f),
+            modifier = Modifier.size(12.dp),
+        )
+    }
+}
+
+@Composable
+private fun TorConnectingOverlay(
+    torStatus: TorStatus,
+    queryDisplay: String,
+    onCancel: () -> Unit,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    val torPurple = Color(0xFF7D4698)
+    val torAccent = Color(0xFFB37CE8)
+    val isError = torStatus.phase == TorPhase.ERROR
+
+    Box(
+        modifier = modifier
+            .background(colors.background.copy(alpha = 0.94f))
+            .padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = colors.surface,
+            tonalElevation = 6.dp,
+            shadowElevation = 8.dp,
+            border = BorderStroke(1.dp, torPurple.copy(alpha = 0.55f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(torPurple),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = LittleChromeIcons.Shield,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isError) "Ошибка подключения Tor" else "Подключение к сети Tor",
+                            color = colors.onSurface,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (torStatus.transport.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(torPurple.copy(alpha = 0.22f))
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = "Транспорт: ${TorEngine.transportLabel(torStatus.transport)}",
+                                    color = torAccent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (queryDisplay.isNotBlank()) {
+                    Text(
+                        text = queryDisplay,
+                        color = colors.onSurfaceVariant,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                if (isError) {
+                    Text(
+                        text = torStatus.message.ifBlank { "Не удалось установить соединение с сетью Tor." },
+                        color = colors.error,
+                        fontSize = 13.sp,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(onClick = onCancel) {
+                            Text("Отмена")
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = onRetry,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = torPurple,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Text("Повторить")
+                        }
+                    }
+                } else {
+                    LinearProgressIndicator(
+                        progress = { torStatus.bootstrapPct.coerceIn(5, 100) / 100f },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(7.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = torAccent,
+                        trackColor = colors.surfaceVariant,
+                    )
+                    Text(
+                        text = "Подключение к сети Tor: ${torStatus.bootstrapPct}%…",
+                        color = colors.onSurface,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    if (torStatus.message.isNotBlank() && !torStatus.message.startsWith("Подключение к сети Tor")) {
+                        Text(
+                            text = torStatus.message,
+                            color = colors.onSurfaceVariant,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(onClick = onCancel) {
+                            Text("Отмена")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolbarMemoryPill(
+    memoryFlow: StateFlow<MemorySnapshot>,
+    isCleaningMemory: Boolean,
+    onCleanMemory: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val memorySnapshot by memoryFlow.collectAsState()
+    Row(
+        modifier = Modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(17.dp))
+            .background(colors.surfaceVariant)
+            .clickable(enabled = !isCleaningMemory) { onCleanMemory() }
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (isCleaningMemory) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(14.dp),
+                strokeWidth = 2.dp,
+                color = colors.secondary,
+            )
+        } else {
+            Icon(
+                imageVector = LittleChromeIcons.Eco,
+                contentDescription = "Очистить ОЗУ",
+                tint = colors.secondary,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = "${memorySnapshot.displayMb}",
+            color = colors.onSurface,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+        )
+    }
+}
+
+@Composable
+private fun CleanMemoryMenuLabel(
+    memoryFlow: StateFlow<MemorySnapshot>,
+    isCleaningMemory: Boolean,
+) {
+    val memorySnapshot by memoryFlow.collectAsState()
+    Text(
+        if (isCleaningMemory) "Очистка памяти…"
+        else "Очистить память · ${memorySnapshot.displayMb} МБ"
+    )
 }
 
 @Composable

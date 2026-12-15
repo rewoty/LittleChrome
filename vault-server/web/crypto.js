@@ -31,13 +31,54 @@ const VaultCrypto = (() => {
     return String(email || "").trim().toLowerCase();
   }
 
+  function isLoopbackOrigin() {
+    try {
+      const p = window.location && window.location.protocol;
+      const h = (window.location && window.location.hostname || "").toLowerCase();
+      return (
+        (p === "http:" || p === "https:") &&
+        (h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]")
+      );
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Из (email, masterPassword) локально выводит:
-   *  - encryptionKey (CryptoKey AES-256-GCM — НИКОГДА не отправляется на сервер)
+   *  - encryptionKey (CryptoKey AES-256-GCM — НИКОГДА не отправляется на удалённый сервер)
    *  - authHash (Base64 строка — отправляется на сервер, где дополнительно хешируется Argon2id)
+   * При работе на localhost ускоряется нативным Rust-маршрутом `/api/vault/crypto/derive`
+   * с прозрачным фоллбэком на WebCrypto API.
    */
   async function deriveKeys(email, masterPassword) {
     const normEmail = normalizeEmail(email);
+
+    if (isLoopbackOrigin()) {
+      try {
+        const resp = await fetch("/api/vault/crypto/derive", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: normEmail,
+            master_password: String(masterPassword || ""),
+          }),
+        });
+        if (resp.ok) {
+          const data = await resp.json().catch(() => null);
+          if (data && data.ok && data.encryption_key_b64 && data.auth_hash) {
+            const encryptionKey = await importKeyBase64(data.encryption_key_b64);
+            return {
+              encryptionKey,
+              authHash: data.auth_hash,
+            };
+          }
+        }
+      } catch {
+        // Transparent fallback to WebCrypto PBKDF2 + HKDF
+      }
+    }
+
     const baseKey = await crypto.subtle.importKey(
       "raw",
       encoder.encode(masterPassword),

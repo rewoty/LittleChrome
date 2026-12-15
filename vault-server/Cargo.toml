@@ -2,6 +2,7 @@
 name = "vault-server"
 version.workspace = true
 edition.workspace = true
+build = "build.rs"
 
 [dependencies]
 engine = { package = "littlechrome-engine", path = "../engine" }

@@ -5,6 +5,13 @@
 //! - `url_core`: DNS-over-HTTPS presets (Cloudflare/Google/OpenDNS), search engine router
 //!   (Google/DuckDuckGo/Tor; Yandex removed; Incognito strictly DuckDuckGo/Tor), and fast
 //!   language detection for Google-speed page translation.
+//! - `bootstrap_core`: built-in browser icon presets & pure-Rust RGBA/PNG renderer,
+//!   auto-clean RAM interval clamping/formatting, and always-active site host normalization.
+//! - `translator`: O(1) bounded LRU translation cache, deduplicating batch planner, and
+//!   `clients5.google.com/translate_a/t` JSON response parser.
+//! - `vault_crypto`: zero-knowledge `GeckoChromeVault:v1:*` PBKDF2-HMAC-SHA256 + HKDF-SHA256 +
+//!   AES-256-GCM cryptography, LWW vault merge, password generator, strength evaluator, and UUID v4.
+//! - `vault_csv`: RFC-4180 Chrome/Firefox/Bitwarden password CSV importer & exporter.
 //! - `android_governor`: stateful cross-platform Android memory governor (rolling PSS/PrivateDirty
 //!   trend, spike detection, thrash backoff, action bitmask).
 //! - `linux_mem`: zero-allocation `/proc` memory sampler & Android bionic/Scudo heap reclaimer.
@@ -13,9 +20,13 @@
 //! - Windows (`#[cfg(windows)]`): `metrics`, `classifier`, `governor`.
 
 pub mod android_governor;
+pub mod bootstrap_core;
 pub mod filter;
 pub mod linux_mem;
+pub mod translator;
 pub mod url_core;
+pub mod vault_crypto;
+pub mod vault_csv;
 
 #[cfg(windows)]
 pub mod classifier;

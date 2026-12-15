@@ -580,7 +580,7 @@
 
     try {
       const text = await file.text();
-      const parsed = VaultCsv.parseChromePasswordsCsv(text);
+      const parsed = await VaultCsv.parseChromePasswordsCsvAsync(text);
       if (parsed.length === 0) {
         showToast("В CSV-файле не найдено записей");
         return;
@@ -613,8 +613,8 @@
     }
   }
 
-  function handleCsvExport() {
-    const csv = VaultCsv.exportChromePasswordsCsv(state.vault.items);
+  async function handleCsvExport() {
+    const csv = await VaultCsv.exportChromePasswordsCsvAsync(state.vault.items);
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");

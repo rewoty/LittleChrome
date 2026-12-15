@@ -31,6 +31,7 @@ data class BrowserTab(
     val title: String = "Новая вкладка",
     val url: String = UrlHelper.HOME_URL,
     val isPrivate: Boolean = false,
+    val isTorTab: Boolean = false,
     val isDesktopMode: Boolean = false,
     val isLoading: Boolean = false,
     val progress: Int = 0,
@@ -40,6 +41,7 @@ data class BrowserTab(
     val isHibernated: Boolean = false,
     val isSoftFrozen: Boolean = false,
     val isAlwaysActive: Boolean = false,
+    val isPdfHint: Boolean = false,
     val blockedTrackers: Int = 0,
     val savedState: GeckoSession.SessionState? = null,
 ) {
@@ -75,11 +77,15 @@ class TabManager(
         url: String = UrlHelper.HOME_URL,
         isPrivate: Boolean = false,
         switchTo: Boolean = true,
+        isPdfHint: Boolean = false,
+        isTorTab: Boolean = false,
     ): String {
         val tab = BrowserTab(
             url = url,
             title = UrlHelper.displayTitleFor(url, null),
             isPrivate = isPrivate,
+            isTorTab = isTorTab,
+            isPdfHint = isPdfHint,
         )
         val updatedTabs = _state.value.tabs + tab
 
@@ -106,7 +112,7 @@ class TabManager(
         return tab.id
     }
 
-    fun selectTab(tabId: String) {
+    fun selectTab(tabId: String, deferLoad: Boolean = false) {
         val currentTabs = _state.value.tabs
         val target = currentTabs.firstOrNull { it.id == tabId } ?: return
 
@@ -114,7 +120,10 @@ class TabManager(
             softFreezeOrHibernateExcept(tabId, currentTabs, hard = false)
         }
 
-        val session = if (target.isHome) {
+        val session = if (target.isHome || deferLoad) {
+            if (deferLoad) {
+                sessions.remove(tabId)?.let { runCatching { it.close() } }
+            }
             null
         } else {
             val existing = sessions[tabId]
@@ -178,6 +187,76 @@ class TabManager(
         openNewTab(url = UrlHelper.HOME_URL, switchTo = true)
     }
 
+    fun setTabTorMode(tabId: String, isTor: Boolean) {
+        updateTab(tabId) { it.copy(isTorTab = isTor) }
+    }
+
+    fun clearAllTorFlags() {
+        val current = _state.value
+        if (current.tabs.none { it.isTorTab }) return
+        _state.value = current.copy(
+            tabs = current.tabs.map { if (it.isTorTab) it.copy(isTorTab = false) else it }
+        )
+    }
+
+    fun isActiveTabTor(): Boolean = _state.value.activeTab?.isTorTab == true
+
+    fun hasAnyTorTabs(): Boolean = _state.value.tabs.any { it.isTorTab }
+
+    fun navigateTabToUrl(tabId: String, targetUrl: String, isTorTab: Boolean? = null) {
+        val target = _state.value.tabs.firstOrNull { it.id == tabId } ?: return
+        if (UrlHelper.isHomeUrl(targetUrl)) {
+            if (_state.value.activeTabId == tabId) {
+                goHome()
+            } else {
+                sessions.remove(tabId)?.let { runCatching { it.close() } }
+                updateTab(tabId) {
+                    it.copy(
+                        url = UrlHelper.HOME_URL,
+                        title = "Новая вкладка",
+                        isTorTab = false,
+                        isLoading = false,
+                        progress = 0,
+                        canGoBack = false,
+                        canGoForward = false,
+                        isSecure = false,
+                        isHibernated = false,
+                        isPdfHint = false,
+                        savedState = null,
+                    )
+                }
+            }
+            return
+        }
+
+        val session = ensureSession(target)
+        val nextTorFlag = isTorTab ?: target.isTorTab
+        val nextTabs = _state.value.tabs.map { tab ->
+            if (tab.id == tabId) {
+                tab.copy(
+                    url = targetUrl,
+                    title = UrlHelper.displayTitleFor(targetUrl, tab.title),
+                    isTorTab = nextTorFlag,
+                    isHibernated = false,
+                    isSoftFrozen = false,
+                    isPdfHint = false,
+                    isLoading = true,
+                    progress = 10,
+                )
+            } else {
+                tab
+            }
+        }
+        val isActive = _state.value.activeTabId == tabId
+        _state.value = _state.value.copy(
+            tabs = nextTabs,
+            activeSession = if (isActive) session else _state.value.activeSession,
+            pendingPrompt = if (isActive) null else _state.value.pendingPrompt,
+        )
+        session.setActive(isActive)
+        session.loadUri(targetUrl)
+    }
+
     fun navigateActiveTab(input: String) {
         val active = _state.value.activeTab ?: return
         val effectiveSearch = if (active.isPrivate) {
@@ -189,33 +268,8 @@ class TabManager(
             rawInput = input,
             searchEngine = effectiveSearch,
             isPrivate = active.isPrivate,
-            torOnionProxyEnabled = settings.current.torOnionProxyEnabled,
         )
-        if (UrlHelper.isHomeUrl(targetUrl)) {
-            goHome()
-            return
-        }
-        val session = ensureSession(active)
-        val nextTabs = _state.value.tabs.map { tab ->
-            if (tab.id == active.id) {
-                tab.copy(
-                    url = targetUrl,
-                    title = UrlHelper.displayTitleFor(targetUrl, tab.title),
-                    isHibernated = false,
-                    isLoading = true,
-                    progress = 10,
-                )
-            } else {
-                tab
-            }
-        }
-        _state.value = _state.value.copy(
-            tabs = nextTabs,
-            activeSession = session,
-            pendingPrompt = null,
-        )
-        session.setActive(true)
-        session.loadUri(targetUrl)
+        navigateTabToUrl(active.id, targetUrl)
     }
 
     fun goHome() {
@@ -225,12 +279,14 @@ class TabManager(
             it.copy(
                 url = UrlHelper.HOME_URL,
                 title = "Новая вкладка",
+                isTorTab = false,
                 isLoading = false,
                 progress = 0,
                 canGoBack = false,
                 canGoForward = false,
                 isSecure = false,
                 isHibernated = false,
+                isPdfHint = false,
                 savedState = null,
             )
         }
@@ -282,6 +338,36 @@ class TabManager(
             GeckoSessionSettings.VIEWPORT_MODE_MOBILE
         }
         session.reload()
+    }
+
+    fun isActiveTabPdf(): Boolean {
+        val tab = _state.value.activeTab ?: return false
+        return isPdfTab(tab)
+    }
+
+    private fun isPdfTab(tab: BrowserTab): Boolean {
+        if (tab.isHome) return false
+        if (tab.isPdfHint) return true
+
+        val lowerUrl = tab.url.trim().lowercase()
+        val lowerTitle = tab.title.trim().lowercase()
+        val pathPart = lowerUrl.substringBefore('#').substringBefore('?')
+
+        if (pathPart.endsWith(".pdf") || lowerUrl.endsWith(".pdf")) return true
+        if (lowerUrl.contains("pdf.js") || lowerUrl.contains("application/pdf")) return true
+        if (lowerUrl.startsWith("content://") && (lowerUrl.contains(".pdf") || lowerUrl.contains("pdf"))) {
+            return true
+        }
+        if (lowerUrl.contains(".pdf?") ||
+            lowerUrl.contains(".pdf#") ||
+            lowerUrl.contains(".pdf&") ||
+            lowerUrl.contains("%2epdf")
+        ) {
+            return true
+        }
+        if (lowerTitle.endsWith(".pdf")) return true
+
+        return false
     }
 
     fun isProtectedFromSleep(tab: BrowserTab): Boolean {
@@ -439,6 +525,7 @@ class TabManager(
                     it.copy(
                         url = url,
                         title = UrlHelper.displayTitleFor(url, it.title),
+                        isPdfHint = if (it.url == url) it.isPdfHint else false,
                     )
                 }
             }
@@ -483,10 +570,12 @@ class TabManager(
             ): GeckoResult<GeckoSession> {
                 val parentTab = _state.value.tabs.firstOrNull { it.id == tabId }
                 val childPrivate = parentTab?.isPrivate == true
+                val childTor = parentTab?.isTorTab == true
                 val newTab = BrowserTab(
                     url = uri,
                     title = UrlHelper.displayTitleFor(uri, null),
                     isPrivate = childPrivate,
+                    isTorTab = childTor,
                 )
                 val newSession = GeckoSession(
                     GeckoSessionSettings.Builder()

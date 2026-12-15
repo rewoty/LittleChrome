@@ -21,22 +21,22 @@ if (-not $cargo) {
     Write-Host "[OK] Rust найден: $(cargo --version)" -ForegroundColor Green
 }
 
-# 2. Проверка Firefox (Gecko)
+# 2. Проверка встроенного или системного движка браузера
 $ffCandidates = @(
-    "$env:ProgramFiles\Firefox Developer Edition\firefox.exe",
-    "$env:ProgramFiles\Firefox Nightly\firefox.exe",
+    ".\runtime\firefox.exe",
     "$env:ProgramFiles\Mozilla Firefox\firefox.exe",
     "${env:ProgramFiles(x86)}\Mozilla Firefox\firefox.exe",
-    "$env:LOCALAPPDATA\Mozilla Firefox\firefox.exe"
+    "$env:LOCALAPPDATA\Mozilla Firefox\firefox.exe",
+    "$env:ProgramFiles\Firefox Developer Edition\firefox.exe",
+    "$env:ProgramFiles\Firefox Nightly\firefox.exe"
 )
 $ffFound = $ffCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 
 if (-not $ffFound) {
-    Write-Host "[!] Firefox (движок Gecko) не найден." -ForegroundColor Yellow
-    Write-Host "    Установите Firefox Developer Edition командой:" -ForegroundColor Yellow
-    Write-Host "    winget install --id Mozilla.Firefox.DeveloperEdition.ru -e" -ForegroundColor White
+    Write-Host "[!] Движок браузера не найден в .\runtime\ или системе." -ForegroundColor Yellow
+    Write-Host "    Используйте готовую сборку LittleChrome-Setup-x64.exe или распакуйте движок в .\runtime\." -ForegroundColor Yellow
 } else {
-    Write-Host "[OK] Firefox найден: $ffFound" -ForegroundColor Green
+    Write-Host "[OK] Движок браузера найден: $ffFound" -ForegroundColor Green
 }
 
 # 3. Сборка Rust workspace в ASCII target-dir (совместимость с MinGW ld.exe и windres)
@@ -61,7 +61,7 @@ $wsh = New-Object -ComObject WScript.Shell
 $lnk = $wsh.CreateShortcut((Join-Path $root "LittleChrome.lnk"))
 $lnk.TargetPath = Join-Path $root "bin\littlechrome.exe"
 $lnk.WorkingDirectory = $root
-$lnk.Description = "LittleChrome — браузер на движке Gecko с интерфейсом Chrome и E2E-менеджером паролей"
+$lnk.Description = "LittleChrome — быстрый и лёгкий браузер с экономией памяти и встроенным E2E-менеджером паролей"
 $icoPath = Join-Path $root "assets\littlechrome.ico"
 if (Test-Path $icoPath) {
     $lnk.IconLocation = "$icoPath,0"
