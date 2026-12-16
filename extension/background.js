@@ -1011,7 +1011,7 @@ async function ensureTorSocksReady() {
           torProxyState.lastCheckAt = Date.now();
           return torProxyState.port;
         }
-        // Ждём до 60с готовности цепочки Tor (включая автопереход direct -> obfs4 -> snowflake)
+        // Ждём до 60с готовности цепочки Tor (включая автопереход obfs4 <-> snowflake (только через мосты))
         if (st && st.running) {
           for (let i = 0; i < 120; i++) {
             await new Promise((r) => setTimeout(r, 500));

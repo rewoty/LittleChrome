@@ -13,6 +13,7 @@
 //! - Поддерживает режим самораспаковывающегося установщика (приклеенный ZIP-архив с 16-байтным
 //!   подвалом `LCSETUP1` + `u64 offset`), режим установки из локальной папки, `--silent` и `--uninstall`.
 
+use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -327,6 +328,134 @@ fn copy_file_with_retry(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GeckoVersionInfo {
+    version: String,
+    build_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum VersionSuffix {
+    Alpha(u64),
+    Beta(u64),
+    Rc(u64),
+    Other(String, u64),
+    Final,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VersionPart {
+    num: u64,
+    suffix: VersionSuffix,
+}
+
+fn parse_version_part(raw: &str) -> VersionPart {
+    let s = raw.trim();
+    let num_end = s
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(s.len());
+    let num = s[..num_end].parse::<u64>().unwrap_or(0);
+    let rest = s[num_end..].trim().to_ascii_lowercase();
+    let suffix = if rest.is_empty() || rest == "esr" {
+        VersionSuffix::Final
+    } else if let Some(after) = rest.strip_prefix("rc") {
+        VersionSuffix::Rc(after.parse::<u64>().unwrap_or(0))
+    } else if let Some(after) = rest.strip_prefix('b') {
+        VersionSuffix::Beta(after.parse::<u64>().unwrap_or(0))
+    } else if let Some(after) = rest.strip_prefix('a') {
+        VersionSuffix::Alpha(after.parse::<u64>().unwrap_or(0))
+    } else {
+        let digit_start = rest
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let label = rest[..digit_start].to_string();
+        let tail_num = rest[digit_start..].parse::<u64>().unwrap_or(0);
+        VersionSuffix::Other(label, tail_num)
+    };
+    VersionPart { num, suffix }
+}
+
+fn parse_application_ini(content: &str) -> Option<GeckoVersionInfo> {
+    let mut in_app_section = false;
+    let mut version: Option<String> = None;
+    let mut build_id: Option<String> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            in_app_section = section.eq_ignore_ascii_case("App");
+            continue;
+        }
+        if !in_app_section {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("Version") && !val.is_empty() {
+                version = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("BuildID") && !val.is_empty() {
+                build_id = Some(val.to_string());
+            }
+        }
+    }
+
+    Some(GeckoVersionInfo {
+        version: version?,
+        build_id: build_id.unwrap_or_default(),
+    })
+}
+
+fn read_runtime_version(runtime_dir: &Path) -> Option<GeckoVersionInfo> {
+    let raw = fs::read_to_string(runtime_dir.join("application.ini")).ok()?;
+    parse_application_ini(&raw)
+}
+
+fn compare_gecko_versions(a: &GeckoVersionInfo, b: &GeckoVersionInfo) -> Ordering {
+    let parts_a: Vec<VersionPart> = a.version.split('.').map(parse_version_part).collect();
+    let parts_b: Vec<VersionPart> = b.version.split('.').map(parse_version_part).collect();
+    let default_part = VersionPart {
+        num: 0,
+        suffix: VersionSuffix::Final,
+    };
+    let max_len = parts_a.len().max(parts_b.len());
+    for i in 0..max_len {
+        let pa = parts_a.get(i).unwrap_or(&default_part);
+        let pb = parts_b.get(i).unwrap_or(&default_part);
+        let ord = pa.cmp(pb);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+
+    let id_a = a.build_id.trim();
+    let id_b = b.build_id.trim();
+    match (id_a.parse::<u64>(), id_b.parse::<u64>()) {
+        (Ok(na), Ok(nb)) => na.cmp(&nb),
+        _ => id_a.cmp(id_b),
+    }
+}
+
+fn should_preserve_installed_gecko(runtime_src: &Path, runtime_dst: &Path) -> bool {
+    if !runtime_dst.join("firefox.exe").is_file()
+        || !runtime_dst.join("omni.ja").is_file()
+        || !runtime_dst.join("application.ini").is_file()
+    {
+        return false;
+    }
+    let Some(installed) = read_runtime_version(runtime_dst) else {
+        return false;
+    };
+    let Some(payload) = read_runtime_version(runtime_src) else {
+        return false;
+    };
+    compare_gecko_versions(&installed, &payload) == Ordering::Greater
+}
+
 /// Устанавливает или обновляет файлы программы в `install_dir`, НИКОГДА не трогая `user_data_dir`!
 fn install_or_update_files(
     source_root: &Path,
@@ -376,8 +505,18 @@ fn install_or_update_files(
 
     // 3. Встроенный подписанный движок Gecko + Tor (если входит в пакет)
     let runtime_src = source_root.join("runtime");
+    let runtime_dst = install_dir.join("runtime");
     if runtime_src.is_dir() {
-        copy_dir_recursive(&runtime_src, &install_dir.join("runtime"))?;
+        if should_preserve_installed_gecko(&runtime_src, &runtime_dst) {
+            // Установленный Gecko строго новее (например, после автообновления):
+            // не откатываем файлы Gecko, обновляем только встроенный runtime/tor/.
+            let tor_src = runtime_src.join("tor");
+            if tor_src.is_dir() {
+                copy_dir_recursive(&tor_src, &runtime_dst.join("tor"))?;
+            }
+        } else {
+            copy_dir_recursive(&runtime_src, &runtime_dst)?;
+        }
     }
 
     // Удаляем устаревший policies.json (если остался от старой установки),
@@ -754,6 +893,148 @@ mod tests {
         assert_eq!(fs::read(user_data.join("vault.db")).unwrap(), b"precious-user-passwords");
         assert!(!dst.join("runtime").join("distribution").join("policies.json").exists());
         assert!(!dst.join("runtime").join("distribution").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_gecko_version_parser_and_comparator() {
+        let v163 = parse_application_ini(
+            "[App]\nVendor=Mozilla\nVersion=163.0\nBuildID=20260415120000\n\n[Gecko]\nMinVersion=100.0\n",
+        )
+        .unwrap();
+        let v162 = parse_application_ini(
+            "[App]\nVersion=162.0.1\nBuildID=20260420120000\n",
+        )
+        .unwrap();
+        assert_eq!(compare_gecko_versions(&v163, &v162), Ordering::Greater);
+        assert_eq!(compare_gecko_versions(&v162, &v163), Ordering::Less);
+
+        let b4 = GeckoVersionInfo {
+            version: "163.0b4".to_string(),
+            build_id: "20260410000000".to_string(),
+        };
+        let b3 = GeckoVersionInfo {
+            version: "163.0b3".to_string(),
+            build_id: "20260410000000".to_string(),
+        };
+        assert_eq!(compare_gecko_versions(&b4, &b3), Ordering::Greater);
+        assert_eq!(compare_gecko_versions(&v163, &b4), Ordering::Greater);
+
+        let same_newer_build = GeckoVersionInfo {
+            version: "163.0".to_string(),
+            build_id: "20260416000000".to_string(),
+        };
+        assert_eq!(
+            compare_gecko_versions(&same_newer_build, &v163),
+            Ordering::Greater
+        );
+        assert_eq!(compare_gecko_versions(&v163, &v163), Ordering::Equal);
+    }
+
+    #[test]
+    fn test_update_preserves_strictly_newer_gecko_and_updates_tor() {
+        let tmp = std::env::temp_dir().join(format!("lc_preserve_gecko_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let src = tmp.join("src");
+        let dst = tmp.join("installed");
+        let user_data = tmp.join("UserData");
+
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::create_dir_all(src.join("runtime/tor")).unwrap();
+        fs::create_dir_all(dst.join("runtime/tor")).unwrap();
+        fs::create_dir_all(&user_data).unwrap();
+
+        fs::write(src.join("LittleChrome.exe"), b"launcher-new").unwrap();
+        fs::write(src.join("bin/vault-server.exe"), b"server-new").unwrap();
+        fs::write(src.join("runtime/firefox.exe"), b"gecko-162-exe").unwrap();
+        fs::write(src.join("runtime/omni.ja"), b"gecko-162-omni").unwrap();
+        fs::write(
+            src.join("runtime/application.ini"),
+            "[App]\nVersion=162.0.1\nBuildID=20260401000000\n",
+        )
+        .unwrap();
+        fs::write(src.join("runtime/tor/tor.exe"), b"tor-new-payload").unwrap();
+
+        // Already installed Gecko is strictly newer (163.0 > 162.0.1)
+        fs::write(dst.join("LittleChrome.exe"), b"launcher-old").unwrap();
+        fs::write(dst.join("runtime/firefox.exe"), b"gecko-163-exe").unwrap();
+        fs::write(dst.join("runtime/omni.ja"), b"gecko-163-omni").unwrap();
+        fs::write(
+            dst.join("runtime/application.ini"),
+            "[App]\nVersion=163.0\nBuildID=20260415000000\n",
+        )
+        .unwrap();
+        fs::write(dst.join("runtime/tor/tor.exe"), b"tor-old").unwrap();
+
+        let fake_self = tmp.join("self.exe");
+        fs::write(&fake_self, b"installer-stub").unwrap();
+
+        let was_update = install_or_update_files(&src, &dst, &user_data, &fake_self).unwrap();
+        assert!(was_update);
+        assert_eq!(fs::read(dst.join("LittleChrome.exe")).unwrap(), b"launcher-new");
+        // Gecko files must be preserved (NOT downgraded!)
+        assert_eq!(fs::read(dst.join("runtime/firefox.exe")).unwrap(), b"gecko-163-exe");
+        assert_eq!(fs::read(dst.join("runtime/omni.ja")).unwrap(), b"gecko-163-omni");
+        assert!(
+            fs::read_to_string(dst.join("runtime/application.ini"))
+                .unwrap()
+                .contains("Version=163.0")
+        );
+        // runtime/tor/ MUST still be updated!
+        assert_eq!(fs::read(dst.join("runtime/tor/tor.exe")).unwrap(), b"tor-new-payload");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_update_upgrades_older_installed_gecko() {
+        let tmp = std::env::temp_dir().join(format!("lc_upgrade_gecko_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let src = tmp.join("src");
+        let dst = tmp.join("installed");
+        let user_data = tmp.join("UserData");
+
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::create_dir_all(src.join("runtime/tor")).unwrap();
+        fs::create_dir_all(dst.join("runtime/tor")).unwrap();
+        fs::create_dir_all(&user_data).unwrap();
+
+        fs::write(src.join("LittleChrome.exe"), b"launcher-new").unwrap();
+        fs::write(src.join("bin/vault-server.exe"), b"server-new").unwrap();
+        fs::write(src.join("runtime/firefox.exe"), b"gecko-163-exe").unwrap();
+        fs::write(src.join("runtime/omni.ja"), b"gecko-163-omni").unwrap();
+        fs::write(
+            src.join("runtime/application.ini"),
+            "[App]\nVersion=163.0\nBuildID=20260415000000\n",
+        )
+        .unwrap();
+        fs::write(src.join("runtime/tor/tor.exe"), b"tor-new").unwrap();
+
+        // Already installed Gecko is older (162.0.1 < 163.0)
+        fs::write(dst.join("LittleChrome.exe"), b"launcher-old").unwrap();
+        fs::write(dst.join("runtime/firefox.exe"), b"gecko-162-exe").unwrap();
+        fs::write(dst.join("runtime/omni.ja"), b"gecko-162-omni").unwrap();
+        fs::write(
+            dst.join("runtime/application.ini"),
+            "[App]\nVersion=162.0.1\nBuildID=20260401000000\n",
+        )
+        .unwrap();
+        fs::write(dst.join("runtime/tor/tor.exe"), b"tor-old").unwrap();
+
+        let fake_self = tmp.join("self.exe");
+        fs::write(&fake_self, b"installer-stub").unwrap();
+
+        let was_update = install_or_update_files(&src, &dst, &user_data, &fake_self).unwrap();
+        assert!(was_update);
+        assert_eq!(fs::read(dst.join("runtime/firefox.exe")).unwrap(), b"gecko-163-exe");
+        assert_eq!(fs::read(dst.join("runtime/omni.ja")).unwrap(), b"gecko-163-omni");
+        assert!(
+            fs::read_to_string(dst.join("runtime/application.ini"))
+                .unwrap()
+                .contains("Version=163.0")
+        );
+        assert_eq!(fs::read(dst.join("runtime/tor/tor.exe")).unwrap(), b"tor-new");
 
         let _ = fs::remove_dir_all(&tmp);
     }

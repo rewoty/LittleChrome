@@ -33,7 +33,9 @@
   // Полное отключение всей телеметрии (вкл. ежедневный пинг использования) + режим «Только HTTPS» по умолчанию во всех окнах
   try {
     const defBranch = Services.prefs.getDefaultBranch("");
-    // 1. Принудительно включаем режим «Только HTTPS во всех окнах» (обычных и приватных) при каждом запуске
+    // 1. Режим «Только HTTPS» по умолчанию без перезаписи выбора пользователя:
+    // В собранном runtime его задаёт AutoConfig (defaultPref в littlechrome.cfg);
+    // для системного Firefox без AutoConfig — однократная инициализация по флагу.
     for (const k of [
       "dom.security.https_only_mode",
       "dom.security.https_only_mode_pbm",
@@ -41,8 +43,16 @@
       "dom.security.https_only_mode_ever_enabled_pbm",
     ]) {
       try { if (Services.prefs.prefIsLocked(k)) Services.prefs.unlockPref(k); } catch {}
-      try { defBranch.setBoolPref(k, true); } catch {}
-      try { Services.prefs.setBoolPref(k, true); } catch {}
+    }
+    const autoConfigActive = defBranch.getBoolPref("dom.security.https_only_mode", false);
+    if (!autoConfigActive) {
+      if (!Services.prefs.getBoolPref("littlechrome.defaults.httpsOnlyAllWindowsV2", false)) {
+        if (!Services.prefs.prefHasUserValue("dom.security.https_only_mode")) {
+          try { Services.prefs.setBoolPref("dom.security.https_only_mode", true); } catch {}
+          try { Services.prefs.setBoolPref("dom.security.https_only_mode_ever_enabled", true); } catch {}
+        }
+        try { Services.prefs.setBoolPref("littlechrome.defaults.httpsOnlyAllWindowsV2", true); } catch {}
+      }
     }
     // 2. Полное отключение телеметрии, Glean/Usage Ping, DAP, PPA, Crash Reports и Studies
     const zeroTelemetryBools = [
@@ -617,7 +627,15 @@
           if (!node) return false;
           const el = node.nodeType === 1 ? node : node.parentElement;
           return Boolean(
-            el && (el.id === "lc-memory-saver-btn" || (el.closest && el.closest("#lc-memory-saver-btn")))
+            el &&
+              (el.id === "lc-memory-saver-btn" ||
+                el.id === "appMenu-lc-memory-button" ||
+                el.id === "appMenu-lc-translate-button" ||
+                el.id === "appMenu-popup" ||
+                (el.closest &&
+                  el.closest(
+                    "#lc-memory-saver-btn, #appMenu-lc-memory-button, #appMenu-lc-translate-button, #appMenu-popup"
+                  )))
           );
         };
         const obs = new (win ? win.MutationObserver : MutationObserver)((records) => {
@@ -1289,7 +1307,7 @@
       Services.prefs.setBoolPref("browser.search.separatePrivateDefault", true);
       Services.prefs.setBoolPref("browser.search.separatePrivateDefault.enabled", true);
       Services.prefs.setBoolPref("browser.search.separatePrivateDefault.ui.enabled", true);
-      Services.prefs.setIntPref("network.cookie.cookieBehavior.pbmode", 2);
+      Services.prefs.setIntPref("network.cookie.cookieBehavior.pbmode", 5);
       Services.prefs.setBoolPref("browser.privatebrowsing.forceMediaMemoryCache", true);
 
       const engines = await ss.getEngines();
@@ -2104,7 +2122,7 @@
     "geolocation", "geo", "web-notifications", "desktop-notification",
     "webRTC-shareDevices", "screen", "persistent-storage", "midi",
     "xr", "canvas-permissions-prompt", "clipboard", "pointerLock",
-    "autoplay-media", "eme-notification-icon", "storage-access",
+    "storage-access",
     "localhost", "local-network", "speaker", "virtual-reality",
   ]);
 
@@ -2132,7 +2150,7 @@
       const pbu = win.PrivateBrowsingUtils || ChromeUtils.importESModule("resource://gre/modules/PrivateBrowsingUtils.sys.mjs").PrivateBrowsingUtils;
       if (!pbu || !pbu.isWindowPrivate(win)) return;
 
-      try { Services.prefs.setIntPref("network.cookie.cookieBehavior.pbmode", 2); } catch {}
+      try { Services.prefs.setIntPref("network.cookie.cookieBehavior.pbmode", 5); } catch {}
       // Убеждаемся, что Tor уже зарегистрирован до первого клика по переключателю поиска в инкогнито
       configureLittleChromeSearchEngines(false);
 
@@ -2171,7 +2189,7 @@
           const idStr = String(id || "").toLowerCase();
           const isPermPrompt =
             INCOGNITO_BLOCKED_PROMPT_IDS.has(id) ||
-            /geo|notif|webrtc|camera|mic|storage|midi|xr|canvas|clip|autoplay|eme|perm/i.test(idStr);
+            /geo|notif|webrtc|camera|mic|storage|midi|xr|canvas|clip|perm/i.test(idStr);
           if (isPermPrompt) {
             try {
               if (Array.isArray(secondaryActions) && secondaryActions[0] && typeof secondaryActions[0].callback === "function") {
@@ -5118,13 +5136,13 @@
               refreshMemoryBtn(true);
             }
           }, 450);
-          // Единственная страховка на +1200мс ТОЛЬКО при реальном всплеске > 165 МБ
+          // Единственная страховка на +1200мс ТОЛЬКО при реальном всплеске > 135 МБ
           trayRestoreTimer2 = win.setTimeout(async () => {
             trayRestoreTimer2 = null;
             if (isTabDragActive(win) || win.windowState === win.STATE_MINIMIZED) return;
             const snap = await fetchRustEngineMemorySummary(true);
             const curPriv = snap && snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap?.working_set_bytes || 0;
-            if (curPriv > 165 * 1024 * 1024) {
+            if (curPriv > 135 * 1024 * 1024) {
               await runTrayPurge("tray_restore");
             }
             refreshMemoryBtn(true);
@@ -5133,7 +5151,7 @@
           const blurredMs = lastBlurAt > 0 ? Date.now() - lastBlurAt : 0;
           lastBlurAt = 0;
           if (blurredMs >= 1500) {
-            // Возврат фокуса из другого приложения: гасим только реальный всплеск > 165 МБ без GC-шторма
+            // Возврат фокуса из другого приложения: гасим только реальный всплеск > 135 МБ без GC-шторма
             pushEngineContext(win, { focused: true, minimized: false, just_restored: true, force: true });
             if (focusTrimTimer) win.clearTimeout(focusTrimTimer);
             focusTrimTimer = win.setTimeout(async () => {
@@ -5141,7 +5159,7 @@
               if (isTabDragActive(win) || win.windowState === win.STATE_MINIMIZED) return;
               const snap = await fetchRustEngineMemorySummary(true);
               const curPriv = snap && snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap?.working_set_bytes || 0;
-              if (curPriv > 165 * 1024 * 1024) {
+              if (curPriv > 135 * 1024 * 1024) {
                 await runTrayPurge("tray_restore");
                 refreshMemoryBtn(true);
               }
@@ -5165,8 +5183,8 @@
       });
 
       // Автоматическая НЕБЛОКИРУЮЩАЯ выгрузка ОЗУ при закрытии любой вкладки (с дебаунсом 1200мс):
-      // Вызывает ТОЛЬКО zero-CPU фоновый Rust-trim (`mode: "background"`, не трогая Parent/GPU и без
-      // синхронного `heap-minimize` на UI-потоке — 0 мс фриза даже при закрытии и немедленном открытии вкладок!).
+      // При > 105 МБ или <= 1 вкладке делает мягкий асинхронный `heap-minimize` (если нет звука) и `mode: "post_load"`
+      // purge в Rust-движке (затрагивает и единый общий контент-процесс, в отличие от `"background"`).
       let tabCloseTrimTimer = null;
       win.gBrowser.tabContainer.addEventListener("TabClose", () => {
         pushEngineContext(win);
@@ -5176,12 +5194,29 @@
           if (win.closed || isTabDragActive(win)) return;
           if (win.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument) return;
           pushEngineContext(win);
-          await fetch("http://127.0.0.1:8765/api/engine/purge", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ mode: "background", exclude_pids: [] }),
-          }).catch(() => {});
-          invalidateRustMemCache();
+          const snap = await fetchRustEngineMemorySummary(true);
+          if (win.closed || isTabDragActive(win)) return;
+          if (win.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument) return;
+          const curPriv =
+            snap && snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap?.working_set_bytes || 0;
+          const tabCount = win.gBrowser?.tabs?.length || 0;
+          if (curPriv > 105 * 1024 * 1024 || tabCount <= 1) {
+            const anyAudible = Array.from(win.gBrowser?.tabs || []).some(
+              (t) => t && (t.soundPlaying || t.hasAttribute("soundplaying"))
+            );
+            if (!anyAudible) {
+              triggerAsyncCacheShed(false);
+              await sleepMs(400);
+              if (win.closed || isTabDragActive(win)) return;
+              if (win.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument) return;
+            }
+            await fetch("http://127.0.0.1:8765/api/engine/purge", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ mode: "post_load", exclude_pids: [] }),
+            }).catch(() => {});
+            invalidateRustMemCache();
+          }
           refreshMemoryBtn(true);
         }, 1200);
       });
@@ -5284,13 +5319,20 @@
       let memFlashUntil = 0;
 
       // Скрываем пункт «Закладки» из меню трёх точек и добавляем кнопки «🧹 Очистить память» и «🌐 Перевести страницу»
+      // (без повторных DOM-мутаций и без каскадных ?fresh=1 запросов при каждом открытии меню!)
+      let lastAppMenuMemFetchAt = 0;
       const syncAppMenuCustomItems = () => {
         for (const id of ["appMenu-bookmarks-button", "appMenu-library-bookmarks-button"]) {
           const el = doc.getElementById(id);
-          if (el) {
+          if (el && !el.hidden) {
             el.hidden = true;
             el.style.setProperty("display", "none", "important");
           }
+        }
+        const existingMemBtn = doc.getElementById("appMenu-lc-memory-button");
+        const existingTrBtn = doc.getElementById("appMenu-lc-translate-button");
+        if (existingMemBtn && existingTrBtn) {
+          return;
         }
         const mainView = doc.getElementById("appMenu-mainView");
         const body = mainView?.querySelector(".panel-subview-body") || mainView;
@@ -5302,14 +5344,19 @@
           doc.getElementById("appMenu-print-button2") ||
           doc.getElementById("appMenu-settings-button");
 
-        let mBtn = doc.getElementById("appMenu-lc-memory-button");
+        let mBtn = existingMemBtn;
         if (!mBtn) {
           mBtn = doc.createXULElement("toolbarbutton");
           mBtn.id = "appMenu-lc-memory-button";
           mBtn.className = "subviewbutton subviewbutton-iconic";
           mBtn.setAttribute("image", BROOM_ICON_SVG);
           mBtn.setAttribute("closemenu", "none");
-          mBtn.setAttribute("label", "Очистить память");
+          mBtn.setAttribute(
+            "label",
+            lastMemSnap && lastMemSnap.displayBytes > 0
+              ? `Очистить память · ${formatRam(lastMemSnap.displayBytes)}`
+              : "Очистить память"
+          );
           mBtn.setAttribute(
             "tooltiptext",
             "LittleChrome Memory Saver — очистить ОЗУ и усыпить фоновые вкладки"
@@ -5325,9 +5372,8 @@
             body.appendChild(mBtn);
           }
         }
-        refreshMemoryBtn(true);
 
-        if (!doc.getElementById("appMenu-lc-translate-button")) {
+        if (!existingTrBtn) {
           const tBtn = doc.createXULElement("toolbarbutton");
           tBtn.id = "appMenu-lc-translate-button";
           tBtn.className = "subviewbutton";
@@ -5358,13 +5404,12 @@
         }
       };
       const startAppMenuLiveTimer = () => {
-        if (
-          !doc.getElementById("appMenu-lc-memory-button") ||
-          !doc.getElementById("appMenu-lc-translate-button")
-        ) {
-          syncAppMenuCustomItems();
+        syncAppMenuCustomItems();
+        const nowTs = Date.now();
+        if (nowTs - lastAppMenuMemFetchAt >= 3000) {
+          lastAppMenuMemFetchAt = nowTs;
+          refreshMemoryBtn(false);
         }
-        refreshMemoryBtn(true);
         if (appMenuLiveTimer) return;
         appMenuLiveTimer = win.setInterval(() => {
           const popup = getAppMenuPopup();
@@ -5372,72 +5417,31 @@
             stopAppMenuLiveTimer();
             return;
           }
-          refreshMemoryBtn(true);
-        }, 1000);
+          lastAppMenuMemFetchAt = Date.now();
+          refreshMemoryBtn(false);
+        }, 5000);
       };
       const attachAppMenuPopupListeners = () => {
         const popup = getAppMenuPopup();
         if (popup && !popup.__lcHideBmAttached) {
           popup.__lcHideBmAttached = true;
           popup.addEventListener("popupshowing", syncAppMenuCustomItems);
-          popup.addEventListener("ViewShowing", syncAppMenuCustomItems);
           popup.addEventListener("popupshown", startAppMenuLiveTimer);
           popup.addEventListener("popuphiding", stopAppMenuLiveTimer);
           popup.addEventListener("popuphidden", stopAppMenuLiveTimer);
         }
       };
       attachAppMenuPopupListeners();
-      const menuBtn = doc.getElementById("PanelUI-menu-button");
-      if (menuBtn && !menuBtn.__lcHideBmAttached) {
-        menuBtn.__lcHideBmAttached = true;
-        const onMenuTrigger = () => {
-          attachAppMenuPopupListeners();
-          win.setTimeout(() => {
-            attachAppMenuPopupListeners();
-            syncAppMenuCustomItems();
-          }, 0);
-          win.setTimeout(() => {
-            attachAppMenuPopupListeners();
-            syncAppMenuCustomItems();
-          }, 50);
-        };
-        menuBtn.addEventListener("mousedown", onMenuTrigger);
-        menuBtn.addEventListener("command", onMenuTrigger);
-      }
-      // На случай ленивой инициализации #appMenu-popup/#appMenu-mainView (особенно в новых окнах Инкогнито)
+      // Единый лёгкий capture-слушатель только на случай ленивой инициализации #appMenu-popup (Инкогнито)
       if (!doc.__lcAppMenuDocCaptureAttached) {
         doc.__lcAppMenuDocCaptureAttached = true;
-        const isAppMenuTarget = (t) =>
-          Boolean(
-            t &&
-              (t.id === "appMenu-popup" ||
-                t.id === "appMenu-mainView" ||
-                t.closest?.("#appMenu-popup"))
-          );
         doc.addEventListener(
           "popupshowing",
           (ev) => {
-            if (!isAppMenuTarget(ev.target)) return;
+            const t = ev.target;
+            if (!t || t.id !== "appMenu-popup") return;
             attachAppMenuPopupListeners();
             syncAppMenuCustomItems();
-          },
-          true
-        );
-        doc.addEventListener(
-          "ViewShowing",
-          (ev) => {
-            if (!isAppMenuTarget(ev.target)) return;
-            attachAppMenuPopupListeners();
-            syncAppMenuCustomItems();
-          },
-          true
-        );
-        doc.addEventListener(
-          "popupshown",
-          (ev) => {
-            if (!isAppMenuTarget(ev.target)) return;
-            attachAppMenuPopupListeners();
-            startAppMenuLiveTimer();
           },
           true
         );
@@ -5672,14 +5676,18 @@
           commitBytes: commitBytes || wsBytes || displayBytes,
         };
         if (!memCleanBusy && Date.now() >= memFlashUntil) {
-          setMenuMemVisual(`Очистить память · ${formatRam(displayBytes)}`, "");
-          btn.setAttribute(
-            "tooltiptext",
+          const nextLabel = `Очистить память · ${formatRam(displayBytes)}`;
+          if (btn.getAttribute("label") !== nextLabel) {
+            setMenuMemVisual(nextLabel, "");
+          }
+          const nextTip =
             `LittleChrome Memory Saver (Rust Engine)\n` +
-              `ОЗУ (Private WS / Диспетчер задач): ${formatRam(displayBytes)}\n` +
-              `Общий Working Set: ${formatRam(lastMemSnap.wsBytes)}\n` +
-              `Выделено (Private Commit): ${formatRam(lastMemSnap.commitBytes)}`
-          );
+            `ОЗУ (Private WS / Диспетчер задач): ${formatRam(displayBytes)}\n` +
+            `Общий Working Set: ${formatRam(lastMemSnap.wsBytes)}\n` +
+            `Выделено (Private Commit): ${formatRam(lastMemSnap.commitBytes)}`;
+          if (btn.getAttribute("tooltiptext") !== nextTip) {
+            btn.setAttribute("tooltiptext", nextTip);
+          }
         }
       }
 
@@ -5712,10 +5720,7 @@
         applyMemSnapToBtn(btn, displayBytes, wsBytes, commitBytes);
       }
 
-      // Стабилизатор ОЗУ против плавного дрейфа памяти на любой вкладке (about:home, Spotify и др.):
-      // раз в 45с проверяет прирост Private WS; НЕ вызывает foreground heap-minimize (чтобы не провоцировать
-      // скачки +190 МБ и 14% CPU в Spotify!), а применяет чистый zero-CPU OS Working Set trim через Rust-движок.
-      let lastSteadyPrivBytes = 0;
+      // Пассивное обновление индикатора ОЗУ в меню раз в 60с (без конкурирующих purge — единственный авторитет трима — Rust Governor).
       const steadyRamTimer = win.setInterval(async () => {
         try {
           if (isTabDragActive(win) || win.windowState === win.STATE_MINIMIZED) return;
@@ -5729,261 +5734,123 @@
             snap.working_set_bytes || curPriv,
             snap.commit_bytes || curPriv
           );
-          if (lastSteadyPrivBytes === 0) {
-            lastSteadyPrivBytes = curPriv;
-            return;
-          }
-          const grewBy = curPriv - lastSteadyPrivBytes;
-          const activeSpec = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
-          const isHome = activeSpec === "about:home" || activeSpec === "about:newtab" || activeSpec === "about:blank";
-          const anyAudible = Array.from(win.gBrowser?.tabs || []).some(
-            (t) => t && (t.soundPlaying || t.hasAttribute("soundplaying"))
-          );
-          // Страхуем плавный дрейф ОЗУ мягким `post_load` purge (с соблюдением cooldown и активного ввода).
-          const ceilingBytes = anyAudible
-            ? 260 * 1024 * 1024
-            : isHome
-              ? 130 * 1024 * 1024
-              : 180 * 1024 * 1024;
-          if ((curPriv > ceilingBytes && grewBy >= 25 * 1024 * 1024) || curPriv > ceilingBytes + 30 * 1024 * 1024) {
-            if (!isTabDragActive(win)) {
-              await fetch("http://127.0.0.1:8765/api/engine/purge", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ mode: "post_load", exclude_pids: [] }),
-              }).catch(() => {});
-              invalidateRustMemCache();
-              const after = await fetchRustEngineMemorySummary(true);
-              if (after && after.private_ws_bytes > 0) {
-                lastSteadyPrivBytes = after.private_ws_bytes;
-                applyMemSnapToBtn(
-                  getMenuMemBtn(),
-                  after.private_ws_bytes,
-                  after.working_set_bytes,
-                  after.commit_bytes
-                );
-              }
-            }
-          } else if (curPriv < lastSteadyPrivBytes) {
-            lastSteadyPrivBytes = curPriv;
-          }
         } catch {}
-      }, 90000);
+      }, 60000);
 
-      // Гидрационно-адаптивный неблокирующий пост-нагрузочный сброс кэшей (Home & SPA / Spotify):
-      // координируется с Rust-губернатором через `mode: "post_load"` (`curPriv >= 88 МБ` после мягкого `heap-minimize`),
-      // а после 1-го сброса делает лёгкую проверку на +5.5с (и до +8.5с при продолжающемся росте),
-      // срабатывая повторно ТОЛЬКО при реальном пост-гидрационном росте >= 150 МБ и +55 МБ через >= 7с.
+      // Однократный неблокирующий пост-нагрузочный декоммит (heap-minimize без сброса imgCache/cache2) + `post_load` purge:
+      // +1500 мс после STATE_STOP, плюс одна опциональная проверка поздней SPA-гидрации на +6000 мс.
       const MB = 1024 * 1024;
       let postLoadSettleTimer = null;
+      let navFallbackTimer = null;
       let postLoadSettleSeq = 0;
-      let lastPostLoadShedAt = 0;
       let lastPostShedPrivBytes = 0;
-      let lastPostLoadUri = "";
 
       const isPrefsTabUri = (uri) =>
         typeof uri === "string" &&
         (uri.startsWith("about:preferences") || uri.startsWith("about:settings"));
 
-      const schedulePostLoadSettle = () => {
-        if (postLoadSettleTimer) win.clearTimeout(postLoadSettleTimer);
-        const seq = ++postLoadSettleSeq;
-        const startedAt = Date.now();
-        let prevPriv = null;
-        let checkIdx = 0;
-        let shedCount = 0;
-        let observerStage = 0;
-        const MAX_CHECKS = 6;
+      const hasAnyAudibleTab = () =>
+        Array.from(win.gBrowser?.tabs || []).some(
+          (t) => t && (t.soundPlaying || t.hasAttribute("soundplaying"))
+        );
 
-        const executePostLoadShed = async (settleWaitMs, fallbackPriv) => {
-          // Мягкий асинхронный `heap-minimize` (БЕЗ сброса imgCache/cache2, чтобы картинки не перегружались!):
-          // даём движку декоммитить отработанную кучу старта/гидрации до однократного `post_load` purge.
-          await sleepMs(Math.min(settleWaitMs, 450));
-          if (
-            seq !== postLoadSettleSeq ||
-            isTabDragActive(win) ||
-            win.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument
-          ) {
-            return null;
-          }
-
-          const activeUri = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
-          const anyAudible = Array.from(win.gBrowser?.tabs || []).some(
-            (t) => t && (t.soundPlaying || t.hasAttribute("soundplaying"))
-          );
-          if (!anyAudible && !isPrefsTabUri(activeUri)) {
-            triggerAsyncCacheShed(false);
-            await sleepMs(550);
-          }
-          if (
-            seq !== postLoadSettleSeq ||
-            isTabDragActive(win) ||
-            win.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument
-          ) {
-            return null;
-          }
-
-          let postPriv = fallbackPriv;
-          try {
-            const pResp = await fetch("http://127.0.0.1:8765/api/engine/purge", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ mode: "post_load", exclude_pids: [] }),
-            });
-            if (pResp.ok) {
-              const pData = await pResp.json();
-              if (
-                pData &&
-                Number.isFinite(pData.after_priv_ws_bytes) &&
-                pData.after_priv_ws_bytes > 0
-              ) {
-                postPriv = pData.after_priv_ws_bytes;
-              }
+      const postLoadPurgeOnce = async (fallbackPriv) => {
+        let postPriv = fallbackPriv;
+        try {
+          const pResp = await fetch("http://127.0.0.1:8765/api/engine/purge", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mode: "post_load", exclude_pids: [] }),
+          });
+          if (pResp.ok) {
+            const pData = await pResp.json().catch(() => null);
+            if (
+              pData &&
+              Number.isFinite(pData.after_priv_ws_bytes) &&
+              pData.after_priv_ws_bytes > 0
+            ) {
+              postPriv = pData.after_priv_ws_bytes;
+              applyMemSnapToBtn(
+                getMenuMemBtn(),
+                postPriv,
+                pData.after_ws_bytes || postPriv,
+                pData.after_commit_bytes || postPriv
+              );
             }
-          } catch {}
-
-          invalidateRustMemCache();
-          await sleepMs(250);
-          const afterSnap = await fetchRustEngineMemorySummary(true);
-          if (afterSnap && afterSnap.private_ws_bytes > 0) {
-            postPriv = afterSnap.private_ws_bytes;
-            applyMemSnapToBtn(
-              getMenuMemBtn(),
-              afterSnap.private_ws_bytes,
-              afterSnap.working_set_bytes,
-              afterSnap.commit_bytes
-            );
           }
-          lastPostShedPrivBytes = postPriv;
-          lastPostLoadShedAt = Date.now();
-          lastPostLoadUri = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
-          shedCount++;
-          refreshMemoryBtn(true);
-          return postPriv;
-        };
+        } catch {}
+        invalidateRustMemCache();
+        return postPriv;
+      };
 
-        const runPostShedObserver = async () => {
+      const schedulePostLoadSettle = (allowStuckLoad = false) => {
+        if (postLoadSettleTimer) {
+          win.clearTimeout(postLoadSettleTimer);
           postLoadSettleTimer = null;
-          if (seq !== postLoadSettleSeq) return;
-          if (isTabDragActive(win)) {
-            if (observerStage === 1) {
-              observerStage = 2;
-              postLoadSettleTimer = win.setTimeout(runPostShedObserver, 3000);
-            }
-            return;
-          }
+        }
+        const seq = ++postLoadSettleSeq;
+
+        const isSettledAndSafe = () =>
+          seq === postLoadSettleSeq &&
+          !win.closed &&
+          !isTabDragActive(win) &&
+          (allowStuckLoad || !win.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument);
+
+        const runLateSpaCheck = async () => {
+          postLoadSettleTimer = null;
+          if (!isSettledAndSafe()) return;
           try {
-            const snap = await fetchRustEngineMemorySummary(true);
-            if (seq !== postLoadSettleSeq || !snap || !snap.ok) return;
+            const snap = await fetchRustEngineMemorySummary(false);
+            if (!isSettledAndSafe() || !snap || !snap.ok) return;
             const curPriv =
               snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap.working_set_bytes || 0;
-            const sinceLastShed = Date.now() - lastPostLoadShedAt;
-            const needsSecondShed =
-              curPriv >= 150 * MB &&
-              curPriv > lastPostShedPrivBytes + 55 * MB &&
-              sinceLastShed >= 7000;
-            if (needsSecondShed) {
-              await executePostLoadShed(950, curPriv);
-              return;
-            }
-            // Если на +5.5с память продолжает расти (многоэтапная гидрация SPA), делаем один финальный замер на +8.5с
-            const stillClimbing =
-              prevPriv !== null &&
-              curPriv > prevPriv + 12 * MB &&
-              curPriv > lastPostShedPrivBytes + 25 * MB;
-            prevPriv = curPriv;
-            if (observerStage === 1 && stillClimbing) {
-              observerStage = 2;
-              postLoadSettleTimer = win.setTimeout(runPostShedObserver, 3000);
+            const activeUri = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
+            const anyAudible = hasAnyAudibleTab();
+            if (
+              !isPrefsTabUri(activeUri) &&
+              !anyAudible &&
+              curPriv > lastPostShedPrivBytes + 50 * MB &&
+              curPriv > 130 * MB
+            ) {
+              triggerAsyncCacheShed(false);
+              await sleepMs(600);
+              if (!isSettledAndSafe() || hasAnyAudibleTab()) return;
+              lastPostShedPrivBytes = await postLoadPurgeOnce(curPriv);
+            } else if (anyAudible && curPriv > 140 * MB) {
+              lastPostShedPrivBytes = await postLoadPurgeOnce(curPriv);
             }
           } catch {}
         };
 
-        const runSettleCheck = async () => {
+        const runSettleOnce = async () => {
           postLoadSettleTimer = null;
-          if (seq !== postLoadSettleSeq) return;
-          if (isTabDragActive(win)) {
-            if (checkIdx < MAX_CHECKS) {
-              postLoadSettleTimer = win.setTimeout(runSettleCheck, 1800);
-            }
-            return;
-          }
-
+          if (!isSettledAndSafe()) return;
           try {
-            const rustMem = await fetchRustEngineMemory(true);
-            if (seq !== postLoadSettleSeq) return;
-            if (!rustMem || !rustMem.ok) {
-              if (checkIdx < MAX_CHECKS) {
-                postLoadSettleTimer = win.setTimeout(runSettleCheck, 1800);
-              }
-              return;
-            }
-
-            checkIdx++;
+            const snap = await fetchRustEngineMemorySummary(false);
+            if (!isSettledAndSafe() || !snap || !snap.ok) return;
             const curPriv =
-              rustMem.private_ws_bytes > 0
-                ? rustMem.private_ws_bytes
-                : rustMem.working_set_bytes || 0;
-            const gpuCommit = Array.isArray(rustMem.processes)
-              ? rustMem.processes.reduce(
-                  (mx, p) => (p && p.role === "gpu" && p.commit_bytes > mx ? p.commit_bytes : mx),
-                  0
-                )
-              : 0;
+              snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap.working_set_bytes || 0;
+            const activeUri = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
+            const anyAudible = hasAnyAudibleTab();
 
-            const now = Date.now();
-            const curUri = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
-            const uriChanged = Boolean(curUri && lastPostLoadUri && curUri !== lastPostLoadUri);
-            const minShedCooldownMs = uriChanged ? 15000 : 30000;
-            const sinceLastShed = now - lastPostLoadShedAt;
-            const spikeRearmAllowed =
-              lastPostLoadShedAt > 0 &&
-              sinceLastShed >= 18000 &&
-              curPriv > lastPostShedPrivBytes + 140 * MB;
-
-            if (lastPostLoadShedAt > 0 && sinceLastShed < minShedCooldownMs && !spikeRearmAllowed) {
-              prevPriv = curPriv;
-              if (checkIdx < MAX_CHECKS) {
-                postLoadSettleTimer = win.setTimeout(runSettleCheck, 1800);
+            if (!isPrefsTabUri(activeUri) && !anyAudible && curPriv > 70 * MB) {
+              triggerAsyncCacheShed(false);
+              await sleepMs(600);
+              if (!isSettledAndSafe()) return;
+              lastPostShedPrivBytes = await postLoadPurgeOnce(curPriv);
+              if (seq === postLoadSettleSeq && !win.closed) {
+                postLoadSettleTimer = win.setTimeout(runLateSpaCheck, 6000);
               }
-              return;
-            }
-
-            const elapsed = now - startedAt;
-            const stabilizedAndHeavy =
-              prevPriv !== null &&
-              Math.abs(curPriv - prevPriv) < 16 * MB &&
-              (curPriv >= 88 * MB || gpuCommit > 160 * MB);
-            const overdueAndHeavy = elapsed >= 7500 && curPriv > 240 * MB;
-            prevPriv = curPriv;
-
-            if (stabilizedAndHeavy || overdueAndHeavy) {
-              if (isTabDragActive(win)) return;
-              const anyAudible = Array.from(win.gBrowser?.tabs || []).some(
-                (t) => t && (t.soundPlaying || t.hasAttribute("soundplaying"))
-              );
-              if (anyAudible && curPriv < 220 * MB) {
-                return;
+            } else if (anyAudible && curPriv > 130 * MB) {
+              lastPostShedPrivBytes = await postLoadPurgeOnce(curPriv);
+              if (seq === postLoadSettleSeq && !win.closed) {
+                postLoadSettleTimer = win.setTimeout(runLateSpaCheck, 6000);
               }
-              const postPriv = await executePostLoadShed(1300, curPriv);
-              if (postPriv !== null && shedCount === 1 && seq === postLoadSettleSeq) {
-                prevPriv = postPriv;
-                observerStage = 1;
-                postLoadSettleTimer = win.setTimeout(runPostShedObserver, 5500);
-              }
-              return;
-            }
-
-            if (checkIdx < MAX_CHECKS) {
-              const nextDelay = checkIdx === 1 && !isPrefsTabUri(curUri) ? 1500 : 1800;
-              postLoadSettleTimer = win.setTimeout(runSettleCheck, nextDelay);
             }
           } catch {}
         };
 
-        const initUri = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
-        const firstDelay = isPrefsTabUri(initUri) ? 9000 : 1500;
-        postLoadSettleTimer = win.setTimeout(runSettleCheck, firstDelay);
+        postLoadSettleTimer = win.setTimeout(runSettleOnce, 1500);
       };
 
       const postLoadProgressListener = {
@@ -5992,12 +5859,32 @@
           const STOP = Ci.nsIWebProgressListener.STATE_STOP;
           const DOC = Ci.nsIWebProgressListener.STATE_IS_DOCUMENT;
           if ((stateFlags & START) && (stateFlags & DOC) && webProgress?.isTopLevel) {
-            // Сразу регистрируем active_tab_pid + navigating до начала загрузки HTML/картинок, чтобы контент-процесс не попал в EcoQoS и получил 5с nav-grace!
+            if (postLoadSettleTimer) {
+              win.clearTimeout(postLoadSettleTimer);
+              postLoadSettleTimer = null;
+            }
+            if (navFallbackTimer) {
+              win.clearTimeout(navFallbackTimer);
+              navFallbackTimer = null;
+            }
+            postLoadSettleSeq++;
+            // Сразу регистрируем active_tab_pid + navigating до начала загрузки HTML/картинок, чтобы контент-процесс не попал в EcoQoS и получил nav-grace!
             pushEngineContext(win, { navigating: true, force: true });
             win.setTimeout(() => pushEngineContext(win), 150);
+            // Фолбэк для SPA вроде Spotify, где STATE_STOP может не прийти из-за long-poll/стримов
+            navFallbackTimer = win.setTimeout(() => {
+              navFallbackTimer = null;
+              if (win.closed) return;
+              pushEngineContext(win, { navigating: false, force: true });
+              schedulePostLoadSettle(true);
+            }, 6000);
           } else if ((stateFlags & STOP) && (stateFlags & DOC) && webProgress?.isTopLevel) {
-            pushEngineContext(win, { navigating: false });
-            schedulePostLoadSettle();
+            if (navFallbackTimer) {
+              win.clearTimeout(navFallbackTimer);
+              navFallbackTimer = null;
+            }
+            pushEngineContext(win, { navigating: false, force: true });
+            schedulePostLoadSettle(false);
           }
         },
       };
@@ -6009,8 +5896,11 @@
           pushEngineContext(win);
         });
       } catch {}
-      // Однократное планирование на случай, если стартовая вкладка успела завершить STATE_STOP до подключения bootstrap
-      schedulePostLoadSettle();
+      // Однократное планирование для не-домашней стартовой вкладки (about:home/about:newtab очищается после teardownDevTools)
+      const initStartupUri = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
+      if (initStartupUri !== "about:home" && initStartupUri !== "about:newtab") {
+        schedulePostLoadSettle();
+      }
 
       // Если из прошлой сессии восстановилась устаревшая вкладка moz-extension://.../newtab.html —
       // аккуратно возвращаем её на чистую домашнюю страницу LittleChrome (about:home).
@@ -6066,6 +5956,10 @@
           if (postLoadSettleTimer) {
             win.clearTimeout(postLoadSettleTimer);
             postLoadSettleTimer = null;
+          }
+          if (navFallbackTimer) {
+            win.clearTimeout(navFallbackTimer);
+            navFallbackTimer = null;
           }
           try {
             win.gBrowser.removeTabsProgressListener(postLoadProgressListener);
@@ -6237,6 +6131,53 @@
     }
   }
 
+  // Однократная очистка стартовых компартментов (DevToolsServer / Loader.sys.mjs) через +2000 мс
+  // на спокойной about:home / about:newtab (сбрасывает ~25-40 МБ реального Commit без релоада).
+  let startupHomeCleanupScheduled = false;
+  const scheduleStartupHomeCleanup = (delayMs = 2000) => {
+    if (startupHomeCleanupScheduled) return;
+    startupHomeCleanupScheduled = true;
+    const isHomeUri = (uri) => uri === "about:home" || uri === "about:newtab";
+    const runStartupHomeCleanup = async () => {
+      try {
+        const w = Services.wm.getMostRecentWindow("navigator:browser");
+        if (!w || w.closed || isTabDragActive(w)) return;
+        const activeUri = w.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
+        const isLoading = Boolean(w.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument);
+        if (!isHomeUri(activeUri) || isLoading) return;
+        triggerAsyncCacheShed(false);
+        await sleepMs(600);
+        if (w.closed || isTabDragActive(w)) return;
+        const postUri = w.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
+        const postLoading = Boolean(w.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument);
+        if (!isHomeUri(postUri) || postLoading) return;
+        await fetch("http://127.0.0.1:8765/api/engine/purge", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: "post_load", exclude_pids: [] }),
+        }).catch(() => {});
+        invalidateRustMemCache();
+      } catch {}
+    };
+    const w = Services.wm.getMostRecentWindow("navigator:browser");
+    if (w && !w.closed) {
+      w.setTimeout(runStartupHomeCleanup, delayMs);
+    } else {
+      try {
+        const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+        globalThis.__lcStartupHomeCleanupTimer = timer;
+        timer.initWithCallback(
+          () => {
+            delete globalThis.__lcStartupHomeCleanupTimer;
+            runStartupHomeCleanup();
+          },
+          delayMs,
+          Ci.nsITimer.TYPE_ONE_SHOT
+        );
+      } catch {}
+    }
+  };
+
   // В продакшн-запуске (без явного --rdp-port) закрываем DevToolsServer детерминированно
   // через 100мс после сигнала от лаунчера (`__lcTeardownRdp`) + страховочный fallback 5с.
   if (globalThis.__lcCloseRdpAfterInit === true) {
@@ -6244,60 +6185,64 @@
     const teardownDevTools = () => {
       if (rdpDestroyed) return;
       rdpDestroyed = true;
-      const tryDestroy = (srv) => {
-        if (!srv) return false;
-        const wasActive = Boolean(srv.initialized || (srv._listeners && srv._listeners.length > 0));
-        if (typeof srv.destroy === "function") {
-          try {
-            srv.destroy();
-          } catch {}
-        }
-        if (typeof srv.closeAllSocketListeners === "function") {
-          try {
-            srv.closeAllSocketListeners();
-          } catch {}
-        }
-        return wasActive;
-      };
-      // 1. Основной путь Gecko 163 (--start-debugger-server использует общий Loader.sys.mjs)
       try {
-        const loaderMod = ChromeUtils.importESModule(
-          "resource://devtools/shared/loader/Loader.sys.mjs"
-        );
-        const req = loaderMod?.require || loaderMod?.loader?.require;
-        if (typeof req === "function") {
-          const srvMod = req("devtools/server/devtools-server");
-          if (tryDestroy(srvMod?.DevToolsServer)) return;
-        }
-      } catch {}
-      // 2. Резервный путь через общий DistinctSystemPrincipalLoader (если сервер поднят в отдельном principal loader)
-      try {
-        const distinctMod = ChromeUtils.importESModule(
-          "resource://devtools/shared/loader/DistinctSystemPrincipalLoader.sys.mjs"
-        );
-        if (typeof distinctMod?.useDistinctSystemPrincipalLoader === "function") {
-          const requester = {};
-          const distinctLoader = distinctMod.useDistinctSystemPrincipalLoader(requester);
-          try {
-            const req = distinctLoader?.require;
-            if (typeof req === "function") {
-              const srvMod = req("devtools/server/devtools-server");
-              if (tryDestroy(srvMod?.DevToolsServer)) return;
-            }
-          } finally {
+        const tryDestroy = (srv) => {
+          if (!srv) return false;
+          const wasActive = Boolean(srv.initialized || (srv._listeners && srv._listeners.length > 0));
+          if (typeof srv.destroy === "function") {
             try {
-              distinctMod.releaseDistinctSystemPrincipalLoader?.(requester);
+              srv.destroy();
             } catch {}
           }
-        }
-      } catch {}
-      // 3. Fallback для будущих версий Gecko с прямым ESM-модулем
-      try {
-        const mod = ChromeUtils.importESModule(
-          "resource://devtools/server/devtools-server.sys.mjs"
-        );
-        tryDestroy(mod?.DevToolsServer);
-      } catch {}
+          if (typeof srv.closeAllSocketListeners === "function") {
+            try {
+              srv.closeAllSocketListeners();
+            } catch {}
+          }
+          return wasActive;
+        };
+        // 1. Основной путь Gecko 163 (--start-debugger-server использует общий Loader.sys.mjs)
+        try {
+          const loaderMod = ChromeUtils.importESModule(
+            "resource://devtools/shared/loader/Loader.sys.mjs"
+          );
+          const req = loaderMod?.require || loaderMod?.loader?.require;
+          if (typeof req === "function") {
+            const srvMod = req("devtools/server/devtools-server");
+            if (tryDestroy(srvMod?.DevToolsServer)) return;
+          }
+        } catch {}
+        // 2. Резервный путь через общий DistinctSystemPrincipalLoader (если сервер поднят в отдельном principal loader)
+        try {
+          const distinctMod = ChromeUtils.importESModule(
+            "resource://devtools/shared/loader/DistinctSystemPrincipalLoader.sys.mjs"
+          );
+          if (typeof distinctMod?.useDistinctSystemPrincipalLoader === "function") {
+            const requester = {};
+            const distinctLoader = distinctMod.useDistinctSystemPrincipalLoader(requester);
+            try {
+              const req = distinctLoader?.require;
+              if (typeof req === "function") {
+                const srvMod = req("devtools/server/devtools-server");
+                if (tryDestroy(srvMod?.DevToolsServer)) return;
+              }
+            } finally {
+              try {
+                distinctMod.releaseDistinctSystemPrincipalLoader?.(requester);
+              } catch {}
+            }
+          }
+        } catch {}
+        // 3. Fallback для будущих версий Gecko с прямым ESM-модулем
+        try {
+          const mod = ChromeUtils.importESModule(
+            "resource://devtools/server/devtools-server.sys.mjs"
+          );
+          tryDestroy(mod?.DevToolsServer);
+        } catch {}
+      } finally {
+        scheduleStartupHomeCleanup(2000);
+      }
     };
     const scheduleRdpTeardown = (delayMs) => {
       if (rdpDestroyed) return;
@@ -6327,6 +6272,8 @@
       return "teardown_scheduled";
     };
     scheduleRdpTeardown(5000);
+  } else {
+    scheduleStartupHomeCleanup(2000);
   }
 
   return "littlechrome_runtime_ok";

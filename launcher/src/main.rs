@@ -672,6 +672,38 @@ fn remove_stale_policies_json(runtime_dir: &Path) {
     }
 }
 
+const AUTOCONFIG_JS_CONTENT: &str = concat!(
+    "pref(\"general.config.filename\", \"littlechrome.cfg\");\n",
+    "pref(\"general.config.obscure_value\", 0);\n",
+);
+
+const LITTLECHROME_CFG_CONTENT: &str = concat!(
+    "// LittleChrome built-in default preferences (user choices in about:preferences persist)\n",
+    "defaultPref(\"dom.security.https_only_mode\", true);\n",
+    "defaultPref(\"dom.security.https_only_mode_pbm\", false);\n",
+    "defaultPref(\"dom.security.https_only_mode_ever_enabled\", true);\n",
+    "defaultPref(\"dom.security.https_only_mode_ever_enabled_pbm\", false);\n",
+);
+
+/// Гарантирует встроенные настройки по умолчанию через Gecko AutoConfig
+/// (`runtime\defaults\pref\autoconfig.js` + `runtime\littlechrome.cfg`, строго LF `\n`).
+/// НЕ использует `policies.json` и НЕ вызывает баннер «Браузером управляет ваша организация».
+/// Пользовательские изменения в `about:preferences` свободно переопределяют `defaultPref(...)`.
+fn ensure_bundled_default_prefs(runtime_dir: &Path) {
+    let pref_dir = runtime_dir.join("defaults").join("pref");
+    let autoconfig_path = pref_dir.join("autoconfig.js");
+    if std::fs::read(&autoconfig_path).ok().as_deref() != Some(AUTOCONFIG_JS_CONTENT.as_bytes()) {
+        if std::fs::create_dir_all(&pref_dir).is_ok() {
+            let _ = std::fs::write(&autoconfig_path, AUTOCONFIG_JS_CONTENT.as_bytes());
+        }
+    }
+
+    let cfg_path = runtime_dir.join("littlechrome.cfg");
+    if std::fs::read(&cfg_path).ok().as_deref() != Some(LITTLECHROME_CFG_CONTENT.as_bytes()) {
+        let _ = std::fs::write(&cfg_path, LITTLECHROME_CFG_CONTENT.as_bytes());
+    }
+}
+
 /// Автоисправление зависшего обновления Gecko со статусом `pending-service` -> `pending`
 /// строго для каталога `runtime_dir` самого LittleChrome (по точному CityHash64 v1.0.3,
 /// никогда не затрагивая системный Firefox).
@@ -851,6 +883,7 @@ fn main() {
         .map_or(false, |p| paths_refer_to_same_dir(p, &bundled_runtime_dir));
     if is_bundled_runtime {
         remove_stale_policies_json(&bundled_runtime_dir);
+        ensure_bundled_default_prefs(&bundled_runtime_dir);
         heal_pending_service_updates(&bundled_runtime_dir, &logger);
     }
     let launch_bin = firefox_bin.clone();
@@ -882,8 +915,10 @@ fn main() {
         .arg(&profile_dir)
         .arg("-no-remote")
         .arg("-wait-for-browser")
+        .arg("--allow-downgrade")
         .arg("--start-debugger-server")
         .arg(rdp_port.to_string())
+        .env("MOZ_ALLOW_DOWNGRADE", "1")
         .env("MOZ_CRASHREPORTER_DISABLE", "1")
         .env("MOZ_DISABLE_CONTENT_SANDBOX_TELEMETRY", "1")
         .stdin(Stdio::null())
@@ -1054,6 +1089,7 @@ fn main() {
                 );
                 if is_bundled_runtime {
                     remove_stale_policies_json(&bundled_runtime_dir);
+                    ensure_bundled_default_prefs(&bundled_runtime_dir);
                 }
                 let _ = firefox::sync_profile(&template_dir, &profile_dir, Some(&ico_path));
                 win_brand::sync_all_muicache_names(&project_root, &current_exe, Some(&firefox_bin));
@@ -1170,5 +1206,57 @@ mod tests {
             ),
             "EDD23A5D540DA57A"
         );
+    }
+
+    #[test]
+    fn test_ensure_bundled_default_prefs_autoconfig_lf_and_idempotent() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lc_autoconfig_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        ensure_bundled_default_prefs(&tmp);
+
+        let autoconfig_path = tmp.join("defaults").join("pref").join("autoconfig.js");
+        let cfg_path = tmp.join("littlechrome.cfg");
+        let policies_path = tmp.join("distribution").join("policies.json");
+
+        assert!(autoconfig_path.is_file());
+        assert!(cfg_path.is_file());
+        assert!(
+            !policies_path.exists(),
+            "ensure_bundled_default_prefs must NEVER create policies.json"
+        );
+
+        let ac_bytes = std::fs::read(&autoconfig_path).unwrap();
+        let cfg_bytes = std::fs::read(&cfg_path).unwrap();
+
+        assert_eq!(ac_bytes, AUTOCONFIG_JS_CONTENT.as_bytes());
+        assert_eq!(cfg_bytes, LITTLECHROME_CFG_CONTENT.as_bytes());
+        assert!(!ac_bytes.contains(&b'\r'), "autoconfig.js must use strict LF");
+        assert!(!cfg_bytes.contains(&b'\r'), "littlechrome.cfg must use strict LF");
+        assert!(
+            std::str::from_utf8(&cfg_bytes).unwrap().starts_with("//"),
+            "Gecko AutoConfig .cfg must begin with a comment line"
+        );
+
+        // Idempotent second call leaves exact bytes intact
+        ensure_bundled_default_prefs(&tmp);
+        assert_eq!(std::fs::read(&autoconfig_path).unwrap(), ac_bytes);
+        assert_eq!(std::fs::read(&cfg_path).unwrap(), cfg_bytes);
+        assert!(!policies_path.exists());
+
+        // Self-heals CRLF or corrupted content
+        std::fs::write(
+            &autoconfig_path,
+            AUTOCONFIG_JS_CONTENT.replace('\n', "\r\n"),
+        )
+        .unwrap();
+        ensure_bundled_default_prefs(&tmp);
+        assert_eq!(std::fs::read(&autoconfig_path).unwrap(), ac_bytes);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -144,6 +144,7 @@ user_pref("browser.newtabpage.activity-stream.asrouter.providers.cfr", "{}");
 user_pref("browser.newtabpage.activity-stream.asrouter.providers.onboarding", "{}");
 user_pref("browser.newtabpage.activity-stream.asrouter.providers.message-groups", "{}");
 user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("browser.startup.preXulSkeletonUI", false);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("toolkit.startup.max_resumed_crashes", -1);
 user_pref("browser.sessionstore.resume_from_crash", false);
@@ -212,12 +213,15 @@ user_pref("browser.urlbar.suggest.addons", false);
 user_pref("browser.urlbar.suggest.mdn", false);
 user_pref("browser.urlbar.suggest.pocket", false);
 user_pref("general.smoothScroll", true);
+user_pref("toolkit.cosmeticAnimations.enabled", false);
+user_pref("widget.windows.mica", false);
+user_pref("widget.windows.mica.popups", 0);
 user_pref("browser.tabs.closeWindowWithLastTab", true);
 
 // --- 10. Упрощение процессов Gecko (без утечки D3D11 Commit) + плавность 165 Гц ---
 // Выделенный GPU-композитор WebRender (`layers.gpu-process.enabled = true`) предотвращает
-// утечку D3D11-текстур в Parent и держит 165 Гц без рывков, а WebExtensions / Socket /
-// Utility / RDD / PrivilegedMozilla / ML-Inference отключены (5–6 процессов вместо 8–10!).
+// утечку D3D11-текстур в Parent и держит 165 Гц без рывков, RDD включён для декодирования
+// видео (VP8/VP9/AV1/WebM), а WebExtensions / Socket / Utility / PrivilegedMozilla / ML отключены.
 user_pref("layers.gpu-process.enabled", true);
 user_pref("gfx.webrender.compositor", true);
 user_pref("gfx.webrender.precache-shaders", false);
@@ -226,7 +230,7 @@ user_pref("apz.frame_delay.enabled", false);
 user_pref("extensions.webextensions.remote", false);
 user_pref("network.process.enabled", false);
 user_pref("network.http.network_access_on_socket_process.enabled", false);
-user_pref("media.rdd-process.enabled", false);
+user_pref("media.rdd-process.enabled", true);
 user_pref("media.utility-process.enabled", false);
 user_pref("media.utility-mf-cdm.enabled", false);
 user_pref("media.utility-applemedia.enabled", false);
@@ -276,21 +280,27 @@ user_pref("browser.cache.memory.capacity", 2048);
 user_pref("browser.cache.memory.max_entry_size", 512);
 user_pref("image.mem.discardable", true);
 user_pref("image.mem.animated.discardable", true);
-user_pref("image.mem.surfacecache.max_size_kb", 6144);
-user_pref("image.mem.surfacecache.min_expiration_ms", 10000);
+user_pref("image.mem.surfacecache.max_size_kb", 4096);
+user_pref("image.mem.surfacecache.min_expiration_ms", 6000);
 user_pref("image.mem.surfacecache.discard_factor", 2);
 user_pref("image.mem.max_decoded_image_kb", 8192);
 user_pref("image.mem.decode_bytes_at_a_time", 524288);
-user_pref("image.mem.shared.unmap.min_expiration_ms", 10000);
+user_pref("image.mem.shared.unmap.min_expiration_ms", 6000);
 user_pref("image.mem.shared.unmap.force-enabled", true);
-user_pref("media.memory_cache_max_size", 2048);
-user_pref("media.memory_caches_combined_limit_kb", 4096);
+user_pref("media.memory_cache_max_size", 16384);
+user_pref("media.memory_caches_combined_limit_kb", 32768);
+user_pref("media.cache_size", 16384);
+user_pref("media.mediasource.eviction_threshold.audio", 4194304);
+user_pref("media.mediasource.eviction_threshold.video", 16777216);
 user_pref("media.cache_readahead_limit", 12);
 user_pref("media.cache_resume_threshold", 8);
 user_pref("media.suspend-bkgnd-video.enabled", true);
-user_pref("gfx.canvas.accelerated.cache-items", 256);
+user_pref("gfx.canvas.accelerated", false);
+user_pref("gfx.canvas.accelerated.cache-items", 64);
 user_pref("gfx.canvas.accelerated.cache-size", 4);
 user_pref("gfx.webrender.low-memory", true);
+user_pref("gfx.webrender.picture-tile-width", 512);
+user_pref("gfx.webrender.picture-tile-height", 256);
 user_pref("gfx.webrender.max-shared-surface-size", 1024);
 user_pref("gfx.webrender.program-binary-disk", true);
 user_pref("gfx.webrender.max-partial-present-rects", 4);
@@ -303,7 +313,7 @@ user_pref("browser.cache.disk.max_entry_size", 8192);
 user_pref("browser.cache.offline.enable", false);
 user_pref("network.buffer.cache.size", 32768);
 user_pref("network.buffer.cache.count", 48);
-user_pref("network.dnsCacheEntries", 2048);
+user_pref("network.dnsCacheEntries", 512);
 user_pref("network.dnsCacheExpiration", 600);
 user_pref("network.http.max-persistent-connections-per-server", 8);
 user_pref("network.ssl_tokens_cache_capacity", 1024);
@@ -317,23 +327,23 @@ user_pref("javascript.options.mem.gc_compacting", true);
 user_pref("javascript.options.mem.gc_per_zone", true);
 user_pref("javascript.options.mem.gc_incremental", true);
 user_pref("javascript.options.mem.gc_balanced_heap_limits", true);
-user_pref("javascript.options.mem.gc_high_frequency_heap_growth_max", 115);
-user_pref("javascript.options.mem.gc_high_frequency_heap_growth_min", 108);
-user_pref("javascript.options.mem.gc_low_frequency_heap_growth", 108);
+user_pref("javascript.options.mem.gc_high_frequency_heap_growth_max", 125);
+user_pref("javascript.options.mem.gc_high_frequency_heap_growth_min", 112);
+user_pref("javascript.options.mem.gc_low_frequency_heap_growth", 112);
 user_pref("javascript.options.mem.high_water_mark", 12);
 user_pref("javascript.options.mem.gc_allocation_threshold_mb", 8);
-user_pref("javascript.options.mem.gc_dynamic_heap_growth", false);
+user_pref("javascript.options.mem.gc_dynamic_heap_growth", true);
 user_pref("javascript.options.mem.gc_malloc_threshold_base_mb", 16);
 user_pref("javascript.options.mem.gc_min_empty_chunk_count", 0);
 user_pref("javascript.options.mem.gc_max_empty_chunk_count", 1);
-user_pref("javascript.options.mem.nursery.max_kb", 1024);
+user_pref("javascript.options.mem.nursery.max_kb", 2048);
 user_pref("javascript.options.mem.gc_incremental_slice_ms", 4);
 user_pref("javascript.options.compact_on_user_inactive", true);
-user_pref("javascript.options.compact_on_user_inactive_delay", 15000);
+user_pref("javascript.options.compact_on_user_inactive_delay", 8000);
 user_pref("javascript.options.blinterp.threshold", 10);
-user_pref("javascript.options.baselinejit.threshold", 1000);
-user_pref("javascript.options.ion.threshold", 2500);
-user_pref("javascript.options.wasm_optimizingjit", true);
+user_pref("javascript.options.baselinejit.threshold", 500);
+user_pref("javascript.options.ion.threshold", 4000);
+user_pref("javascript.options.wasm_optimizingjit", false);
 user_pref("javascript.options.discardSystemSource", true);
 user_pref("memory.ghost_window_timeout_seconds", 30);
 
@@ -417,8 +427,8 @@ user_pref("littlechrome.memorySaver.enabled", true);
 user_pref("littlechrome.memorySaver.idleMinutes", 2);
 
 // --- 11. Приватность Инкогнито, Поиск и DNS-over-HTTPS ---
-// Полный запрет сохранения файлов куки в режиме инкогнито (2 = BEHAVIOR_REJECT)
-user_pref("network.cookie.cookieBehavior.pbmode", 2);
+// Изоляция куки в инкогнито только в RAM (5 = Total Cookie Protection, без записи на диск)
+user_pref("network.cookie.cookieBehavior.pbmode", 5);
 user_pref("browser.privatebrowsing.forceMediaMemoryCache", true);
 // Отдельный поиск в режиме инкогнито (только DuckDuckGo или Tor)
 user_pref("browser.search.separatePrivateDefault", true);
@@ -427,11 +437,7 @@ user_pref("browser.search.separatePrivateDefault.ui.enabled", true);
 // Список провайдеров DNS-over-HTTPS для нативных настроек Firefox (Cloudflare, Google, OpenDNS — без NextDNS)
 user_pref("doh-rollout.provider-list", "[{\"id\":\"cloudflare\",\"uri\":\"https://mozilla.cloudflare-dns.com/dns-query\",\"UIName\":\"Cloudflare (1.1.1.1)\",\"http3First\":true,\"autoDefault\":true,\"canonicalName\":\"\"},{\"id\":\"google\",\"uri\":\"https://dns.google/dns-query\",\"UIName\":\"Google (8.8.8.8)\",\"http3First\":true,\"autoDefault\":false,\"canonicalName\":\"\"},{\"id\":\"opendns\",\"uri\":\"https://doh.opendns.com/dns-query\",\"UIName\":\"OpenDNS (208.67.222.222)\",\"http3First\":false,\"autoDefault\":false,\"canonicalName\":\"\"}]");
 user_pref("network.trr.default_provider_uri", "https://mozilla.cloudflare-dns.com/dns-query");
-// Принудительно включаем режим «Только HTTPS» во всех окнах (обычных и приватных)
-user_pref("dom.security.https_only_mode", true);
-user_pref("dom.security.https_only_mode_pbm", true);
-user_pref("dom.security.https_only_mode_ever_enabled", true);
-user_pref("dom.security.https_only_mode_ever_enabled_pbm", true);
+// Режим «Только HTTPS» задаётся через AutoConfig (defaultPref в littlechrome.cfg), чтобы выбор пользователя сохранялся!
 
 // --- 12. Отключение фоновых +30с задач обновлений / порталов / SafeBrowsing (Widevine DRM media.eme/gmp не затронуты) ---
 user_pref("extensions.update.enabled", false);

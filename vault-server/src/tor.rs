@@ -1,6 +1,7 @@
 //! Ленивый менеджер встроенного Tor SOCKS5 прокси с автоматическим переключением мостов
-//! (`direct` -> `obfs4` -> `snowflake`), кэшированием консенсуса и Win32 Job Object для
-//! гарантированного завершения `tor.exe` и `lyrebird.exe` без зависших процессов.
+//! (`obfs4` <-> `snowflake`, строго через мосты — прямое подключение исключено),
+//! кэшированием консенсуса и Win32 Job Object для гарантированного завершения
+//! `tor.exe` и `lyrebird.exe` без зависших процессов.
 //!
 //! Нулевой расход ОЗУ и ЦП в обычном режиме: `tor.exe` запускается ТОЛЬКО по запросу
 //! (при использовании поиска Tor) и автоматически останавливается после закрытия Tor-вкладок.
@@ -21,8 +22,8 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const DEFAULT_TOR_PORTS: [u16; 2] = [9150, 9050];
 const TOR_IDLE_TIMEOUT_SECS: u64 = 15 * 60;
-const DIRECT_STALL_SECS: u64 = 8;
 const BRIDGE_STALL_SECS: u64 = 25;
+const ERR_MISSING_LYREBIRD: &str = "Не найден транспорт мостов lyrebird.exe — Tor в LittleChrome работает только через мосты; переустановите полную сборку LittleChrome";
 
 /// Встроенные резервные мосты `obfs4` (из официального Tor Expert Bundle `pt_config.json`).
 const DEFAULT_OBFS4_BRIDGES: &[&str] = &[
@@ -43,7 +44,6 @@ const DEFAULT_SNOWFLAKE_BRIDGES: &[&str] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TorTransport {
-    Direct,
     Obfs4,
     Snowflake,
 }
@@ -51,7 +51,6 @@ pub enum TorTransport {
 impl TorTransport {
     pub fn as_str(self) -> &'static str {
         match self {
-            TorTransport::Direct => "direct",
             TorTransport::Obfs4 => "obfs4",
             TorTransport::Snowflake => "snowflake",
         }
@@ -59,10 +58,16 @@ impl TorTransport {
 
     pub fn from_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "direct" => Some(TorTransport::Direct),
             "obfs4" => Some(TorTransport::Obfs4),
             "snowflake" => Some(TorTransport::Snowflake),
             _ => None,
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            TorTransport::Obfs4 => TorTransport::Snowflake,
+            TorTransport::Snowflake => TorTransport::Obfs4,
         }
     }
 }
@@ -332,7 +337,7 @@ impl TorManager {
                 job: None,
                 port: 9150,
                 bootstrap_pct: 0,
-                transport: TorTransport::Direct,
+                transport: TorTransport::Obfs4,
                 tls_errors: 0,
                 attempted_transports: Vec::new(),
                 last_error: None,
@@ -351,10 +356,17 @@ impl TorManager {
     }
 
     fn read_preferred_transport(&self) -> TorTransport {
-        std::fs::read_to_string(self.transport_pref_path())
-            .ok()
-            .and_then(|s| TorTransport::from_str(&s))
-            .unwrap_or(TorTransport::Direct)
+        let path = self.transport_pref_path();
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => match TorTransport::from_str(&raw) {
+                Some(t) => t,
+                None => {
+                    self.save_preferred_transport(TorTransport::Obfs4);
+                    TorTransport::Obfs4
+                }
+            },
+            Err(_) => TorTransport::Obfs4,
+        }
     }
 
     fn save_preferred_transport(&self, transport: TorTransport) {
@@ -471,9 +483,15 @@ impl TorManager {
             let transport = guard.transport;
             let ready = pct >= 100 && Self::probe_socks_port(port);
             let msg = if ready {
-                format!("Tor подключён ({}, 127.0.0.1:{port})", transport.as_str())
+                format!(
+                    "Tor подключён через мост {} (127.0.0.1:{port})",
+                    transport.as_str()
+                )
             } else {
-                format!("Подключение к сети Tor ({}): {pct}%…", transport.as_str())
+                format!(
+                    "Подключение к сети Tor через мост {}: {pct}%…",
+                    transport.as_str()
+                )
             };
             return TorStatus {
                 ok: true,
@@ -506,9 +524,13 @@ impl TorManager {
 
         let err_msg = guard.last_error.clone();
         let pref = self.read_preferred_transport();
+        let has_pt = bin
+            .as_ref()
+            .map_or(false, |b| load_pt_bundle(b).lyrebird_path.is_some());
+        let tor_available = bin.is_some() && has_pt;
         TorStatus {
-            ok: bin.is_some(),
-            available: bin.is_some(),
+            ok: tor_available,
+            available: tor_available,
             running: false,
             ready: false,
             port: 9150,
@@ -517,10 +539,14 @@ impl TorManager {
             transport: pref.as_str().to_string(),
             binary_path: bin.as_ref().map(|p| p.display().to_string()),
             message: err_msg.unwrap_or_else(|| {
-                if bin.is_some() {
-                    "Встроенный Tor готов к запуску по требованию (0 МБ ОЗУ в простое)".to_string()
+                if tor_available {
+                    "Встроенный Tor готов к запуску по требованию через мосты (0 МБ ОЗУ в простое)"
+                        .to_string()
+                } else if bin.is_some() {
+                    ERR_MISSING_LYREBIRD.to_string()
                 } else {
-                    "Встроенный tor.exe не найден — переустановите полную сборку LittleChrome".to_string()
+                    "Встроенный tor.exe не найден — переустановите полную сборку LittleChrome"
+                        .to_string()
                 }
             }),
         }
@@ -540,12 +566,9 @@ impl TorManager {
         };
 
         let pt = load_pt_bundle(&tor_bin);
-        let preferred = self.read_preferred_transport();
-        let initial_transport = if preferred != TorTransport::Direct && pt.lyrebird_path.is_none() {
-            TorTransport::Direct
-        } else {
-            preferred
-        };
+        let initial_transport = self.read_preferred_transport();
+        let has_any_bridges =
+            !pt.obfs4_bridges.is_empty() || !pt.snowflake_bridges.is_empty();
 
         let mut guard = self.inner.lock().unwrap();
         if let Some(ref mut ch) = guard.child {
@@ -556,6 +579,11 @@ impl TorManager {
             guard.kill_current_process();
         }
         guard.attempted_transports.clear();
+        if pt.lyrebird_path.is_none() || !has_any_bridges {
+            guard.last_error = Some(ERR_MISSING_LYREBIRD.to_string());
+            drop(guard);
+            return self.status();
+        }
         guard.last_error = None;
         drop(guard);
 
@@ -579,7 +607,16 @@ impl TorManager {
         if guard.attempted_transports.contains(&transport) {
             return false;
         }
-        if transport != TorTransport::Direct && pt.lyrebird_path.is_none() {
+        let bridges = match transport {
+            TorTransport::Obfs4 => &pt.obfs4_bridges,
+            TorTransport::Snowflake => &pt.snowflake_bridges,
+        };
+        let Some(ref lyrebird) = pt.lyrebird_path else {
+            guard.last_error = Some(ERR_MISSING_LYREBIRD.to_string());
+            return false;
+        };
+        if bridges.is_empty() {
+            guard.last_error = Some(ERR_MISSING_LYREBIRD.to_string());
             return false;
         }
 
@@ -625,31 +662,23 @@ impl TorManager {
             }
         }
 
-        if transport != TorTransport::Direct {
-            if let Some(ref lyrebird) = pt.lyrebird_path {
-                // Используем относительный путь от tor_dir (без пробелов и кириллицы) для ClientTransportPlugin
-                let exec_arg = tor_bin
-                    .parent()
-                    .and_then(|dir| lyrebird.strip_prefix(dir).ok())
-                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|| lyrebird.to_string_lossy().replace('\\', "/"));
+        // Tor в LittleChrome ВСЕГДА запускается строго через мосты (obfs4 / snowflake)
+        // Используем относительный путь от tor_dir (без пробелов и кириллицы) для ClientTransportPlugin
+        let exec_arg = tor_bin
+            .parent()
+            .and_then(|dir| lyrebird.strip_prefix(dir).ok())
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| lyrebird.to_string_lossy().replace('\\', "/"));
 
-                cmd.arg("--UseBridges")
-                    .arg("1")
-                    .arg("--ClientTransportPlugin")
-                    .arg(format!(
-                        "obfs4,snowflake,meek_lite,webtunnel exec {exec_arg}"
-                    ));
+        cmd.arg("--UseBridges")
+            .arg("1")
+            .arg("--ClientTransportPlugin")
+            .arg(format!(
+                "obfs4,snowflake,meek_lite,webtunnel exec {exec_arg}"
+            ));
 
-                let bridges = match transport {
-                    TorTransport::Obfs4 => &pt.obfs4_bridges,
-                    TorTransport::Snowflake => &pt.snowflake_bridges,
-                    TorTransport::Direct => unreachable!(),
-                };
-                for line in bridges {
-                    cmd.arg("--Bridge").arg(line);
-                }
-            }
+        for line in bridges {
+            cmd.arg("--Bridge").arg(line);
         }
 
         #[cfg(target_os = "windows")]
@@ -685,7 +714,7 @@ impl TorManager {
                 guard.last_activity_at = Some(Instant::now());
                 drop(guard);
 
-                // Поток чтения stdout Tor (прогресс Bootstrap + детекция блокировки TLS)
+                // Поток чтения stdout Tor (прогресс Bootstrap + быстрый failover obfs4 <-> snowflake)
                 if let Some(out) = stdout {
                     let mgr = self.clone();
                     let tor_bin_owned = tor_bin.to_path_buf();
@@ -693,7 +722,7 @@ impl TorManager {
                     std::thread::spawn(move || {
                         let reader = BufReader::new(out);
                         for line in reader.lines().map_while(Result::ok) {
-                            let should_fallback_obfs4 = {
+                            let next_transport = {
                                 let Ok(mut g) = mgr.inner.lock() else {
                                     break;
                                 };
@@ -711,18 +740,24 @@ impl TorManager {
                                 }
                                 if is_tls_or_block_error(&line) {
                                     g.tls_errors = g.tls_errors.saturating_add(1);
-                                    g.transport == TorTransport::Direct
-                                        && g.tls_errors >= 2
+                                    let alt = g.transport.other();
+                                    if g.tls_errors >= 3
                                         && g.bootstrap_pct < 100
+                                        && !g.attempted_transports.contains(&alt)
+                                    {
+                                        Some(alt)
+                                    } else {
+                                        None
+                                    }
                                 } else {
-                                    false
+                                    None
                                 }
                             };
-                            if should_fallback_obfs4 {
+                            if let Some(next) = next_transport {
                                 let _ = mgr.spawn_with_transport(
                                     &tor_bin_owned,
                                     &pt_owned,
-                                    TorTransport::Obfs4,
+                                    next,
                                     Some(my_gen),
                                 );
                                 break;
@@ -739,7 +774,7 @@ impl TorManager {
                     std::thread::spawn(move || {
                         let reader = BufReader::new(err_stream);
                         for line in reader.lines().map_while(Result::ok) {
-                            let should_fallback_obfs4 = {
+                            let next_transport = {
                                 let Ok(mut g) = mgr.inner.lock() else {
                                     break;
                                 };
@@ -751,18 +786,24 @@ impl TorManager {
                                 }
                                 if is_tls_or_block_error(&line) {
                                     g.tls_errors = g.tls_errors.saturating_add(1);
-                                    g.transport == TorTransport::Direct
-                                        && g.tls_errors >= 2
+                                    let alt = g.transport.other();
+                                    if g.tls_errors >= 3
                                         && g.bootstrap_pct < 100
+                                        && !g.attempted_transports.contains(&alt)
+                                    {
+                                        Some(alt)
+                                    } else {
+                                        None
+                                    }
                                 } else {
-                                    false
+                                    None
                                 }
                             };
-                            if should_fallback_obfs4 {
+                            if let Some(next) = next_transport {
                                 let _ = mgr.spawn_with_transport(
                                     &tor_bin_owned,
                                     &pt_owned,
-                                    TorTransport::Obfs4,
+                                    next,
                                     Some(my_gen),
                                 );
                                 break;
@@ -771,9 +812,9 @@ impl TorManager {
                     });
                 }
 
-                // Сторожевой поток автопереключения транспорта (direct -> obfs4 -> snowflake),
+                // Сторожевой поток автопереключения мостов (obfs4 <-> snowflake),
                 // завершается мгновенно при достижении 100%, смене generation или остановке Tor.
-                if pt.lyrebird_path.is_some() {
+                {
                     let mgr = self.clone();
                     let tor_bin_owned = tor_bin.to_path_buf();
                     let pt_owned = pt.clone();
@@ -784,38 +825,25 @@ impl TorManager {
                                 let Ok(g) = mgr.inner.lock() else {
                                     break;
                                 };
-                                if g.generation != my_gen || g.child.is_none() || g.bootstrap_pct >= 100 {
+                                if g.generation != my_gen
+                                    || g.child.is_none()
+                                    || g.bootstrap_pct >= 100
+                                {
                                     break;
                                 }
                                 let elapsed = g
                                     .started_at
                                     .map_or(Duration::ZERO, |t| t.elapsed());
-                                match g.transport {
-                                    TorTransport::Direct
-                                        if elapsed >= Duration::from_secs(DIRECT_STALL_SECS)
-                                            && g.bootstrap_pct <= 15 =>
-                                    {
-                                        Some(TorTransport::Obfs4)
-                                    }
-                                    TorTransport::Obfs4
-                                        if elapsed >= Duration::from_secs(BRIDGE_STALL_SECS)
-                                            && g.bootstrap_pct < 50 =>
-                                    {
-                                        Some(TorTransport::Snowflake)
-                                    }
-                                    TorTransport::Snowflake
-                                        if elapsed >= Duration::from_secs(BRIDGE_STALL_SECS)
-                                            && g.bootstrap_pct < 50
-                                            && !g.attempted_transports.contains(&TorTransport::Obfs4) =>
-                                    {
-                                        Some(TorTransport::Obfs4)
-                                    }
-                                    TorTransport::Snowflake
-                                        if elapsed >= Duration::from_secs(45) =>
-                                    {
-                                        break;
-                                    }
-                                    _ => None,
+                                let alt = g.transport.other();
+                                if elapsed >= Duration::from_secs(BRIDGE_STALL_SECS)
+                                    && g.bootstrap_pct < 50
+                                    && !g.attempted_transports.contains(&alt)
+                                {
+                                    Some(alt)
+                                } else if elapsed >= Duration::from_secs(45) {
+                                    break;
+                                } else {
+                                    None
                                 }
                             };
                             if let Some(next) = next_transport {
@@ -877,7 +905,7 @@ fn is_tls_or_block_error(line: &str) -> bool {
 }
 
 /// Строит HTML-страницу шлюза поиска Tor (`/tor?q=...`):
-/// запускает встроенный Tor (с автопереключением direct -> obfs4 -> snowflake),
+/// запускает встроенный Tor строго через мосты (автопереключение obfs4 <-> snowflake),
 /// показывает прогресс подключения и после достижения 100% перенаправляет на DuckDuckGo через Tor.
 pub fn render_tor_gateway_html(query: &str, _engine_pref: &str) -> String {
     let q_escaped = html_escape(query);
@@ -937,7 +965,7 @@ pub fn render_tor_gateway_html(query: &str, _engine_pref: &str) -> String {
       </div>
     </div>
     <div class="bar-bg"><div class="bar" id="bar"></div></div>
-    <div class="status" id="status">Запуск встроенной сети Tor…</div>
+    <div class="status" id="status">Запуск встроенной сети Tor (через мосты)…</div>
     <div class="actions" id="actions"></div>
   </div>
 <script>
@@ -986,7 +1014,7 @@ function renderActions(showRetry) {{
 async function waitForTor() {{
   const myToken = ++waitToken;
   bar.style.width = "8%";
-  statusEl.textContent = "Запуск встроенной сети Tor…";
+  statusEl.textContent = "Запуск встроенной сети Tor (через мосты)…";
   renderActions(false);
   try {{
     const r = await fetch("/api/system/tor/ensure", {{ method: "POST" }});
@@ -1006,7 +1034,7 @@ async function waitForTor() {{
     }}
   }} catch {{}}
 
-  // Ждём до 60 секунд (150 * 400мс), чтобы при блокировке провайдером успели сработать мосты obfs4 / snowflake
+  // Ждём до 60 секунд (150 * 400мс), чтобы успели сработать мосты obfs4 / snowflake
   for (let i = 0; i < 150; i++) {{
     await new Promise((r) => setTimeout(r, 400));
     if (myToken !== waitToken) return;
@@ -1016,7 +1044,7 @@ async function waitForTor() {{
       if (myToken !== waitToken) return;
       const pct = Math.max(8, Number(st.bootstrap_pct || 0));
       bar.style.width = pct + "%";
-      statusEl.textContent = st.message || ("Подключение к сети Tor: " + pct + "%…");
+      statusEl.textContent = st.message || ("Подключение к сети Tor через мост: " + pct + "%…");
       if (st.ready) {{
         bar.style.width = "100%";
         statusEl.textContent = "Tor подключён (100%) — открываем DuckDuckGo через Tor…";
@@ -1101,23 +1129,82 @@ mod tests {
         assert!(!lower.contains("ahmia"), "gateway HTML must not mention Ahmia");
         assert!(!lower.contains(".onion"), "gateway HTML must not mention .onion");
         assert!(html.contains("Поиск через сеть Tor"));
+        assert!(html.contains("через мосты"));
         assert!(html.contains("https://duckduckgo.com/"));
+        assert!(html.contains("Открыть DuckDuckGo напрямую (без Tor)"));
         assert!(html.contains("Повторить подключение к Tor"));
     }
 
     #[test]
-    fn test_tor_manager_idle_status_and_transport_pref() {
+    fn test_tor_transport_direct_excluded() {
+        assert_eq!(TorTransport::from_str("direct"), None);
+        assert_eq!(TorTransport::from_str("DIRECT\n"), None);
+        assert_eq!(TorTransport::from_str(""), None);
+        assert_eq!(TorTransport::from_str("unknown"), None);
+        assert_eq!(TorTransport::from_str("obfs4"), Some(TorTransport::Obfs4));
+        assert_eq!(TorTransport::from_str("SNOWFLAKE\n"), Some(TorTransport::Snowflake));
+        assert_eq!(TorTransport::Obfs4.other(), TorTransport::Snowflake);
+        assert_eq!(TorTransport::Snowflake.other(), TorTransport::Obfs4);
+    }
+
+    #[test]
+    fn test_tor_manager_idle_status_and_transport_pref_migration() {
         let tmp = std::env::temp_dir().join(format!("lc_tor_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let mgr = TorManager::new(tmp.clone());
         let st = mgr.status();
         assert!(st.port == 9150 || st.port == 9050);
         assert!(!st.message.contains(".onion"));
-        assert_eq!(mgr.read_preferred_transport(), TorTransport::Direct);
-
-        mgr.save_preferred_transport(TorTransport::Obfs4);
         assert_eq!(mgr.read_preferred_transport(), TorTransport::Obfs4);
-        assert_eq!(mgr.status().transport, "obfs4");
+        assert_eq!(st.transport, "obfs4");
+
+        // Legacy transport.txt with "direct\n" must migrate cleanly to "obfs4\n"
+        let pref_path = mgr.transport_pref_path();
+        std::fs::create_dir_all(pref_path.parent().unwrap()).unwrap();
+        std::fs::write(&pref_path, "direct\n").unwrap();
+        assert_eq!(mgr.read_preferred_transport(), TorTransport::Obfs4);
+        assert_eq!(std::fs::read_to_string(&pref_path).unwrap(), "obfs4\n");
+
+        // Invalid value also migrates to "obfs4\n"
+        std::fs::write(&pref_path, "bogus\n").unwrap();
+        assert_eq!(mgr.read_preferred_transport(), TorTransport::Obfs4);
+        assert_eq!(std::fs::read_to_string(&pref_path).unwrap(), "obfs4\n");
+
+        // Valid snowflake preference is preserved
+        mgr.save_preferred_transport(TorTransport::Snowflake);
+        assert_eq!(mgr.read_preferred_transport(), TorTransport::Snowflake);
+        assert_eq!(mgr.status().transport, "snowflake");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_missing_lyrebird_refuses_to_spawn_direct_tor() {
+        let tmp = std::env::temp_dir().join(format!("lc_tor_nolyre_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let tor_dir = tmp.join("tor");
+        std::fs::create_dir_all(&tor_dir).unwrap();
+        let fake_tor = tor_dir.join("tor.exe");
+        std::fs::write(&fake_tor, b"not-a-real-binary").unwrap();
+
+        let pt = load_pt_bundle(&fake_tor);
+        assert!(pt.lyrebird_path.is_none());
+        assert!(!pt.obfs4_bridges.is_empty());
+        assert!(!pt.snowflake_bridges.is_empty());
+
+        let mgr = TorManager::new(tmp.join("data"));
+        let spawned = mgr.spawn_with_transport(&fake_tor, &pt, TorTransport::Obfs4, None);
+        assert!(
+            !spawned,
+            "spawn_with_transport must refuse to spawn Tor without lyrebird.exe"
+        );
+
+        let guard = mgr.inner.lock().unwrap();
+        assert!(guard.child.is_none());
+        let err = guard.last_error.as_deref().unwrap_or("");
+        assert!(err.contains("lyrebird.exe"), "expected lyrebird error, got: {err}");
+        assert!(err.contains("только через мосты"), "expected bridge-only error, got: {err}");
+        drop(guard);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

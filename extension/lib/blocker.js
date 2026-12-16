@@ -113,7 +113,13 @@ const LiteBlocker = (() => {
     for (const host of BLOCKED_HOST_SET) {
       patterns.push(`*://*.${host}/*`);
     }
-    patterns.push("*://*.spotify.com/ads/*", "*://*.spotify.com/ad-logic/*");
+    patterns.push(
+      "*://*.spotify.com/ads/*",
+      "*://*.spotify.com/ad-logic/*",
+      "*://*.spotify.com/gabo-receiver-service/*",
+      "*://*.spotify.com/event-sender/*",
+      "*://*.spotify.com/monitoring/*"
+    );
     return patterns;
   }
 
@@ -128,7 +134,11 @@ const LiteBlocker = (() => {
       if (
         matchesBlockedHost(host) ||
         (host.endsWith("spotify.com") &&
-          (u.pathname.includes("/ads/") || u.pathname.includes("/ad-logic/")))
+          (u.pathname.includes("/ads/") ||
+            u.pathname.includes("/ad-logic/") ||
+            u.pathname.includes("/gabo-receiver-service/") ||
+            u.pathname.includes("/event-sender/") ||
+            u.pathname.includes("/monitoring/")))
       ) {
         blockedTotal++;
         return { cancel: true };
