@@ -296,7 +296,7 @@ fun SettingsScreen(
                 if (settings.autoHibernateBackgroundTabs) {
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "Таймер усыпления неактивных вкладок: ${settings.tabSleepIdleMinutes} мин",
+                        text = "Таймер усыпления неактивных вкладок: ${BrowserSettingsState.formatIntervalRu(settings.tabSleepIdleSeconds)}",
                         color = colors.onSurfaceVariant,
                         fontSize = 12.sp,
                     )
@@ -307,13 +307,75 @@ fun SettingsScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        for (mins in listOf(1, 2, 5, 10, 15, 30)) {
+                        for (sec in BrowserSettingsState.TAB_SLEEP_PRESETS_SEC) {
                             FilterChip(
-                                selected = settings.tabSleepIdleMinutes == mins,
-                                onClick = { onUpdateSettings { it.copy(tabSleepIdleMinutes = mins) } },
-                                label = { Text("$mins мин") },
+                                selected = settings.tabSleepIdleSeconds == sec,
+                                onClick = { onUpdateSettings { it.copy(tabSleepIdleSeconds = sec) } },
+                                label = { Text(BrowserSettingsState.formatIntervalRu(sec)) },
                             )
                         }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "Свой таймер заморозки (от 5 сек до 24 ч):",
+                        color = colors.onSurfaceVariant,
+                        fontSize = 12.sp,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    val (sleepInitVal, sleepInitUnit) = remember(settings.tabSleepIdleSeconds) {
+                        BrowserSettingsState.splitIntervalToUnit(settings.tabSleepIdleSeconds)
+                    }
+                    var sleepNumText by remember(settings.tabSleepIdleSeconds) {
+                        mutableStateOf(sleepInitVal.toString())
+                    }
+                    var sleepUnit by remember(settings.tabSleepIdleSeconds) {
+                        mutableStateOf(sleepInitUnit)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = sleepNumText,
+                            onValueChange = { raw -> sleepNumText = raw.filter { it.isDigit() }.take(5) },
+                            placeholder = { Text("2", fontSize = 13.sp) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.width(92.dp),
+                        )
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            for ((uKey, uLabel) in listOf("sec" to "Сек", "min" to "Мин", "hour" to "Час")) {
+                                FilterChip(
+                                    selected = sleepUnit == uKey,
+                                    onClick = { sleepUnit = uKey },
+                                    label = { Text(uLabel) },
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = {
+                            val num = sleepNumText.toIntOrNull()?.coerceAtLeast(1) ?: 1
+                            val mult = when (sleepUnit) {
+                                "hour" -> 3600
+                                "min" -> 60
+                                else -> 1
+                            }
+                            val totalSec = (num.toLong() * mult.toLong()).coerceIn(5L, 86400L).toInt()
+                            onUpdateSettings { it.copy(tabSleepIdleSeconds = totalSec) }
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Применить")
                     }
                 }
 
@@ -343,7 +405,7 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = newAlwaysHost,
                         onValueChange = { newAlwaysHost = it },
-                        placeholder = { Text("open.spotify.com", fontSize = 13.sp) },
+                        placeholder = { Text("example.com", fontSize = 13.sp) },
                         singleLine = true,
                         modifier = Modifier.weight(1f),
                     )
@@ -563,6 +625,107 @@ fun SettingsScreen(
                         Text("Подключить Tor")
                     }
                 }
+
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = "Мосты Tor (обход блокировок)",
+                    color = colors.onSurface,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = !settings.torUseCustomBridges,
+                        onClick = {
+                            onUpdateSettings { it.copy(torUseCustomBridges = false) }
+                        },
+                        label = { Text("Авто (obfs4 / Snowflake)") },
+                    )
+                    FilterChip(
+                        selected = settings.torUseCustomBridges,
+                        onClick = {
+                            onUpdateSettings { it.copy(torUseCustomBridges = true) }
+                        },
+                        label = { Text("Свои мосты") },
+                    )
+                }
+
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Получить свежие мосты (obfs4 / snowflake) можно в Telegram-боте @GetBridgesBot",
+                    color = colors.primary,
+                    fontSize = 12.sp,
+                )
+
+                if (settings.torUseCustomBridges) {
+                    Spacer(Modifier.height(8.dp))
+                    var bridgesDraft by remember(settings.torCustomBridges) {
+                        mutableStateOf(settings.torCustomBridges)
+                    }
+                    val parsedCount = remember(bridgesDraft) {
+                        TorEngine.parseCustomBridges(bridgesDraft).size
+                    }
+                    OutlinedTextField(
+                        value = bridgesDraft,
+                        onValueChange = { bridgesDraft = it },
+                        label = { Text("Строки мостов obfs4 / snowflake", fontSize = 12.sp) },
+                        placeholder = { Text("obfs4 IP:PORT FINGERPRINT cert=... iat-mode=0", fontSize = 12.sp) },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = if (parsedCount > 0) {
+                            "Распознано рабочих строк мостов: $parsedCount"
+                        } else {
+                            "Вставьте одну или несколько строк obfs4 / snowflake (при сбое сработает авто-откат на встроенные мосты)"
+                        },
+                        color = colors.onSurfaceVariant,
+                        fontSize = 11.sp,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = {
+                                val cleaned = bridgesDraft.trim()
+                                onUpdateSettings {
+                                    it.copy(
+                                        torUseCustomBridges = true,
+                                        torCustomBridges = cleaned,
+                                    )
+                                }
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Сохранить мосты")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                bridgesDraft = ""
+                                onUpdateSettings {
+                                    it.copy(
+                                        torUseCustomBridges = false,
+                                        torCustomBridges = "",
+                                    )
+                                }
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                        ) {
+                            Text("Сбросить")
+                        }
+                    }
+                }
             }
 
             // 4. Fast Automatic Page Translation
@@ -716,7 +879,7 @@ fun SettingsScreen(
             SettingsCard(title = "Приватность и удаление данных") {
                 SettingSwitchRow(
                     title = "Блокировщик рекламы и трекеров (Rust)",
-                    subtitle = "Strict Enhanced Tracking Protection + нативный Rust-фильтр (DRM сохраняется)",
+                    subtitle = "Enhanced Tracking Protection + нативный Rust-фильтр (DRM и видео сохраняются)",
                     checked = settings.trackerBlockerEnabled,
                     onCheckedChange = { enabled ->
                         onUpdateSettings { it.copy(trackerBlockerEnabled = enabled) }
@@ -745,7 +908,7 @@ fun SettingsScreen(
 
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "Режим инкогнито усилен: сохранение файлов куки полностью отключено, все разрешения вкладок автоматически блокируются.",
+                    text = "Режим инкогнито: изолированные куки хранятся только в ОЗУ (без следов на диске), геолокация, камера и микрофон автоматически блокируются.",
                     color = colors.onSurfaceVariant,
                     fontSize = 12.sp,
                 )

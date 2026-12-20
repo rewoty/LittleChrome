@@ -5,6 +5,7 @@ mod db;
 mod icon;
 mod routes;
 mod tor;
+mod updater;
 
 use axum::http::{header, Method};
 use axum::response::{Html, IntoResponse};
@@ -162,6 +163,7 @@ pub fn build_router_full(
         governor,
         governor_wake,
         tor,
+        updater: updater::UpdateManager::new(),
         autoclean,
         autoclean_wake,
         translator,
@@ -184,6 +186,13 @@ pub fn build_router_full(
         .route("/api/system/tor/status", get(routes::tor_status))
         .route("/api/system/tor/ensure", post(routes::tor_ensure))
         .route("/api/system/tor/stop", post(routes::tor_stop))
+        .route(
+            "/api/system/tor/bridges",
+            get(routes::tor_get_bridges).post(routes::tor_set_bridges),
+        )
+        .route("/api/system/update/check", get(routes::update_check))
+        .route("/api/system/update/install", post(routes::update_install))
+        .route("/api/system/update/status", get(routes::update_status))
         .route(
             "/api/system/icon",
             get(routes::get_custom_icon).post(routes::set_custom_icon),
@@ -489,7 +498,24 @@ fn spawn_test_perf_logger(governor: engine::MemoryGovernor, path: PathBuf) {
     });
 }
 
+#[cfg(target_os = "windows")]
+fn set_process_app_user_model_id(app_id: &str) {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+    }
+    let mut wide: Vec<u16> = app_id.encode_utf16().collect();
+    wide.push(0);
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(wide.as_ptr());
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_process_app_user_model_id(_app_id: &str) {}
+
 fn main() {
+    set_process_app_user_model_id("LittleChrome.Browser");
     // Компактный пул Tokio: 2 рабочих потока и максимум 4 blocking-потока (вместо 12–16+ по числу ядер)
     // ради минимального Private WS самого vault-server.exe (< 3 МБ).
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1497,5 +1523,95 @@ mod tests {
         let gen_json: serde_json::Value = serde_json::from_slice(&gen_bytes).unwrap();
         assert_eq!(gen_json["ok"], true);
         assert_eq!(gen_json["password"].as_str().unwrap().len(), 20);
+    }
+
+    #[tokio::test]
+    async fn test_tor_bridges_and_updater_status_routes() {
+        let tmp = std::env::temp_dir().join(format!("lc_routes_tor_upd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let app = build_router(db, tmp.join("theme.json"));
+
+        // 1. GET /api/system/tor/bridges default auto mode + @GetBridgesBot hint
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/system/tor/bridges")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["active_count"], 0);
+        assert_eq!(j["mode"], "auto");
+        assert_eq!(j["hint_bot"], "@GetBridgesBot");
+
+        // 2. POST /api/system/tor/bridges with valid obfs4 bridge
+        let post_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/system/tor/bridges")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "bridges": "Bridge obfs4 37.218.245.14:38224 D9A82D2F9C2F65A18407B1D2B764F130847F8B5D cert=abc iat-mode=0"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), StatusCode::OK);
+        let pbytes = axum::body::to_bytes(post_resp.into_body(), 64 * 1024).await.unwrap();
+        let pj: serde_json::Value = serde_json::from_slice(&pbytes).unwrap();
+        assert_eq!(pj["ok"], true);
+        assert_eq!(pj["active_count"], 1);
+        assert_eq!(pj["mode"], "custom");
+        assert_eq!(pj["status"]["custom_bridges_count"], 1);
+
+        // 3. POST /api/system/tor/bridges with invalid direct line -> 400
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/system/tor/bridges")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "bridges": "direct" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 4. GET /api/system/update/status -> idle
+        let upd_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/system/update/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upd_resp.status(), StatusCode::OK);
+        let ubytes = axum::body::to_bytes(upd_resp.into_body(), 64 * 1024).await.unwrap();
+        let uj: serde_json::Value = serde_json::from_slice(&ubytes).unwrap();
+        assert_eq!(uj["ok"], true);
+        assert_eq!(uj["status"], "idle");
+        assert_eq!(uj["progress_pct"], 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -131,6 +131,89 @@
   .logo-and-wordmark .wordmark::before {
     content: "LittleChrome" !important;
   }
+
+  /* Кнопка встроенного обновления на домашней/новой вкладке («Доступно обновление») */
+  #lc-home-update-wrap {
+    display: flex !important;
+    justify-content: center !important;
+    align-items: center !important;
+    width: 100% !important;
+    margin: 18px auto 0 !important;
+    padding: 0 16px !important;
+    box-sizing: border-box !important;
+    position: relative !important;
+    z-index: 5 !important;
+  }
+
+  #lc-home-update-btn {
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 8px !important;
+    padding: 9px 20px !important;
+    border-radius: 9999px !important;
+    border: 1px solid rgba(26, 115, 232, 0.35) !important;
+    background: linear-gradient(135deg, #1a73e8 0%, #1765cc 100%) !important;
+    color: #ffffff !important;
+    font-family: "Segoe UI", "Roboto", system-ui, -apple-system, sans-serif !important;
+    font-size: 13.5px !important;
+    font-weight: 600 !important;
+    line-height: 1.2 !important;
+    letter-spacing: 0.1px !important;
+    box-shadow: 0 2px 10px rgba(26, 115, 232, 0.28) !important;
+    cursor: pointer !important;
+    transition: transform 140ms ease, box-shadow 140ms ease, filter 140ms ease !important;
+  }
+
+  #lc-home-update-btn:hover:not(:disabled) {
+    transform: translateY(-1px) !important;
+    box-shadow: 0 4px 14px rgba(26, 115, 232, 0.38) !important;
+    filter: brightness(1.06) !important;
+  }
+
+  #lc-home-update-btn:active:not(:disabled) {
+    transform: translateY(0) !important;
+  }
+
+  #lc-home-update-btn:disabled {
+    cursor: default !important;
+    opacity: 0.88 !important;
+  }
+
+  #lc-home-update-btn[data-state="error"] {
+    background: linear-gradient(135deg, #d93025 0%, #b3261e 100%) !important;
+    border-color: rgba(217, 48, 37, 0.45) !important;
+    box-shadow: 0 2px 10px rgba(217, 48, 37, 0.28) !important;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    #lc-home-update-btn {
+      background: linear-gradient(135deg, #8ab4f8 0%, #669df6 100%) !important;
+      color: #062e6f !important;
+      border-color: rgba(138, 180, 248, 0.45) !important;
+      box-shadow: 0 3px 14px rgba(0, 0, 0, 0.42) !important;
+    }
+
+    #lc-home-update-btn[data-state="error"] {
+      background: linear-gradient(135deg, #f28b82 0%, #ee675c 100%) !important;
+      color: #3c0a06 !important;
+      border-color: rgba(242, 139, 130, 0.5) !important;
+    }
+  }
+
+  :root[data-lc-theme="light"] #lc-home-update-btn {
+    background: linear-gradient(135deg, #1a73e8 0%, #1765cc 100%) !important;
+    color: #ffffff !important;
+    border-color: rgba(26, 115, 232, 0.35) !important;
+  }
+
+  :root[data-lc-theme="amoled"] #lc-home-update-btn,
+  :root[data-lc-theme="midnight"] #lc-home-update-btn,
+  :root[data-lc-theme="emerald"] #lc-home-update-btn {
+    background: linear-gradient(135deg, #8ab4f8 0%, #669df6 100%) !important;
+    color: #062e6f !important;
+    border-color: rgba(138, 180, 248, 0.45) !important;
+  }
 }
 
 /* --- 2. Настройки браузера (about:preferences): убрать подчёркнутые буквы,
@@ -195,8 +278,9 @@
     display: none !important;
   }
 
-  /* Страница «Очистка памяти LittleChrome» в about:preferences */
-  #lc-autoclean-group {
+  /* Страница «Очистка памяти LittleChrome» и карточка Tor в «Поиск» в about:preferences */
+  #lc-autoclean-group,
+  #lc-search-tor-bridges-section {
     margin: 0 !important;
     padding: 0 !important;
     display: flex !important;
@@ -204,8 +288,14 @@
     gap: 16px !important;
   }
 
+  #lc-search-tor-bridges-section {
+    margin-top: 20px !important;
+  }
+
   #lc-autoclean-group[hidden="true"],
-  #lc-autoclean-group[hidden] {
+  #lc-autoclean-group[hidden],
+  #lc-search-tor-bridges-section[hidden="true"],
+  #lc-search-tor-bridges-section[hidden] {
     display: none !important;
   }
 
@@ -216,7 +306,8 @@
     color: var(--in-content-text-color, inherit) !important;
   }
 
-  #lc-autoclean-group .lc-pref-card {
+  #lc-autoclean-group .lc-pref-card,
+  #lc-search-tor-bridges-section .lc-pref-card {
     padding: 18px 20px !important;
     border-radius: 12px !important;
     background: var(--in-content-box-background, rgba(128, 128, 128, 0.08)) !important;
@@ -235,14 +326,16 @@
     color: var(--in-content-text-color, inherit) !important;
   }
 
-  #lc-autoclean-group .lc-pref-title {
+  #lc-autoclean-group .lc-pref-title,
+  #lc-search-tor-bridges-section .lc-pref-title {
     margin: 0 !important;
     font-size: 1.15em !important;
     font-weight: 600 !important;
     color: var(--in-content-text-color, inherit) !important;
   }
 
-  #lc-autoclean-group .lc-pref-desc {
+  #lc-autoclean-group .lc-pref-desc,
+  #lc-search-tor-bridges-section .lc-pref-desc {
     margin: 0 !important;
     font-size: 0.95em !important;
     line-height: 1.45 !important;
@@ -266,7 +359,8 @@
     cursor: pointer !important;
   }
 
-  #lc-autoclean-group .lc-pref-interval-row {
+  #lc-autoclean-group .lc-pref-interval-row,
+  #lc-search-tor-bridges-section .lc-pref-interval-row {
     display: flex !important;
     align-items: center !important;
     flex-wrap: wrap !important;
@@ -319,7 +413,8 @@
     background: var(--in-content-button-background-hover, rgba(128, 128, 128, 0.24)) !important;
   }
 
-  #lc-autoclean-group .lc-pref-status {
+  #lc-autoclean-group .lc-pref-status,
+  #lc-search-tor-bridges-section .lc-pref-status {
     font-size: 0.9em !important;
     opacity: 0.78 !important;
   }
@@ -376,5 +471,50 @@
     background: var(--in-content-button-background, rgba(128, 128, 128, 0.14)) !important;
     color: var(--in-content-text-color, inherit) !important;
     cursor: pointer !important;
+  }
+
+  /* Блок пользовательских мостов Tor в about:preferences#memory и about:preferences#search */
+  #lc-autoclean-group .lc-tor-bridges-box,
+  #lc-search-tor-bridges-section .lc-tor-bridges-box {
+    margin-top: 6px !important;
+    padding: 12px 14px !important;
+    border-radius: 10px !important;
+    border: 1px solid rgba(158, 98, 189, 0.35) !important;
+    background: rgba(125, 70, 152, 0.08) !important;
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 8px !important;
+  }
+
+  #lc-autoclean-group .lc-tor-bridges-title,
+  #lc-search-tor-bridges-section .lc-tor-bridges-title {
+    margin: 0 !important;
+    font-size: 0.98em !important;
+    font-weight: 600 !important;
+    color: var(--in-content-text-color, inherit) !important;
+  }
+
+  #lc-autoclean-group .lc-tor-bridges-hint,
+  #lc-search-tor-bridges-section .lc-tor-bridges-hint {
+    margin: 0 !important;
+    font-size: 0.9em !important;
+    line-height: 1.4 !important;
+    color: var(--in-content-text-color, inherit) !important;
+    opacity: 0.9 !important;
+  }
+
+  #lc-autoclean-group #lc-tor-bridges-input,
+  #lc-search-tor-bridges-section #lc-search-tor-bridges-input {
+    width: 100% !important;
+    box-sizing: border-box !important;
+    min-height: 68px !important;
+    padding: 8px 10px !important;
+    border-radius: 8px !important;
+    border: 1px solid var(--in-content-box-border-color, rgba(128, 128, 128, 0.4)) !important;
+    background: var(--in-content-page-background, transparent) !important;
+    color: var(--in-content-text-color, inherit) !important;
+    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace !important;
+    font-size: 0.86em !important;
+    resize: vertical !important;
   }
 }

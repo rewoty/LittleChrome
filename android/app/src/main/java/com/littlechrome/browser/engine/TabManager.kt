@@ -10,7 +10,9 @@ import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
+import java.net.URI
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed class PendingLoginPrompt {
     data class Select(
@@ -54,6 +56,7 @@ data class TabsUiState(
     val activeTabId: String = "",
     val activeSession: GeckoSession? = null,
     val isFullscreen: Boolean = false,
+    val isAtTop: Boolean = true,
     val pendingPrompt: PendingLoginPrompt? = null,
 ) {
     val activeTab: BrowserTab?
@@ -61,10 +64,12 @@ data class TabsUiState(
 }
 
 class TabManager(
-    private val runtime: GeckoRuntime,
+    private val runtimeProvider: () -> GeckoRuntime,
+    private val isRuntimeInitialized: () -> Boolean = { true },
     private val settings: BrowserSettings,
 ) {
     private val sessions = LinkedHashMap<String, GeckoSession>()
+    private val scrollYByTab = HashMap<String, Int>()
 
     private val _state = MutableStateFlow(TabsUiState())
     val state: StateFlow<TabsUiState> = _state.asStateFlow()
@@ -90,6 +95,7 @@ class TabManager(
         val updatedTabs = _state.value.tabs + tab
 
         if (switchTo) {
+            dismissPendingPromptInternal()
             if (settings.current.autoHibernateBackgroundTabs) {
                 softFreezeOrHibernateExcept(tab.id, updatedTabs, hard = false)
             }
@@ -97,12 +103,15 @@ class TabManager(
             if (session != null) {
                 session.loadUri(url)
             }
+            scrollYByTab[tab.id] = 0
             _state.value = _state.value.copy(
                 tabs = updatedTabs.map { t ->
                     if (t.id == tab.id) t else markIfHibernated(t)
                 },
                 activeTabId = tab.id,
                 activeSession = session,
+                isFullscreen = false,
+                isAtTop = true,
                 pendingPrompt = null,
             )
             updateSessionActiveFlags(tab.id)
@@ -115,6 +124,7 @@ class TabManager(
     fun selectTab(tabId: String, deferLoad: Boolean = false) {
         val currentTabs = _state.value.tabs
         val target = currentTabs.firstOrNull { it.id == tabId } ?: return
+        dismissPendingPromptInternal()
 
         if (settings.current.autoHibernateBackgroundTabs) {
             softFreezeOrHibernateExcept(tabId, currentTabs, hard = false)
@@ -140,6 +150,7 @@ class TabManager(
             }
         }
 
+        val atTop = if (target.isHome) true else (scrollYByTab[tabId] ?: 0) <= 2
         _state.value = _state.value.copy(
             tabs = _state.value.tabs.map { t ->
                 when {
@@ -149,12 +160,19 @@ class TabManager(
             },
             activeTabId = tabId,
             activeSession = session,
+            isFullscreen = false,
+            isAtTop = atTop,
             pendingPrompt = null,
         )
         updateSessionActiveFlags(tabId)
     }
 
     fun closeTab(tabId: String) {
+        val wasActive = _state.value.activeTabId == tabId
+        if (wasActive) {
+            dismissPendingPromptInternal()
+        }
+        scrollYByTab.remove(tabId)
         sessions.remove(tabId)?.let { s ->
             runCatching {
                 s.purgeHistory()
@@ -163,11 +181,17 @@ class TabManager(
         }
         val remaining = _state.value.tabs.filterNot { it.id == tabId }
         if (remaining.isEmpty()) {
-            _state.value = _state.value.copy(tabs = emptyList(), activeTabId = "", activeSession = null)
+            _state.value = _state.value.copy(
+                tabs = emptyList(),
+                activeTabId = "",
+                activeSession = null,
+                isFullscreen = false,
+                isAtTop = true,
+                pendingPrompt = null,
+            )
             openNewTab(url = UrlHelper.HOME_URL, switchTo = true)
             return
         }
-        val wasActive = _state.value.activeTabId == tabId
         _state.value = _state.value.copy(tabs = remaining)
         if (wasActive) {
             selectTab(remaining.last().id)
@@ -176,6 +200,7 @@ class TabManager(
 
     /** Closes all open tabs & sessions and starts fresh with 1 clean Home tab. */
     fun clearAllTabs() {
+        dismissPendingPromptInternal()
         for (s in sessions.values) {
             runCatching {
                 s.purgeHistory()
@@ -183,6 +208,7 @@ class TabManager(
             }
         }
         sessions.clear()
+        scrollYByTab.clear()
         _state.value = TabsUiState()
         openNewTab(url = UrlHelper.HOME_URL, switchTo = true)
     }
@@ -229,6 +255,11 @@ class TabManager(
             return
         }
 
+        val isActive = _state.value.activeTabId == tabId
+        if (isActive) {
+            dismissPendingPromptInternal()
+        }
+        scrollYByTab[tabId] = 0
         val session = ensureSession(target)
         val nextTorFlag = isTorTab ?: target.isTorTab
         val nextTabs = _state.value.tabs.map { tab ->
@@ -247,10 +278,10 @@ class TabManager(
                 tab
             }
         }
-        val isActive = _state.value.activeTabId == tabId
         _state.value = _state.value.copy(
             tabs = nextTabs,
             activeSession = if (isActive) session else _state.value.activeSession,
+            isAtTop = if (isActive) true else _state.value.isAtTop,
             pendingPrompt = if (isActive) null else _state.value.pendingPrompt,
         )
         session.setActive(isActive)
@@ -274,6 +305,8 @@ class TabManager(
 
     fun goHome() {
         val active = _state.value.activeTab ?: return
+        dismissPendingPromptInternal()
+        scrollYByTab.remove(active.id)
         sessions.remove(active.id)?.let { runCatching { it.close() } }
         updateTab(active.id) {
             it.copy(
@@ -290,7 +323,28 @@ class TabManager(
                 savedState = null,
             )
         }
-        _state.value = _state.value.copy(activeSession = null, pendingPrompt = null)
+        _state.value = _state.value.copy(
+            activeSession = null,
+            isFullscreen = false,
+            isAtTop = true,
+            pendingPrompt = null,
+        )
+    }
+
+    fun exitFullscreen() {
+        val active = _state.value.activeTab
+        if (active != null) {
+            runCatching { sessions[active.id]?.exitFullScreen() }
+        }
+        if (_state.value.isFullscreen) {
+            _state.value = _state.value.copy(isFullscreen = false)
+        }
+    }
+
+    fun reloadActiveTab() {
+        val active = _state.value.activeTab ?: return
+        val session = sessions[active.id] ?: return
+        session.reload()
     }
 
     fun goBack(): Boolean {
@@ -404,18 +458,24 @@ class TabManager(
     }
 
     fun hibernateInactiveTabs(): Int {
+        if (!isRuntimeInitialized()) return 0
         val activeId = _state.value.activeTabId
         return softFreezeOrHibernateExcept(activeId, _state.value.tabs, hard = true)
     }
 
     fun dismissPrompt() {
-        _state.value.pendingPrompt?.let { prompt ->
-            when (prompt) {
-                is PendingLoginPrompt.Select -> prompt.onDismiss()
-                is PendingLoginPrompt.Save -> prompt.onDismiss()
+        dismissPendingPromptInternal()
+    }
+
+    private fun dismissPendingPromptInternal() {
+        val existing = _state.value.pendingPrompt ?: return
+        _state.value = _state.value.copy(pendingPrompt = null)
+        runCatching {
+            when (existing) {
+                is PendingLoginPrompt.Select -> existing.onDismiss()
+                is PendingLoginPrompt.Save -> existing.onDismiss()
             }
         }
-        _state.value = _state.value.copy(pendingPrompt = null)
     }
 
     fun closeAllSessions() {
@@ -493,8 +553,8 @@ class TabManager(
         }
         val sessionSettings = GeckoSessionSettings.Builder()
             .usePrivateMode(tab.isPrivate)
-            .useTrackingProtection(settings.current.trackerBlockerEnabled || tab.isPrivate)
-            .suspendMediaWhenInactive(tab.isPrivate)
+            .useTrackingProtection(settings.current.trackerBlockerEnabled)
+            .suspendMediaWhenInactive(false)
             .userAgentMode(
                 if (tab.isDesktopMode) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
                 else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
@@ -507,7 +567,7 @@ class TabManager(
 
         val session = GeckoSession(sessionSettings)
         attachDelegates(tab.id, tab.isPrivate, session)
-        session.open(runtime)
+        session.open(runtimeProvider())
         sessions[tab.id] = session
         return session
     }
@@ -521,6 +581,13 @@ class TabManager(
                 hasUserGesture: Boolean,
             ) {
                 if (url.isNullOrBlank()) return
+                val prevUrl = _state.value.tabs.firstOrNull { it.id == tabId }?.url
+                if (tabId == _state.value.activeTabId &&
+                    prevUrl != null &&
+                    extractHostAndPath(prevUrl) != extractHostAndPath(url)
+                ) {
+                    dismissPendingPromptInternal()
+                }
                 updateTab(tabId) {
                     it.copy(
                         url = url,
@@ -580,16 +647,21 @@ class TabManager(
                 val newSession = GeckoSession(
                     GeckoSessionSettings.Builder()
                         .usePrivateMode(childPrivate)
-                        .useTrackingProtection(settings.current.trackerBlockerEnabled || childPrivate)
-                        .suspendMediaWhenInactive(childPrivate)
+                        .useTrackingProtection(settings.current.trackerBlockerEnabled)
+                        .suspendMediaWhenInactive(false)
                         .build()
                 )
+                dismissPendingPromptInternal()
                 attachDelegates(newTab.id, childPrivate, newSession)
                 sessions[newTab.id] = newSession
+                scrollYByTab[newTab.id] = 0
                 _state.value = _state.value.copy(
                     tabs = _state.value.tabs + newTab,
                     activeTabId = newTab.id,
                     activeSession = newSession,
+                    isFullscreen = false,
+                    isAtTop = true,
+                    pendingPrompt = null,
                 )
                 return GeckoResult.fromValue(newSession)
             }
@@ -597,6 +669,13 @@ class TabManager(
 
         session.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStart(session: GeckoSession, url: String) {
+                scrollYByTab[tabId] = 0
+                if (tabId == _state.value.activeTabId) {
+                    dismissPendingPromptInternal()
+                    if (!_state.value.isAtTop) {
+                        _state.value = _state.value.copy(isAtTop = true)
+                    }
+                }
                 updateTab(tabId) { it.copy(isLoading = true, progress = 12, url = url) }
             }
 
@@ -659,7 +738,21 @@ class TabManager(
             }
         }
 
-        // STRICT INCOGNITO PERMISSIONS: deny 100% of tab permissions in Private Mode!
+        session.scrollDelegate = object : GeckoSession.ScrollDelegate {
+            override fun onScrollChanged(session: GeckoSession, scrollX: Int, scrollY: Int) {
+                scrollYByTab[tabId] = scrollY
+                if (tabId == _state.value.activeTabId) {
+                    val atTop = scrollY <= 2
+                    if (_state.value.isAtTop != atTop) {
+                        _state.value = _state.value.copy(isAtTop = atTop)
+                    }
+                }
+            }
+        }
+
+        // Privacy-safe permissions: allow DRM (Widevine), media autoplay & storage access
+        // (including in Private Mode so video players & VK work cleanly), while denying
+        // location, camera, microphone, notifications and all other sensitive permissions.
         session.permissionDelegate = object : GeckoSession.PermissionDelegate {
             override fun onAndroidPermissionsRequest(
                 session: GeckoSession,
@@ -683,13 +776,11 @@ class TabManager(
                 session: GeckoSession,
                 perm: GeckoSession.PermissionDelegate.ContentPermission,
             ): GeckoResult<Int> {
-                if (isPrivateTab) {
-                    return GeckoResult.fromValue(GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY)
-                }
                 val decision = when (perm.permission) {
                     GeckoSession.PermissionDelegate.PERMISSION_MEDIA_KEY_SYSTEM_ACCESS,
                     GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE,
-                    GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_INAUDIBLE ->
+                    GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_INAUDIBLE,
+                    GeckoSession.PermissionDelegate.PERMISSION_STORAGE_ACCESS ->
                         GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
                     else ->
                         GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY
@@ -703,22 +794,30 @@ class TabManager(
                 session: GeckoSession,
                 request: GeckoSession.PromptDelegate.AutocompleteRequest<Autocomplete.LoginSelectOption>,
             ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
+                // Always resolve any stale prompt cleanly so GeckoView's prompt actor never wedges
+                // during multi-step logins (e.g. Google email -> password).
+                dismissPendingPromptInternal()
                 val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
                 val opts = request.options.toList()
                 if (opts.isEmpty()) {
                     result.complete(request.dismiss())
                     return result
                 }
+                val completed = AtomicBoolean(false)
                 _state.value = _state.value.copy(
                     pendingPrompt = PendingLoginPrompt.Select(
                         options = opts,
                         onConfirm = { chosen ->
-                            _state.value = _state.value.copy(pendingPrompt = null)
-                            result.complete(request.confirm(chosen))
+                            if (completed.compareAndSet(false, true)) {
+                                _state.value = _state.value.copy(pendingPrompt = null)
+                                result.complete(request.confirm(chosen))
+                            }
                         },
                         onDismiss = {
-                            _state.value = _state.value.copy(pendingPrompt = null)
-                            result.complete(request.dismiss())
+                            if (completed.compareAndSet(false, true)) {
+                                _state.value = _state.value.copy(pendingPrompt = null)
+                                result.complete(request.dismiss())
+                            }
                         },
                     )
                 )
@@ -729,6 +828,7 @@ class TabManager(
                 session: GeckoSession,
                 request: GeckoSession.PromptDelegate.AutocompleteRequest<Autocomplete.LoginSaveOption>,
             ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
+                dismissPendingPromptInternal()
                 val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
                 // Never offer to save credentials in Incognito mode
                 val opt = if (isPrivateTab) null else request.options.firstOrNull()
@@ -736,21 +836,37 @@ class TabManager(
                     result.complete(request.dismiss())
                     return result
                 }
+                val completed = AtomicBoolean(false)
                 _state.value = _state.value.copy(
                     pendingPrompt = PendingLoginPrompt.Save(
                         option = opt,
                         onConfirm = {
-                            _state.value = _state.value.copy(pendingPrompt = null)
-                            result.complete(request.confirm(opt))
+                            if (completed.compareAndSet(false, true)) {
+                                _state.value = _state.value.copy(pendingPrompt = null)
+                                result.complete(request.confirm(opt))
+                            }
                         },
                         onDismiss = {
-                            _state.value = _state.value.copy(pendingPrompt = null)
-                            result.complete(request.dismiss())
+                            if (completed.compareAndSet(false, true)) {
+                                _state.value = _state.value.copy(pendingPrompt = null)
+                                result.complete(request.dismiss())
+                            }
                         },
                     )
                 )
                 return result
             }
+        }
+    }
+
+    private fun extractHostAndPath(url: String): String {
+        return try {
+            val uri = URI(url)
+            val host = (uri.host ?: "").lowercase()
+            val path = uri.rawPath ?: ""
+            "$host$path"
+        } catch (_: Exception) {
+            url.substringBefore('?').substringBefore('#')
         }
     }
 

@@ -95,19 +95,6 @@ const LiteBlocker = (() => {
   let enabled = true;
   let blockedTotal = 0;
 
-  function matchesBlockedHost(host) {
-    if (!host) return false;
-    if (BLOCKED_HOST_SET.has(host)) return true;
-    let idx = host.indexOf(".");
-    while (idx !== -1) {
-      if (BLOCKED_HOST_SET.has(host.slice(idx + 1))) {
-        return true;
-      }
-      idx = host.indexOf(".", idx + 1);
-    }
-    return false;
-  }
-
   function buildBlockedUrlPatterns() {
     const patterns = [];
     for (const host of BLOCKED_HOST_SET) {
@@ -118,7 +105,9 @@ const LiteBlocker = (() => {
       "*://*.spotify.com/ad-logic/*",
       "*://*.spotify.com/gabo-receiver-service/*",
       "*://*.spotify.com/event-sender/*",
-      "*://*.spotify.com/monitoring/*"
+      "*://*.spotify.com/monitoring/*",
+      "*://open.spotifycdn.com/cdn/js/retargeting-pixels*",
+      "*://open.spotifycdn.com/cdn/build/web-player/*ads*"
     );
     return patterns;
   }
@@ -127,24 +116,18 @@ const LiteBlocker = (() => {
     if (!enabled) return {};
     // Никогда не блокируем основные навигации верхнего уровня и локальный vault-server
     if (details.type === "main_frame") return {};
-    try {
-      const u = new URL(details.url);
-      const host = u.hostname.toLowerCase();
-      if (host === "127.0.0.1" || host === "localhost") return {};
-      if (
-        matchesBlockedHost(host) ||
-        (host.endsWith("spotify.com") &&
-          (u.pathname.includes("/ads/") ||
-            u.pathname.includes("/ad-logic/") ||
-            u.pathname.includes("/gabo-receiver-service/") ||
-            u.pathname.includes("/event-sender/") ||
-            u.pathname.includes("/monitoring/")))
-      ) {
-        blockedTotal++;
-        return { cancel: true };
-      }
-    } catch {}
-    return {};
+    const url = details.url || "";
+    if (
+      url.startsWith("http://127.0.0.1") ||
+      url.startsWith("https://127.0.0.1") ||
+      url.startsWith("http://localhost") ||
+      url.startsWith("https://localhost")
+    ) {
+      return {};
+    }
+    // urls: buildBlockedUrlPatterns() уже отфильтрованы нативным C++ MatchPatternSet в Gecko
+    blockedTotal++;
+    return { cancel: true };
   }
 
   async function init() {

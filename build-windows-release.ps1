@@ -97,10 +97,40 @@ Copy-Item "$root\README.md" "$stage\README.md" -Force
 
 # 3. Копируем оригинальный подписанный движок Gecko в runtime/ (сохраняем updater.exe, uninstall/helper.exe и др. для частичных .mar обновлений)
 Write-Host "[3/5] Копирование подписанного движка Gecko в runtime\..." -ForegroundColor Cyan
-$skipNames = @("install.log", "installation_telemetry.json")
+$skipNames = @("install.log", "installation_telemetry.json", "default-browser-agent.exe")
 Get-ChildItem $GeckoSourceDir -Force | Where-Object { $skipNames -notcontains $_.Name.ToLowerInvariant() } | ForEach-Object {
     Copy-Item $_.FullName (Join-Path "$stage\runtime" $_.Name) -Recurse -Force
 }
+# Гарантированно удаляем телеметрический default-browser-agent.exe из runtime\, если попал в staging
+$dbaPath = Join-Path "$stage\runtime" "default-browser-agent.exe"
+if (Test-Path $dbaPath) {
+    Remove-Item $dbaPath -Force -ErrorAction SilentlyContinue
+}
+# Актуализируем встроенный AutoConfig (строго LF) прямо в staged runtime\
+$acDir = "$stage\runtime\defaults\pref"
+New-Item -ItemType Directory -Path $acDir -Force | Out-Null
+[System.IO.File]::WriteAllText(
+    (Join-Path $acDir "autoconfig.js"),
+    "pref(`"general.config.filename`", `"littlechrome.cfg`");`npref(`"general.config.obscure_value`", 0);`n",
+    (New-Object System.Text.UTF8Encoding($false))
+)
+$cfgLines = @(
+    "// LittleChrome built-in default preferences (user choices in about:preferences persist)",
+    "defaultPref(`"dom.security.https_only_mode`", true);",
+    "defaultPref(`"dom.security.https_only_mode.upgrade_local`", false);",
+    "defaultPref(`"dom.security.https_only_mode_pbm`", false);",
+    "defaultPref(`"dom.security.https_only_mode_ever_enabled`", true);",
+    "defaultPref(`"dom.security.https_only_mode_ever_enabled_pbm`", false);",
+    "defaultPref(`"signon.rememberSignons`", false);",
+    "defaultPref(`"signon.autofillForms`", false);",
+    "defaultPref(`"signon.generation.enabled`", false);",
+    "defaultPref(`"signon.management.page.breach-alerts.enabled`", false);"
+) -join "`n"
+[System.IO.File]::WriteAllText(
+    "$stage\runtime\littlechrome.cfg",
+    ($cfgLines + "`n"),
+    (New-Object System.Text.UTF8Encoding($false))
+)
 # Удаляем локальные install/uninstall-логи внутри runtime\uninstall (сохраняя helper.exe для частичных MAR-обновлений)
 Get-ChildItem "$stage\runtime\uninstall" -Filter "*.log" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 

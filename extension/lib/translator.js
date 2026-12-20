@@ -13,7 +13,25 @@
     "SCRIPT", "STYLE", "NOSCRIPT", "CODE", "PRE", "KBD", "SAMP", "VAR",
     "TEXTAREA", "SVG", "MATH", "CANVAS", "IFRAME", "OBJECT", "EMBED", "TEMPLATE",
   ]);
+  const AUTO_TRANSLATE_EXCLUDED_HOSTS = new Set([
+    "open.spotify.com",
+    "music.youtube.com",
+    "soundcloud.com",
+    "music.apple.com",
+    "deezer.com",
+    "tidal.com",
+  ]);
   const LETTER_RE = /\p{L}/u;
+
+  function isAutoTranslateExcludedHost(hostname) {
+    const h = (hostname || "").toLowerCase().replace(/^www\./, "");
+    if (!h) return false;
+    if (AUTO_TRANSLATE_EXCLUDED_HOSTS.has(h)) return true;
+    for (const excluded of AUTO_TRANSLATE_EXCLUDED_HOSTS) {
+      if (h.endsWith(`.${excluded}`)) return true;
+    }
+    return false;
+  }
 
   const textOriginals = new WeakMap();
   const translatedTexts = new WeakSet();
@@ -34,8 +52,16 @@
   let mutatingDepth = 0;
   let pillEl = null;
 
+  const refPruneCounters = new WeakMap();
+
   function pruneRefs(refSet) {
     if (!supportsWeakRef || refSet.size < 600) return;
+    const count = (refPruneCounters.get(refSet) || 0) + 1;
+    if (count < 300) {
+      refPruneCounters.set(refSet, count);
+      return;
+    }
+    refPruneCounters.set(refSet, 0);
     for (const ref of refSet) {
       const n = ref.deref();
       if (!n || !n.isConnected) refSet.delete(ref);
@@ -110,9 +136,20 @@
     return true;
   }
 
-  function collectTargets(root, outVisible, outOffscreen, vh) {
+  function collectTargets(root, outVisible, outOffscreen, vh, skipLayout = false) {
     if (!root) return;
     if (root.nodeType === 1 && isExcludedElement(root)) return;
+
+    const inViewCache = skipLayout ? null : new Map();
+    const isElementInView = (el) => {
+      if (skipLayout) return true;
+      let cached = inViewCache.get(el);
+      if (cached !== undefined) return cached;
+      const rect = el.getBoundingClientRect();
+      cached = (rect.width > 0 || rect.height > 0) && rect.bottom >= -150 && rect.top <= vh + 300;
+      inViewCache.set(el, cached);
+      return cached;
+    };
 
     const stack = [root];
     while (stack.length > 0) {
@@ -125,9 +162,8 @@
         if (!parent || isExcludedElement(parent)) continue;
         const raw = cur.nodeValue;
         if (!isTranslatableString(raw)) continue;
-        const rect = parent.getBoundingClientRect();
         const item = { kind: "text", node: cur, raw, trimmed: raw.trim() };
-        if ((rect.width > 0 || rect.height > 0) && rect.bottom >= -150 && rect.top <= vh + 300) {
+        if (isElementInView(parent)) {
           outVisible.push(item);
         } else {
           outOffscreen.push(item);
@@ -150,12 +186,12 @@
         }
         if (attrs.length > 0) {
           const doneSet = translatedAttrs.get(cur);
-          const rect = cur.getBoundingClientRect();
-          const inView = (rect.width > 0 || rect.height > 0) && rect.bottom >= -150 && rect.top <= vh + 300;
+          let inView = null;
           for (const attr of attrs) {
             if (doneSet && doneSet.has(attr)) continue;
             const raw = cur.getAttribute(attr);
             if (!isTranslatableString(raw)) continue;
+            if (inView === null) inView = isElementInView(cur);
             const item = { kind: "attr", el: cur, attr, raw, trimmed: raw.trim() };
             (inView ? outVisible : outOffscreen).push(item);
           }
@@ -343,7 +379,7 @@
         for (const m of mutations) {
           if (m.type === "characterData") {
             const node = m.target;
-            if (node && node.nodeType === 3) {
+            if (node && node.nodeType === 3 && isTranslatableString(node.nodeValue)) {
               translatedTexts.delete(node);
               if (node.parentElement) pendingRoots.add(node.parentElement);
             }
@@ -362,9 +398,10 @@
             pendingRoots.clear();
             const vh = window.innerHeight || 900;
             const vis = [], off = [];
+            const skipLayout = roots.length <= 25;
             for (const r of roots) {
               if (!r.isConnected) continue;
-              collectTargets(r, vis, off, vh);
+              collectTargets(r, vis, off, vh, skipLayout);
             }
             if (vis.length) translateAllBatched(vis, activeLang, gen, 55);
             if (off.length) translateAllBatched(off, activeLang, gen, 55);
@@ -393,6 +430,7 @@
   async function runTranslate(targetLang, force) {
     activeLang = targetLang || "ru";
     if (!force) {
+      if (isAutoTranslateExcludedHost(location.hostname)) return "skip";
       const check = checkNeedsTranslation(activeLang);
       if (!check.need) return check.enoughText ? "skip" : "retry_later";
     }
@@ -434,10 +472,10 @@
 
   // Читаем конфиг напрямую из browser.storage.local без пробуждения background-скрипта на каждой странице
   browser.storage.local.get("translateConfig").then(async (res) => {
-    const cfg = (res && res.translateConfig) || { autoTranslate: true, targetLang: "ru" };
-    const auto = typeof cfg.autoTranslate === "boolean" ? cfg.autoTranslate : true;
+    const cfg = (res && res.translateConfig) || { autoTranslate: false, targetLang: "ru" };
+    const auto = typeof cfg.autoTranslate === "boolean" ? cfg.autoTranslate : false;
     const lang = cfg.targetLang || "ru";
-    if (!auto) return;
+    if (!auto || isAutoTranslateExcludedHost(location.hostname)) return;
     const status = await runTranslate(lang, false);
     // Если SPA ещё не успела отрендерить контент при document_idle — проверяем ещё раз после гидрации
     if (status === "retry_later") {

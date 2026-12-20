@@ -19,12 +19,38 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[cfg(target_os = "windows")]
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
-/// Лёгкий Win32 Job Object БЕЗ жёстких ограничений — только для точного отслеживания
-/// жизненного цикла дерева процессов Firefox (позволяет закрывать DevToolsServer в продакшн-режиме).
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn spawn_with_optional_breakaway(cmd: &mut Command, base_flags: u32) -> std::io::Result<Child> {
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(base_flags | CREATE_BREAKAWAY_FROM_JOB);
+        match cmd.spawn() {
+            Ok(c) => Ok(c),
+            Err(_) => {
+                cmd.creation_flags(base_flags);
+                cmd.spawn()
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = base_flags;
+        cmd.spawn()
+    }
+}
+
+/// Лёгкий Win32 Job Object БЕЗ жёстких ограничений — отслеживает жизненный цикл дерева процессов
+/// Gecko (`handle`) и локального `vault-server.exe` (`vault_handle`), не смешивая счётчик
+/// активных процессов Firefox с фоновым `vault-server`/`tor`.
 struct BrowserJob {
     #[cfg(target_os = "windows")]
     handle: *mut std::ffi::c_void,
+    #[cfg(target_os = "windows")]
+    vault_handle: *mut std::ffi::c_void,
     attached: bool,
 }
 
@@ -43,15 +69,62 @@ struct JobObjectBasicAccountingInformation {
 }
 
 #[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Default)]
+struct JobIoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: JobIoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[cfg(target_os = "windows")]
 mod win_job {
     use super::JobObjectBasicAccountingInformation;
     use std::ffi::c_void;
 
     pub const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: u32 = 1;
+    pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 
     #[link(name = "kernel32")]
     extern "system" {
         pub fn CreateJobObjectW(security_attrs: *mut c_void, name: *const u16) -> *mut c_void;
+        pub fn SetInformationJobObject(
+            h_job: *mut c_void,
+            info_class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
         pub fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
         pub fn QueryInformationJobObject(
             h_job: *mut c_void,
@@ -69,8 +142,11 @@ impl BrowserJob {
         #[cfg(target_os = "windows")]
         {
             let handle = unsafe { win_job::CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            let vault_handle =
+                unsafe { win_job::CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
             Self {
                 handle,
+                vault_handle,
                 attached: false,
             }
         }
@@ -94,6 +170,36 @@ impl BrowserJob {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = child;
+            false
+        }
+    }
+
+    fn attach_vault(&mut self, child: &Child, kill_on_close: bool) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            if self.vault_handle.is_null() {
+                return false;
+            }
+            if kill_on_close {
+                let mut info = JobObjectExtendedLimitInformation::default();
+                info.basic_limit_information.limit_flags =
+                    win_job::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let _ = unsafe {
+                    win_job::SetInformationJobObject(
+                        self.vault_handle,
+                        win_job::JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                        (&info as *const JobObjectExtendedLimitInformation)
+                            as *const std::ffi::c_void,
+                        std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                    )
+                };
+            }
+            let h_proc = child.as_raw_handle() as *mut std::ffi::c_void;
+            unsafe { win_job::AssignProcessToJobObject(self.vault_handle, h_proc) != 0 }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (child, kill_on_close);
             false
         }
     }
@@ -135,11 +241,19 @@ impl BrowserJob {
 impl Drop for BrowserJob {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
-        if !self.handle.is_null() {
-            unsafe {
-                win_job::CloseHandle(self.handle);
+        {
+            if !self.handle.is_null() {
+                unsafe {
+                    win_job::CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
             }
-            self.handle = std::ptr::null_mut();
+            if !self.vault_handle.is_null() {
+                unsafe {
+                    win_job::CloseHandle(self.vault_handle);
+                }
+                self.vault_handle = std::ptr::null_mut();
+            }
         }
     }
 }
@@ -188,7 +302,101 @@ struct CliOptions {
     open_vault: bool,
     register_default_browser: bool,
     unregister_default_browser: bool,
+    detached: bool,
     urls: Vec<String>,
+}
+
+fn encode_file_uri_path(path_with_forward_slashes: &str) -> String {
+    let mut out = String::with_capacity(path_with_forward_slashes.len() + 16);
+    for ch in path_with_forward_slashes.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ' ' => out.push_str("%20"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            '[' => out.push_str("%5B"),
+            ']' => out.push_str("%5D"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn has_url_scheme(s: &str) -> bool {
+    let Some(colon) = s.find(':') else {
+        return false;
+    };
+    if colon < 2 {
+        return false;
+    }
+    let scheme = &s[..colon];
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+fn windows_path_to_file_uri(raw: &str) -> Option<String> {
+    let stripped = if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+        let forward = unc_rest.replace('\\', "/");
+        return Some(format!("file://{}", encode_file_uri_path(&forward)));
+    } else if let Some(v) = raw.strip_prefix(r"\\?\") {
+        v
+    } else {
+        raw
+    };
+
+    if let Some(unc) = stripped.strip_prefix(r"\\") {
+        if !unc.is_empty() {
+            let forward = unc.replace('\\', "/");
+            return Some(format!("file://{}", encode_file_uri_path(&forward)));
+        }
+    }
+
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        let forward = stripped.replace('\\', "/");
+        return Some(format!("file:///{}", encode_file_uri_path(&forward)));
+    }
+
+    None
+}
+
+/// Нормализует CLI-аргумент (URL или локальный путь Windows `C:\...` / `\\server\...` / существующий файл)
+/// в корректный URI (`file:///C:/...` с экранированием `%`, пробела, `#`, `?`, `[`, `]`).
+fn normalize_cli_target_to_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if has_url_scheme(trimmed) {
+        return trimmed.to_string();
+    }
+    if let Some(uri) = windows_path_to_file_uri(trimmed) {
+        return uri;
+    }
+    let p = Path::new(trimmed);
+    if p.exists() {
+        let abs = std::fs::canonicalize(p).unwrap_or_else(|_| {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        });
+        let abs_str = abs.to_string_lossy();
+        if let Some(uri) = windows_path_to_file_uri(&abs_str) {
+            return uri;
+        }
+        let forward = abs_str.replace('\\', "/");
+        let trimmed_lead = forward.trim_start_matches('/');
+        return format!("file:///{}", encode_file_uri_path(trimmed_lead));
+    }
+    trimmed.to_string()
 }
 
 fn parse_cli() -> CliOptions {
@@ -203,6 +411,7 @@ fn parse_cli() -> CliOptions {
         open_vault: false,
         register_default_browser: false,
         unregister_default_browser: false,
+        detached: false,
         urls: Vec::new(),
     };
 
@@ -233,6 +442,7 @@ fn parse_cli() -> CliOptions {
             "--open-vault" => opts.open_vault = true,
             "--register-default-browser" => opts.register_default_browser = true,
             "--unregister-default-browser" => opts.unregister_default_browser = true,
+            "--lc-detached" => opts.detached = true,
             "--help" | "-h" => {
                 win_brand::show_error_dialog(
                     "LittleChrome — Справка",
@@ -248,7 +458,10 @@ fn parse_cli() -> CliOptions {
                 std::process::exit(0);
             }
             other => {
-                opts.urls.push(other.to_string());
+                let norm = normalize_cli_target_to_url(other);
+                if !norm.is_empty() {
+                    opts.urls.push(norm);
+                }
             }
         }
     }
@@ -422,10 +635,11 @@ fn spawn_vault_server(
     }
 
     #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    let base_flags = CREATE_NO_WINDOW;
+    #[cfg(not(target_os = "windows"))]
+    let base_flags = 0u32;
 
-    let child = cmd
-        .spawn()
+    let child = spawn_with_optional_breakaway(&mut cmd, base_flags)
         .map_err(|e| format!("Не удалось запустить vault-server: {e}"))?;
 
     Ok(Some(child))
@@ -680,9 +894,14 @@ const AUTOCONFIG_JS_CONTENT: &str = concat!(
 const LITTLECHROME_CFG_CONTENT: &str = concat!(
     "// LittleChrome built-in default preferences (user choices in about:preferences persist)\n",
     "defaultPref(\"dom.security.https_only_mode\", true);\n",
+    "defaultPref(\"dom.security.https_only_mode.upgrade_local\", false);\n",
     "defaultPref(\"dom.security.https_only_mode_pbm\", false);\n",
     "defaultPref(\"dom.security.https_only_mode_ever_enabled\", true);\n",
     "defaultPref(\"dom.security.https_only_mode_ever_enabled_pbm\", false);\n",
+    "defaultPref(\"signon.rememberSignons\", false);\n",
+    "defaultPref(\"signon.autofillForms\", false);\n",
+    "defaultPref(\"signon.generation.enabled\", false);\n",
+    "defaultPref(\"signon.management.page.breach-alerts.enabled\", false);\n",
 );
 
 /// Гарантирует встроенные настройки по умолчанию через Gecko AutoConfig
@@ -809,7 +1028,7 @@ fn main() {
             &project_root,
             &current_exe,
             &ico_path,
-            "1.1.5",
+            APP_VERSION,
         ) {
             fatal_exit(None, &format!("Ошибка регистрации браузера по умолчанию: {e}"));
         }
@@ -825,6 +1044,19 @@ fn main() {
         return;
     }
 
+    // Если LittleChrome запущен из стороннего приложения (Discord / Telegram / Steam / чужой Job Object)
+    // и ещё не отвязан — перезапускаем через Explorer COM (`IShellDispatch2::ShellExecute`),
+    // чтобы процесс жил прямо под `explorer.exe`, полностью вне Job Object хост-приложения!
+    if !opts.detached
+        && opts.rdp_port.is_none()
+        && !win_brand::is_parent_explorer_or_self()
+    {
+        let orig_args: Vec<String> = std::env::args().skip(1).collect();
+        if win_brand::detach_via_explorer_or_breakaway(&current_exe, &orig_args) {
+            return;
+        }
+    }
+
     let data_dir = resolve_user_data_dir(&project_root);
     let _ = std::fs::create_dir_all(&data_dir);
     let logger = Logger::open(&data_dir.join("littlechrome.log"));
@@ -838,6 +1070,9 @@ fn main() {
         ),
     };
 
+    // Создаём собственный Win32 Job Object лаунчера (отдельные дескрипторы для Gecko и vault-server)
+    let mut browser_job = BrowserJob::new();
+
     // 1. Параллельный старт: запускаем vault-server ДО sync_profile(), чтобы SQLite и HTTP
     //    инициализировались одновременно с синхронизацией файлов профиля!
     let mut vault_child: Option<Child> = None;
@@ -849,7 +1084,12 @@ fn main() {
             opts.perf_log.as_deref(),
             &logger,
         ) {
-            Ok(child) => vault_child = child,
+            Ok(child) => {
+                if let Some(ref vc) = child {
+                    let _ = browser_job.attach_vault(vc, !opts.keep_server);
+                }
+                vault_child = child;
+            }
             Err(e) => logger.log(&format!("[предупреждение] {e}")),
         }
     }
@@ -938,7 +1178,7 @@ fn main() {
         launch_bin.display()
     ));
 
-    let mut ff_child = match cmd.spawn() {
+    let mut ff_child = match spawn_with_optional_breakaway(&mut cmd, 0) {
         Ok(c) => c,
         Err(e) => {
             if let Some(mut vc) = vault_child {
@@ -949,7 +1189,6 @@ fn main() {
     };
 
     // Привязываем дерево процессов Firefox к Win32 Job Object (без жёстких лимитов — только lifecycle)
-    let mut browser_job = BrowserJob::new();
     let job_attached = browser_job.attach_child(&ff_child);
     let close_rdp_after_init = opts.rdp_port.is_none() && job_attached;
 
@@ -1026,6 +1265,7 @@ fn main() {
         let mut seen = std::collections::HashMap::new();
         let mut trimmed_self = false;
         let mut fast_polls: u32 = 0;
+        let mut branded_streak: u32 = 0;
         loop {
             {
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1036,6 +1276,7 @@ fn main() {
                     guard.1 = false;
                     seen.clear();
                     fast_polls = 0;
+                    branded_streak = 0;
                 }
             }
             // Если пользователь сменил иконку браузера в настройках — мгновенно перечитываем .ico!
@@ -1046,15 +1287,25 @@ fn main() {
                 last_ico_mtime = cur_ico_mtime;
                 icons = win_brand::WindowIconHandles::load(&brand_ico_path);
                 seen.clear();
+                branded_streak = 0;
             }
             win_brand::rebrand_browser_windows(icons.as_ref(), identity.as_ref(), &mut seen);
-            let all_branded = !seen.is_empty() && seen.values().all(|&c| c >= 4) && fast_polls >= 40;
-            if all_branded && !trimmed_self {
-                trimmed_self = true;
-                win_brand::trim_current_process_ws();
+            let all_branded = win_brand::all_windows_branded(&seen) && fast_polls >= 40;
+            if all_branded {
+                branded_streak = branded_streak.saturating_add(1);
+                if !trimmed_self {
+                    trimmed_self = true;
+                    win_brand::trim_current_process_ws();
+                }
+            } else {
+                branded_streak = 0;
             }
             let sleep_ms = if all_branded {
-                5000
+                if branded_streak >= 2 {
+                    20_000
+                } else {
+                    5_000
+                }
             } else if fast_polls < 150 {
                 fast_polls += 1;
                 25
@@ -1241,6 +1492,13 @@ mod tests {
             std::str::from_utf8(&cfg_bytes).unwrap().starts_with("//"),
             "Gecko AutoConfig .cfg must begin with a comment line"
         );
+        let cfg_text = std::str::from_utf8(&cfg_bytes).unwrap();
+        assert!(cfg_text.contains("defaultPref(\"dom.security.https_only_mode\", true);"));
+        assert!(cfg_text.contains("defaultPref(\"dom.security.https_only_mode.upgrade_local\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"signon.rememberSignons\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"signon.autofillForms\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"signon.generation.enabled\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"signon.management.page.breach-alerts.enabled\", false);"));
 
         // Idempotent second call leaves exact bytes intact
         ensure_bundled_default_prefs(&tmp);
@@ -1258,5 +1516,31 @@ mod tests {
         assert_eq!(std::fs::read(&autoconfig_path).unwrap(), ac_bytes);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_normalize_cli_target_to_url() {
+        assert_eq!(APP_VERSION, "1.1.7");
+        assert_eq!(
+            normalize_cli_target_to_url("https://example.com/a?b=1#top"),
+            "https://example.com/a?b=1#top"
+        );
+        assert_eq!(
+            normalize_cli_target_to_url("file:///C:/already%20encoded.html"),
+            "file:///C:/already%20encoded.html"
+        );
+        assert_eq!(normalize_cli_target_to_url("about:preferences"), "about:preferences");
+        assert_eq!(
+            normalize_cli_target_to_url(r"C:\Users\Test User\50% #1 [draft]?.html"),
+            "file:///C:/Users/Test%20User/50%25%20%231%20%5Bdraft%5D%3F.html"
+        );
+        assert_eq!(
+            normalize_cli_target_to_url("D:/Docs/report final.pdf"),
+            "file:///D:/Docs/report%20final.pdf"
+        );
+        assert_eq!(
+            normalize_cli_target_to_url(r"\\fileserver\share\my doc [1].html"),
+            "file://fileserver/share/my%20doc%20%5B1%5D.html"
+        );
     }
 }

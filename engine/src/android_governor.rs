@@ -32,31 +32,36 @@ pub const DEEP_CLEAN_SPIKE_BYPASS_MIN_TICKS: u64 = 4;
 /// Sudden PrivateDirty/effective growth (MB) that bypasses deep-clean cooldown.
 pub const DEEP_CLEAN_SPIKE_BYPASS_MB: u32 = 55;
 
-/// Soft Gecko heap-minimize threshold (keeps active Spotify cleanly below ~150 MB without wiping images).
-pub const HEAP_MINIMIZE_EFF_THRESHOLD_MB: u32 = 128;
-pub const HEAP_MINIMIZE_PSS_THRESHOLD_MB: u32 = 165;
+/// Soft Gecko heap-minimize threshold (keeps active Spotify cleanly below ~120 MB without wiping images).
+pub const HEAP_MINIMIZE_EFF_THRESHOLD_MB: u32 = 95;
+pub const HEAP_MINIMIZE_PSS_THRESHOLD_MB: u32 = 125;
 
 /// Absolute effective RAM (PrivateDirty or PSS fallback) threshold for deep clean (single tab).
-pub const DEEP_CLEAN_EFF_THRESHOLD_MB: u32 = 175;
+pub const DEEP_CLEAN_EFF_THRESHOLD_MB: u32 = 140;
 /// Absolute PSS threshold for deep clean (single tab).
-pub const DEEP_CLEAN_PSS_THRESHOLD_MB: u32 = 225;
+pub const DEEP_CLEAN_PSS_THRESHOLD_MB: u32 = 180;
 /// Effective RAM threshold when >1 tabs are awake (triggers background tab hibernation).
-pub const DEEP_CLEAN_MULTI_TAB_EFF_MB: u32 = 135;
+pub const DEEP_CLEAN_MULTI_TAB_EFF_MB: u32 = 100;
 /// PSS threshold when >1 tabs are awake.
-pub const DEEP_CLEAN_MULTI_TAB_PSS_MB: u32 = 175;
+pub const DEEP_CLEAN_MULTI_TAB_PSS_MB: u32 = 135;
 
 /// Rapid growth over rolling window that triggers deep clean when above elevated floor.
-pub const DEEP_CLEAN_SPIKE_EFF_MB: u32 = 42;
-pub const DEEP_CLEAN_SPIKE_PSS_MB: u32 = 58;
-pub const DEEP_CLEAN_SPIKE_FLOOR_EFF_MB: u32 = 135;
-pub const DEEP_CLEAN_SPIKE_FLOOR_PSS_MB: u32 = 180;
+pub const DEEP_CLEAN_SPIKE_EFF_MB: u32 = 36;
+pub const DEEP_CLEAN_SPIKE_PSS_MB: u32 = 48;
+pub const DEEP_CLEAN_SPIKE_FLOOR_EFF_MB: u32 = 100;
+pub const DEEP_CLEAN_SPIKE_FLOOR_PSS_MB: u32 = 140;
 
 /// Thresholds for zero-jank light native heap reclaim (`ACTION_RECLAIM_NATIVE_HEAP`).
-pub const RECLAIM_EFF_THRESHOLD_MB: u32 = 85;
-pub const RECLAIM_PSS_THRESHOLD_MB: u32 = 125;
+pub const RECLAIM_EFF_THRESHOLD_MB: u32 = 60;
+pub const RECLAIM_PSS_THRESHOLD_MB: u32 = 90;
 pub const RECLAIM_SPIKE_EFF_MB: u32 = 15;
 pub const RECLAIM_SPIKE_PSS_MB: u32 = 22;
-pub const RECLAIM_TREND_FLOOR_EFF_MB: u32 = 72;
+pub const RECLAIM_TREND_FLOOR_EFF_MB: u32 = 56;
+
+/// Named threshold aliases for tighter RAM compaction (`MODERATE` 60 MB, `HIGH` 95 MB, `CRITICAL` 140 MB).
+pub const MODERATE_PSS_MB: u32 = RECLAIM_EFF_THRESHOLD_MB;
+pub const HIGH_PSS_MB: u32 = HEAP_MINIMIZE_EFF_THRESHOLD_MB;
+pub const CRITICAL_PSS_MB: u32 = DEEP_CLEAN_EFF_THRESHOLD_MB;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct MemSample {
@@ -234,7 +239,7 @@ impl AndroidMemoryGovernor {
             && (eff_mb >= DEEP_CLEAN_SPIKE_FLOOR_EFF_MB
                 || pss_mb >= DEEP_CLEAN_SPIKE_FLOOR_PSS_MB);
         let sustained_leak = self.consecutive_rising_ticks >= 4
-            && eff_mb >= 140
+            && eff_mb >= 105
             && eff_mb > avg_eff.saturating_add(12);
 
         let action = if (deep_cooldown_ready && (severe_pressure || severe_spike || sustained_leak))
@@ -286,7 +291,10 @@ mod tests {
     fn test_calm_low_memory_returns_none() {
         let mut gov = AndroidMemoryGovernor::new();
         for _ in 0..10 {
-            assert_eq!(gov.tick(95, 65, 1), ACTION_NONE);
+            assert_eq!(gov.tick(55, 55, 1), ACTION_NONE);
+        }
+        for _ in 0..5 {
+            assert_eq!(gov.tick(75, 52, 1), ACTION_NONE);
         }
         assert_eq!(gov.tick(0, 0, 1), ACTION_NONE);
     }
@@ -294,60 +302,60 @@ mod tests {
     #[test]
     fn test_moderate_memory_triggers_reclaim_with_cooldown() {
         let mut gov = AndroidMemoryGovernor::new();
-        assert_eq!(gov.tick(130, 95, 1), ACTION_RECLAIM_NATIVE_HEAP);
+        assert_eq!(gov.tick(88, 65, 1), ACTION_RECLAIM_NATIVE_HEAP);
         // Next 2 ticks are inside cooldown (RECLAIM_COOLDOWN_TICKS = 3)
-        assert_eq!(gov.tick(130, 95, 1), ACTION_NONE);
-        assert_eq!(gov.tick(130, 95, 1), ACTION_NONE);
+        assert_eq!(gov.tick(88, 65, 1), ACTION_NONE);
+        assert_eq!(gov.tick(88, 65, 1), ACTION_NONE);
         // 3rd tick after reclaim fires again
-        assert_eq!(gov.tick(130, 95, 1), ACTION_RECLAIM_NATIVE_HEAP);
+        assert_eq!(gov.tick(88, 65, 1), ACTION_RECLAIM_NATIVE_HEAP);
     }
 
     #[test]
     fn test_multi_tab_pressure_triggers_deep_clean() {
         let mut gov = AndroidMemoryGovernor::new();
-        // Single tab at 140 MB PrivateDirty -> soft Gecko heap-minimize (keeps Spotify images fast!)
-        assert_eq!(gov.tick(165, 140, 1), ACTION_GECKO_HEAP_MINIMIZE);
-        // Multiple active tabs at 140 MB PrivateDirty -> hibernate bg tabs + heap-minimize
-        assert_eq!(gov.tick(165, 140, 3), ACTION_DEEP_CLEAN);
+        // Single tab at 105 MB PrivateDirty -> soft Gecko heap-minimize (keeps Spotify images fast!)
+        assert_eq!(gov.tick(125, 105, 1), ACTION_GECKO_HEAP_MINIMIZE);
+        // Multiple active tabs at 105 MB PrivateDirty -> hibernate bg tabs + heap-minimize
+        assert_eq!(gov.tick(125, 105, 3), ACTION_DEEP_CLEAN);
         // Immediately after deep clean, cooldown blocks repeat deep clean
-        assert_eq!(gov.tick(165, 140, 3), ACTION_NONE);
+        assert_eq!(gov.tick(125, 105, 3), ACTION_NONE);
     }
 
     #[test]
     fn test_spike_detection_and_thrash_backoff() {
         let mut gov = AndroidMemoryGovernor::new();
-        // Stable baseline
-        assert_eq!(gov.tick(100, 72, 1), ACTION_NONE);
-        assert_eq!(gov.tick(102, 74, 1), ACTION_NONE);
-        // Sudden +70 MB PrivateDirty spike -> deep clean!
-        assert_eq!(gov.tick(185, 144, 1), ACTION_DEEP_CLEAN);
+        // Stable calm baseline (<= 55 MB)
+        assert_eq!(gov.tick(70, 52, 1), ACTION_NONE);
+        assert_eq!(gov.tick(72, 54, 1), ACTION_NONE);
+        // Sudden +56 MB PrivateDirty spike -> deep clean!
+        assert_eq!(gov.tick(145, 110, 1), ACTION_DEEP_CLEAN);
         assert_eq!(
             gov.current_deep_clean_cooldown_ticks(),
             DEEP_CLEAN_INITIAL_COOLDOWN_TICKS
         );
 
         // Memory refuses to drop (rebounds >= 88%) over next 3 ticks -> thrash backoff doubles cooldown
-        assert_eq!(gov.tick(185, 142, 1), ACTION_NONE);
-        assert_eq!(gov.tick(185, 142, 1), ACTION_NONE);
-        assert_eq!(gov.tick(185, 142, 1), ACTION_RECLAIM_NATIVE_HEAP);
+        assert_eq!(gov.tick(145, 108, 1), ACTION_NONE);
+        assert_eq!(gov.tick(145, 108, 1), ACTION_NONE);
+        assert_eq!(gov.tick(145, 108, 1), ACTION_RECLAIM_NATIVE_HEAP);
         assert_eq!(
             gov.current_deep_clean_cooldown_ticks(),
             DEEP_CLEAN_INITIAL_COOLDOWN_TICKS * 2
         );
 
         // Huge +60 MB fresh spike >= 4 ticks after deep clean bypasses backed-off cooldown
-        assert_eq!(gov.tick(250, 205, 1), ACTION_DEEP_CLEAN);
+        assert_eq!(gov.tick(205, 170, 1), ACTION_DEEP_CLEAN);
     }
 
     #[test]
     fn test_sustained_leak_trend_triggers_deep_clean() {
         let mut gov = AndroidMemoryGovernor::new();
-        // Steadily climbing memory (+13 MB per tick)
-        assert_eq!(gov.tick(105, 80, 1), ACTION_NONE);
-        assert_eq!(gov.tick(118, 93, 1), ACTION_RECLAIM_NATIVE_HEAP);
-        assert_eq!(gov.tick(132, 108, 1), ACTION_NONE);
-        assert_eq!(gov.tick(146, 123, 1), ACTION_NONE);
-        // 4th consecutive rising tick with eff >= 140 and well above rolling avg -> deep clean!
-        assert_eq!(gov.tick(162, 142, 1), ACTION_DEEP_CLEAN);
+        // Steadily climbing memory (+13 MB per tick from calm baseline)
+        assert_eq!(gov.tick(68, 52, 1), ACTION_NONE);
+        assert_eq!(gov.tick(82, 65, 1), ACTION_RECLAIM_NATIVE_HEAP);
+        assert_eq!(gov.tick(96, 78, 1), ACTION_NONE);
+        assert_eq!(gov.tick(110, 91, 1), ACTION_NONE);
+        // 4th consecutive rising tick with eff >= 105 and well above rolling avg -> deep clean!
+        assert_eq!(gov.tick(124, 106, 1), ACTION_DEEP_CLEAN);
     }
 }

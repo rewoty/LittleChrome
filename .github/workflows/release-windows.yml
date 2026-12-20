@@ -75,10 +75,32 @@ jobs:
 
           # 2. Official Tor Expert Bundle Win64 (on-demand Tor engine — 0 MB RAM in normal browsing)
           try {
-            $page = (Invoke-WebRequest -Uri "https://www.torproject.org/download/tor/" -UseBasicParsing).Content
-            $m = [regex]::Match($page, 'https://archive\.torproject\.org/tor-package-archive/torbrowser/[^"''\s]+/tor-expert-bundle-windows-x86_64-[^"''\s]+\.tar\.gz')
-            if ($m.Success) {
-              $torUrl = $m.Value
+            $torUrl = ""
+            try {
+              $page = (Invoke-WebRequest -Uri "https://www.torproject.org/download/tor/" -UseBasicParsing).Content
+              $m = [regex]::Match($page, 'https://archive\.torproject\.org/tor-package-archive/torbrowser/[^"''\s]+/tor-expert-bundle-windows-x86_64-[^"''\s]+\.tar\.gz')
+              if ($m.Success) { $torUrl = $m.Value }
+            } catch {}
+            if (-not $torUrl) {
+              foreach ($base in @("https://dist.torproject.org/torbrowser", "https://archive.torproject.org/tor-package-archive/torbrowser")) {
+                try {
+                  $idx = (Invoke-WebRequest -Uri "$base/" -UseBasicParsing).Content
+                  $vers = [regex]::Matches($idx, 'href="([0-9]+(?:\.[0-9]+)+)/"') |
+                    ForEach-Object { $_.Groups[1].Value } |
+                    Sort-Object -Unique -Descending { [version]($_.Split('.')[0..([Math]::Min(3, $_.Split('.').Count - 1))] -join '.') } |
+                    Select-Object -First 8
+                  foreach ($v in $vers) {
+                    $cand = "$base/$v/tor-expert-bundle-windows-x86_64-$v.tar.gz"
+                    try {
+                      $resp = Invoke-WebRequest -Uri $cand -Method Head -UseBasicParsing
+                      if ($resp.StatusCode -eq 200) { $torUrl = $cand; break }
+                    } catch {}
+                  }
+                } catch {}
+                if ($torUrl) { break }
+              }
+            }
+            if ($torUrl) {
               Write-Host "Downloading Tor Expert Bundle: $torUrl"
               Invoke-WebRequest -Uri $torUrl -OutFile "vendor-dl\tor-bundle.tar.gz" -UseBasicParsing
               tar.exe -xzf "vendor-dl\tor-bundle.tar.gz" -C "vendor-dl\tor"
@@ -109,11 +131,38 @@ jobs:
           Copy-Item "extension" "$stage\extension" -Recurse -Force
           Copy-Item "README.md" "$stage\README.md" -Force
 
-          # 3. Bundled unmodified signed Gecko engine (preserve all core/ files for partial .mar updates!)
-          $skipNames = @("install.log", "installation_telemetry.json")
+          # 3. Bundled unmodified signed Gecko engine (preserve all core/ files for partial .mar updates, strip telemetry agent!)
+          $skipNames = @("install.log", "installation_telemetry.json", "default-browser-agent.exe")
           Get-ChildItem "vendor-dl\gecko\core" -Force | Where-Object { $skipNames -notcontains $_.Name.ToLowerInvariant() } | ForEach-Object {
             Copy-Item $_.FullName (Join-Path "$stage\runtime" $_.Name) -Recurse -Force
           }
+          $dbaPath = Join-Path "$stage\runtime" "default-browser-agent.exe"
+          if (Test-Path $dbaPath) { Remove-Item $dbaPath -Force -ErrorAction SilentlyContinue }
+          # Bundled AutoConfig (strict LF) so HTTPS-Only & password defaults persist user changes
+          $acDir = "$stage\runtime\defaults\pref"
+          New-Item -ItemType Directory -Path $acDir -Force | Out-Null
+          [System.IO.File]::WriteAllText(
+            (Join-Path $acDir "autoconfig.js"),
+            "pref(`"general.config.filename`", `"littlechrome.cfg`");`npref(`"general.config.obscure_value`", 0);`n",
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+          $cfgLines = @(
+            "// LittleChrome built-in default preferences (user choices in about:preferences persist)",
+            "defaultPref(`"dom.security.https_only_mode`", true);",
+            "defaultPref(`"dom.security.https_only_mode.upgrade_local`", false);",
+            "defaultPref(`"dom.security.https_only_mode_pbm`", false);",
+            "defaultPref(`"dom.security.https_only_mode_ever_enabled`", true);",
+            "defaultPref(`"dom.security.https_only_mode_ever_enabled_pbm`", false);",
+            "defaultPref(`"signon.rememberSignons`", false);",
+            "defaultPref(`"signon.autofillForms`", false);",
+            "defaultPref(`"signon.generation.enabled`", false);",
+            "defaultPref(`"signon.management.page.breach-alerts.enabled`", false);"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText(
+            "$stage\runtime\littlechrome.cfg",
+            ($cfgLines + "`n"),
+            (New-Object System.Text.UTF8Encoding($false))
+          )
           Get-ChildItem "$stage\runtime\uninstall" -Filter "*.log" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
           # 4. Bundled Tor Expert Bundle (if downloaded)

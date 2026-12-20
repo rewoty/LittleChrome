@@ -28,7 +28,7 @@ data class BrowserSettingsState(
     val autoCleanIntervalSeconds: Int = 600,
     val autoCleanOnTabClose: Boolean = true,
     val autoHibernateBackgroundTabs: Boolean = true,
-    val tabSleepIdleMinutes: Int = 2,
+    val tabSleepIdleSeconds: Int = 120,
     val trackerBlockerEnabled: Boolean = true,
     val httpsOnlyMode: Boolean = true,
     val doNotTrackEnabled: Boolean = true,
@@ -38,12 +38,17 @@ data class BrowserSettingsState(
     val privateSearchEngine: String = SEARCH_DUCKDUCKGO,
     val dnsProvider: String = DNS_CLOUDFLARE,
     val customDohUri: String = "",
+    val torUseCustomBridges: Boolean = false,
+    val torCustomBridges: String = "",
     val autoTranslateEnabled: Boolean = true,
     val translateTargetLang: String = "ru",
     val alwaysActiveHosts: Set<String> = emptySet(),
     val vaultServerUrl: String = "",
     val vaultEmail: String = "",
 ) {
+    val tabSleepIdleMinutes: Int
+        get() = ((tabSleepIdleSeconds + 59) / 60).coerceAtLeast(1)
+
     companion object {
         const val THEME_SYSTEM = "system"
         const val THEME_DARK = "dark"
@@ -91,6 +96,7 @@ data class BrowserSettingsState(
         )
 
         val AUTO_CLEAN_INTERVALS_SEC = listOf(15, 30, 60, 300, 600, 900, 1800, 3600, 7200, 14400)
+        val TAB_SLEEP_PRESETS_SEC = listOf(30, 120, 300, 900, 3600)
 
         fun formatIntervalRu(totalSec: Int): String {
             val s = totalSec.coerceAtLeast(1)
@@ -143,9 +149,6 @@ class BrowserSettings(context: Context) {
 
     init {
         cleanupLegacyTorProxyPrefs()
-        // Forcibly enable HTTPS-Only in all windows (normal + private) on every launch,
-        // including upgraded installs.
-        prefs.edit().putBoolean(KEY_HTTPS_ONLY, true).apply()
     }
 
     val current: BrowserSettingsState
@@ -179,9 +182,15 @@ class BrowserSettings(context: Context) {
         ).coerceIn(5, 86400),
         autoCleanOnTabClose = prefs.getBoolean(KEY_AUTO_CLEAN_TAB_CLOSE, true),
         autoHibernateBackgroundTabs = prefs.getBoolean(KEY_AUTO_HIBERNATE, true),
-        tabSleepIdleMinutes = prefs.getInt(KEY_TAB_SLEEP_IDLE_MIN, 2).coerceIn(1, 60),
+        tabSleepIdleSeconds = (
+            if (prefs.contains(KEY_TAB_SLEEP_IDLE_SEC)) {
+                prefs.getInt(KEY_TAB_SLEEP_IDLE_SEC, 120)
+            } else {
+                prefs.getInt(KEY_TAB_SLEEP_IDLE_MIN, 2).coerceIn(1, 60) * 60
+            }
+        ).coerceIn(5, 86400),
         trackerBlockerEnabled = prefs.getBoolean(KEY_TRACKER_BLOCKER, true),
-        httpsOnlyMode = true,
+        httpsOnlyMode = prefs.getBoolean(KEY_HTTPS_ONLY, true),
         doNotTrackEnabled = prefs.getBoolean(KEY_DO_NOT_TRACK, true),
         showMemoryPillInToolbar = prefs.getBoolean(KEY_SHOW_MEM_PILL, false),
         showHomeShortcuts = prefs.getBoolean(KEY_SHOW_HOME_SHORTCUTS, false),
@@ -194,6 +203,8 @@ class BrowserSettings(context: Context) {
         dnsProvider = prefs.getString(KEY_DNS_PROVIDER, BrowserSettingsState.DNS_CLOUDFLARE)
             ?: BrowserSettingsState.DNS_CLOUDFLARE,
         customDohUri = prefs.getString(KEY_CUSTOM_DOH_URI, "") ?: "",
+        torUseCustomBridges = prefs.getBoolean(KEY_TOR_USE_CUSTOM_BRIDGES, false),
+        torCustomBridges = prefs.getString(KEY_TOR_CUSTOM_BRIDGES, "") ?: "",
         autoTranslateEnabled = prefs.getBoolean(KEY_AUTO_TRANSLATE, true),
         translateTargetLang = prefs.getString(KEY_TRANSLATE_LANG, "ru") ?: "ru",
         alwaysActiveHosts = (prefs.getStringSet(KEY_ALWAYS_ACTIVE_HOSTS, emptySet()) ?: emptySet())
@@ -208,8 +219,7 @@ class BrowserSettings(context: Context) {
         val next = transform(_state.value).let {
             it.copy(
                 autoCleanIntervalSeconds = it.autoCleanIntervalSeconds.coerceIn(5, 86400),
-                tabSleepIdleMinutes = it.tabSleepIdleMinutes.coerceIn(1, 60),
-                httpsOnlyMode = true,
+                tabSleepIdleSeconds = it.tabSleepIdleSeconds.coerceIn(5, 86400),
                 searchEngine = BrowserSettingsState.sanitizeNormalSearch(it.searchEngine),
                 privateSearchEngine = BrowserSettingsState.sanitizePrivateSearch(it.privateSearchEngine),
             )
@@ -222,9 +232,10 @@ class BrowserSettings(context: Context) {
             .putInt(KEY_AUTO_CLEAN_INTERVAL_SEC, next.autoCleanIntervalSeconds)
             .putBoolean(KEY_AUTO_CLEAN_TAB_CLOSE, next.autoCleanOnTabClose)
             .putBoolean(KEY_AUTO_HIBERNATE, next.autoHibernateBackgroundTabs)
+            .putInt(KEY_TAB_SLEEP_IDLE_SEC, next.tabSleepIdleSeconds)
             .putInt(KEY_TAB_SLEEP_IDLE_MIN, next.tabSleepIdleMinutes)
             .putBoolean(KEY_TRACKER_BLOCKER, next.trackerBlockerEnabled)
-            .putBoolean(KEY_HTTPS_ONLY, true)
+            .putBoolean(KEY_HTTPS_ONLY, next.httpsOnlyMode)
             .putBoolean(KEY_DO_NOT_TRACK, next.doNotTrackEnabled)
             .putBoolean(KEY_SHOW_MEM_PILL, next.showMemoryPillInToolbar)
             .putBoolean(KEY_SHOW_HOME_SHORTCUTS, next.showHomeShortcuts)
@@ -232,6 +243,8 @@ class BrowserSettings(context: Context) {
             .putString(KEY_PRIVATE_SEARCH_ENGINE, next.privateSearchEngine)
             .putString(KEY_DNS_PROVIDER, next.dnsProvider)
             .putString(KEY_CUSTOM_DOH_URI, next.customDohUri.trim())
+            .putBoolean(KEY_TOR_USE_CUSTOM_BRIDGES, next.torUseCustomBridges)
+            .putString(KEY_TOR_CUSTOM_BRIDGES, next.torCustomBridges.trim())
             .putBoolean(KEY_AUTO_TRANSLATE, next.autoTranslateEnabled)
             .putString(KEY_TRANSLATE_LANG, next.translateTargetLang)
             .putStringSet(
@@ -253,6 +266,7 @@ class BrowserSettings(context: Context) {
         private const val KEY_AUTO_CLEAN_TAB_CLOSE = "auto_clean_tab_close"
         private const val KEY_AUTO_HIBERNATE = "auto_hibernate_bg_tabs"
         private const val KEY_TAB_SLEEP_IDLE_MIN = "tab_sleep_idle_min"
+        private const val KEY_TAB_SLEEP_IDLE_SEC = "tab_sleep_idle_sec"
         private const val KEY_TRACKER_BLOCKER = "tracker_blocker_enabled"
         private const val KEY_HTTPS_ONLY = "https_only_mode"
         private const val KEY_DO_NOT_TRACK = "do_not_track_enabled"
@@ -262,6 +276,8 @@ class BrowserSettings(context: Context) {
         private const val KEY_PRIVATE_SEARCH_ENGINE = "private_search_engine"
         private const val KEY_DNS_PROVIDER = "dns_provider"
         private const val KEY_CUSTOM_DOH_URI = "custom_doh_uri"
+        private const val KEY_TOR_USE_CUSTOM_BRIDGES = "tor_use_custom_bridges"
+        private const val KEY_TOR_CUSTOM_BRIDGES = "tor_custom_bridges"
         private const val KEY_LEGACY_TOR_PROXY_ENABLED = "tor_onion_proxy_enabled"
         private const val KEY_LEGACY_TOR_PROXY_HOST = "tor_proxy_host"
         private const val KEY_LEGACY_TOR_PROXY_PORT = "tor_proxy_port"

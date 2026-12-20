@@ -129,7 +129,17 @@ pub(crate) fn extract_utility_sub_role(tokens: &[String]) -> Option<String> {
         (Some(st), Some(sk)) => Some(format!("{st} ({sk})")),
         (Some(st), None) => Some(st),
         (None, Some(sk)) => Some(sk),
-        (None, None) => None,
+        (None, None) => {
+            if tokens.last().map(String::as_str) == Some("rdd")
+                || tokens.iter().any(|t| t == "rdd")
+            {
+                Some("rdd".to_string())
+            } else if tokens.last().map(String::as_str) == Some("utility") {
+                Some("utility".to_string())
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -740,6 +750,12 @@ mod tests {
             extract_utility_sub_role(&util_kind_only).as_deref(),
             Some("sandboxingKind=2")
         );
+
+        let rdd = split_cmdline_lower(
+            r#""C:\Program Files\Firefox Developer Edition\firefox.exe" -contentproc -parentPid 4200 4 rdd"#,
+        );
+        assert_eq!(classify_child_tokens(&rdd), Some(ProcessRole::Utility));
+        assert_eq!(extract_utility_sub_role(&rdd).as_deref(), Some("rdd"));
 
         let sock = split_cmdline_lower(
             r#""C:\Program Files\Firefox Developer Edition\firefox.exe" -contentproc -parentPid 4200 5 socket"#,

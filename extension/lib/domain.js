@@ -12,6 +12,11 @@ const VaultDomain = (() => {
     "com.br", "com.tr", "co.il", "co.nz", "co.kr", "com.cn",
   ]);
 
+  const MAX_CACHE_ENTRIES = 512;
+  const hostCache = new Map();
+  const baseDomainCache = new Map();
+  const itemMetaCache = new WeakMap();
+
   function parseUrl(raw) {
     if (!raw) return null;
     try {
@@ -23,23 +28,51 @@ const VaultDomain = (() => {
   }
 
   function getHost(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    const cached = hostCache.get(raw);
+    if (cached !== undefined) return cached;
     const u = parseUrl(raw);
-    if (!u) return "";
-    return u.hostname.toLowerCase().replace(/^www\./, "");
+    const host = u ? u.hostname.toLowerCase().replace(/^www\./, "") : "";
+    if (hostCache.size >= MAX_CACHE_ENTRIES) hostCache.clear();
+    hostCache.set(raw, host);
+    return host;
   }
 
   function getBaseDomain(host) {
     if (!host) return "";
+    const cached = baseDomainCache.get(host);
+    if (cached !== undefined) return cached;
+    let base;
     if (/^\d+\.\d+\.\d+\.\d+$/.test(host) || host === "localhost" || host.includes(":")) {
-      return host;
+      base = host;
+    } else {
+      const parts = host.split(".").filter(Boolean);
+      if (parts.length <= 2) {
+        base = host;
+      } else {
+        const lastTwo = parts.slice(-2).join(".");
+        if (TWO_PART_TLDS.has(lastTwo) && parts.length >= 3) {
+          base = parts.slice(-3).join(".");
+        } else {
+          base = lastTwo;
+        }
+      }
     }
-    const parts = host.split(".").filter(Boolean);
-    if (parts.length <= 2) return host;
-    const lastTwo = parts.slice(-2).join(".");
-    if (TWO_PART_TLDS.has(lastTwo) && parts.length >= 3) {
-      return parts.slice(-3).join(".");
-    }
-    return lastTwo;
+    if (baseDomainCache.size >= MAX_CACHE_ENTRIES) baseDomainCache.clear();
+    baseDomainCache.set(host, base);
+    return base;
+  }
+
+  function getItemDomainMeta(item) {
+    if (!item || typeof item !== "object") return { host: "", base: "" };
+    const url = item.url || "";
+    const cached = itemMetaCache.get(item);
+    if (cached && cached.url === url) return cached;
+    const host = getHost(url);
+    const base = host ? getBaseDomain(host) : "";
+    const meta = { url, host, base };
+    itemMetaCache.set(item, meta);
+    return meta;
   }
 
   function isVaultServerUrl(pageUrl, serverUrl) {
@@ -61,9 +94,8 @@ const VaultDomain = (() => {
     const scored = [];
     for (const item of items || []) {
       if (item.deleted) continue;
-      const itemHost = getHost(item.url);
+      const { host: itemHost, base: itemBase } = getItemDomainMeta(item);
       if (!itemHost) continue;
-      const itemBase = getBaseDomain(itemHost);
 
       if (itemHost === pageHost) {
         scored.push({ item, score: 2 });

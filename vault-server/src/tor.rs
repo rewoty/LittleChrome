@@ -48,6 +48,64 @@ pub enum TorTransport {
     Snowflake,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BridgeAttempt {
+    Custom,
+    Bundled(TorTransport),
+}
+
+/// Разбирает пользовательские строки мостов Tor:
+/// - обрезает пробелы, снимает опциональный префикс `Bridge ` / `bridge `;
+/// - пропускает пустые строки и комментарии `#`;
+/// - принимает ТОЛЬКО валидные строки `obfs4 ...` и `snowflake ...` (отклоняя `direct`, мусор и неполные строки).
+pub fn parse_custom_bridge_lines(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in raw.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Снимаем опциональный префикс "Bridge " (регистронезависимо)
+        if line.len() >= 7 && line[..6].eq_ignore_ascii_case("bridge") {
+            let after = &line[6..];
+            if after.starts_with(char::is_whitespace) {
+                line = after.trim();
+            }
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(kind_raw) = parts.next() else {
+            continue;
+        };
+        let kind = kind_raw.to_ascii_lowercase();
+        if kind != "obfs4" && kind != "snowflake" {
+            continue;
+        }
+        let Some(endpoint) = parts.next() else {
+            continue;
+        };
+        // Эндпоинт обязан содержать хост:порт (например 1.2.3.4:443 или [::1]:443)
+        let valid_endpoint = endpoint
+            .rsplit_once(':')
+            .map_or(false, |(h, p)| !h.is_empty() && p.parse::<u16>().is_ok());
+        if !valid_endpoint {
+            continue;
+        }
+        // Должен присутствовать как минимум fingerprint / параметры моста
+        let rest_tokens: Vec<&str> = parts.collect();
+        if rest_tokens.is_empty() {
+            continue;
+        }
+        let normalized = format!("{kind} {endpoint} {}", rest_tokens.join(" "));
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
 impl TorTransport {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -284,6 +342,8 @@ pub struct TorStatus {
     pub bootstrap_pct: u8,
     pub external: bool,
     pub transport: String,
+    pub custom_bridges_count: usize,
+    pub using_custom_bridges: bool,
     pub binary_path: Option<String>,
     pub message: String,
 }
@@ -296,6 +356,8 @@ struct TorInner {
     port: u16,
     bootstrap_pct: u8,
     transport: TorTransport,
+    using_custom_bridges: bool,
+    attempted_custom: bool,
     tls_errors: u32,
     attempted_transports: Vec<TorTransport>,
     last_error: Option<String>,
@@ -316,6 +378,7 @@ impl TorInner {
         }
         self.bootstrap_pct = 0;
         self.tls_errors = 0;
+        self.using_custom_bridges = false;
         self.started_at = None;
     }
 }
@@ -338,6 +401,8 @@ impl TorManager {
                 port: 9150,
                 bootstrap_pct: 0,
                 transport: TorTransport::Obfs4,
+                using_custom_bridges: false,
+                attempted_custom: false,
                 tls_errors: 0,
                 attempted_transports: Vec::new(),
                 last_error: None,
@@ -353,6 +418,57 @@ impl TorManager {
 
     fn transport_pref_path(&self) -> PathBuf {
         self.tor_data_dir().join("transport.txt")
+    }
+
+    fn custom_bridges_path(&self) -> PathBuf {
+        self.tor_data_dir().join("custom_bridges.txt")
+    }
+
+    /// Возвращает сохранённый текст пользовательских мостов (`tor-data/custom_bridges.txt`)
+    /// и список валидных строк `obfs4`/`snowflake`.
+    pub fn get_custom_bridges(&self) -> (String, Vec<String>) {
+        let raw = std::fs::read_to_string(self.custom_bridges_path()).unwrap_or_default();
+        let parsed = parse_custom_bridge_lines(&raw);
+        (raw, parsed)
+    }
+
+    /// Сохраняет пользовательские мосты `obfs4`/`snowflake` в `tor-data/custom_bridges.txt`.
+    /// Если передан пустой текст — сбрасывает пользовательские мосты (возврат к авто-мостам).
+    /// Если Tor сейчас запущен — автоматически перезапускает его с новыми мостами.
+    pub fn set_custom_bridges(&self, raw: &str) -> Result<usize, String> {
+        let trimmed = raw.trim();
+        let parsed = parse_custom_bridge_lines(trimmed);
+        if !trimmed.is_empty() && parsed.is_empty() {
+            return Err(
+                "Не найдено валидных строк мостов obfs4 или snowflake. Получите мосты в Telegram-боте @GetBridgesBot."
+                    .to_string(),
+            );
+        }
+
+        let dir = self.tor_data_dir();
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Не удалось создать папку tor-data: {e}"))?;
+        let path = self.custom_bridges_path();
+        if parsed.is_empty() {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            let content = format!("{}\n", parsed.join("\n"));
+            std::fs::write(&path, content)
+                .map_err(|e| format!("Не удалось сохранить custom_bridges.txt: {e}"))?;
+        }
+
+        let was_running = {
+            let mut guard = self.inner.lock().unwrap();
+            match guard.child {
+                Some(ref mut ch) => matches!(ch.try_wait(), Ok(None)),
+                None => false,
+            }
+        };
+        if was_running {
+            self.shutdown();
+            let _ = self.ensure_started();
+        }
+        Ok(parsed.len())
     }
 
     fn read_preferred_transport(&self) -> TorTransport {
@@ -456,6 +572,8 @@ impl TorManager {
 
     pub fn status(&self) -> TorStatus {
         let bin = self.find_tor_binary();
+        let (_, custom_bridges) = self.get_custom_bridges();
+        let custom_bridges_count = custom_bridges.len();
         let mut guard = self.inner.lock().unwrap();
 
         let mut managed_running = false;
@@ -481,12 +599,24 @@ impl TorManager {
             let port = guard.port;
             let pct = guard.bootstrap_pct;
             let transport = guard.transport;
+            let using_custom = guard.using_custom_bridges;
             let ready = pct >= 100 && Self::probe_socks_port(port);
+            let transport_label = if using_custom {
+                "custom".to_string()
+            } else {
+                transport.as_str().to_string()
+            };
             let msg = if ready {
-                format!(
-                    "Tor подключён через мост {} (127.0.0.1:{port})",
-                    transport.as_str()
-                )
+                if using_custom {
+                    format!("Tor подключён через свои мосты (127.0.0.1:{port})")
+                } else {
+                    format!(
+                        "Tor подключён через мост {} (127.0.0.1:{port})",
+                        transport.as_str()
+                    )
+                }
+            } else if using_custom {
+                format!("Подключение к сети Tor через свои мосты: {pct}%…")
             } else {
                 format!(
                     "Подключение к сети Tor через мост {}: {pct}%…",
@@ -501,7 +631,9 @@ impl TorManager {
                 port,
                 bootstrap_pct: if ready { 100 } else { pct },
                 external: false,
-                transport: transport.as_str().to_string(),
+                transport: transport_label,
+                custom_bridges_count,
+                using_custom_bridges: using_custom,
                 binary_path: bin.map(|p| p.display().to_string()),
                 message: msg,
             };
@@ -517,6 +649,8 @@ impl TorManager {
                 bootstrap_pct: 100,
                 external: true,
                 transport: "external".to_string(),
+                custom_bridges_count,
+                using_custom_bridges: false,
                 binary_path: bin.map(|p| p.display().to_string()),
                 message: format!("Используется активный Tor SOCKS5 (127.0.0.1:{ext_port})"),
             };
@@ -537,6 +671,8 @@ impl TorManager {
             bootstrap_pct: 0,
             external: false,
             transport: pref.as_str().to_string(),
+            custom_bridges_count,
+            using_custom_bridges: false,
             binary_path: bin.as_ref().map(|p| p.display().to_string()),
             message: err_msg.unwrap_or_else(|| {
                 if tor_available {
@@ -567,8 +703,10 @@ impl TorManager {
 
         let pt = load_pt_bundle(&tor_bin);
         let initial_transport = self.read_preferred_transport();
-        let has_any_bridges =
-            !pt.obfs4_bridges.is_empty() || !pt.snowflake_bridges.is_empty();
+        let (_, custom_bridges) = self.get_custom_bridges();
+        let has_any_bridges = !custom_bridges.is_empty()
+            || !pt.obfs4_bridges.is_empty()
+            || !pt.snowflake_bridges.is_empty();
 
         let mut guard = self.inner.lock().unwrap();
         if let Some(ref mut ch) = guard.child {
@@ -579,6 +717,8 @@ impl TorManager {
             guard.kill_current_process();
         }
         guard.attempted_transports.clear();
+        guard.attempted_custom = false;
+        guard.using_custom_bridges = false;
         if pt.lyrebird_path.is_none() || !has_any_bridges {
             guard.last_error = Some(ERR_MISSING_LYREBIRD.to_string());
             drop(guard);
@@ -587,15 +727,52 @@ impl TorManager {
         guard.last_error = None;
         drop(guard);
 
-        self.spawn_with_transport(&tor_bin, &pt, initial_transport, None);
+        let first_attempt = if !custom_bridges.is_empty() {
+            BridgeAttempt::Custom
+        } else {
+            BridgeAttempt::Bundled(initial_transport)
+        };
+        self.spawn_with_attempt(&tor_bin, &pt, &custom_bridges, first_attempt, None);
         self.status()
     }
 
+    #[cfg(test)]
     fn spawn_with_transport(
         &self,
         tor_bin: &Path,
         pt: &LoadedPtBundle,
         transport: TorTransport,
+        expected_gen: Option<u64>,
+    ) -> bool {
+        self.spawn_with_attempt(tor_bin, pt, &[], BridgeAttempt::Bundled(transport), expected_gen)
+    }
+
+    fn next_fallback_attempt(&self, g: &TorInner) -> Option<BridgeAttempt> {
+        if g.using_custom_bridges {
+            let pref = self.read_preferred_transport();
+            if !g.attempted_transports.contains(&pref) {
+                Some(BridgeAttempt::Bundled(pref))
+            } else if !g.attempted_transports.contains(&pref.other()) {
+                Some(BridgeAttempt::Bundled(pref.other()))
+            } else {
+                None
+            }
+        } else {
+            let alt = g.transport.other();
+            if !g.attempted_transports.contains(&alt) {
+                Some(BridgeAttempt::Bundled(alt))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn spawn_with_attempt(
+        &self,
+        tor_bin: &Path,
+        pt: &LoadedPtBundle,
+        custom_bridges: &[String],
+        attempt: BridgeAttempt,
         expected_gen: Option<u64>,
     ) -> bool {
         let mut guard = self.inner.lock().unwrap();
@@ -604,12 +781,22 @@ impl TorManager {
                 return false;
             }
         }
-        if guard.attempted_transports.contains(&transport) {
-            return false;
+        match attempt {
+            BridgeAttempt::Custom => {
+                if guard.attempted_custom {
+                    return false;
+                }
+            }
+            BridgeAttempt::Bundled(t) => {
+                if guard.attempted_transports.contains(&t) {
+                    return false;
+                }
+            }
         }
-        let bridges = match transport {
-            TorTransport::Obfs4 => &pt.obfs4_bridges,
-            TorTransport::Snowflake => &pt.snowflake_bridges,
+        let bridges: &[String] = match attempt {
+            BridgeAttempt::Custom => custom_bridges,
+            BridgeAttempt::Bundled(TorTransport::Obfs4) => &pt.obfs4_bridges,
+            BridgeAttempt::Bundled(TorTransport::Snowflake) => &pt.snowflake_bridges,
         };
         let Some(ref lyrebird) = pt.lyrebird_path else {
             guard.last_error = Some(ERR_MISSING_LYREBIRD.to_string());
@@ -662,7 +849,7 @@ impl TorManager {
             }
         }
 
-        // Tor в LittleChrome ВСЕГДА запускается строго через мосты (obfs4 / snowflake)
+        // Tor в LittleChrome ВСЕГДА запускается строго через мосты (свои или встроенные obfs4/snowflake)
         // Используем относительный путь от tor_dir (без пробелов и кириллицы) для ClientTransportPlugin
         let exec_arg = tor_bin
             .parent()
@@ -705,24 +892,34 @@ impl TorManager {
                     guard.job = job;
                 }
                 guard.port = port;
-                guard.transport = transport;
+                match attempt {
+                    BridgeAttempt::Custom => {
+                        guard.using_custom_bridges = true;
+                        guard.attempted_custom = true;
+                    }
+                    BridgeAttempt::Bundled(t) => {
+                        guard.using_custom_bridges = false;
+                        guard.transport = t;
+                        guard.attempted_transports.push(t);
+                    }
+                }
                 guard.bootstrap_pct = 5;
                 guard.tls_errors = 0;
-                guard.attempted_transports.push(transport);
                 guard.last_error = None;
                 guard.started_at = Some(Instant::now());
                 guard.last_activity_at = Some(Instant::now());
                 drop(guard);
 
-                // Поток чтения stdout Tor (прогресс Bootstrap + быстрый failover obfs4 <-> snowflake)
+                // Поток чтения stdout Tor (прогресс Bootstrap + быстрый failover custom -> obfs4 <-> snowflake)
                 if let Some(out) = stdout {
                     let mgr = self.clone();
                     let tor_bin_owned = tor_bin.to_path_buf();
                     let pt_owned = pt.clone();
+                    let custom_owned = custom_bridges.to_vec();
                     std::thread::spawn(move || {
                         let reader = BufReader::new(out);
                         for line in reader.lines().map_while(Result::ok) {
-                            let next_transport = {
+                            let next_attempt = {
                                 let Ok(mut g) = mgr.inner.lock() else {
                                     break;
                                 };
@@ -732,20 +929,22 @@ impl TorManager {
                                 if let Some(pct) = parse_bootstrap_pct(&line) {
                                     g.bootstrap_pct = pct;
                                     if pct >= 100 {
-                                        let worked = g.transport;
+                                        let save_bundled = if !g.using_custom_bridges {
+                                            Some(g.transport)
+                                        } else {
+                                            None
+                                        };
                                         drop(g);
-                                        mgr.save_preferred_transport(worked);
+                                        if let Some(worked) = save_bundled {
+                                            mgr.save_preferred_transport(worked);
+                                        }
                                         continue;
                                     }
                                 }
                                 if is_tls_or_block_error(&line) {
                                     g.tls_errors = g.tls_errors.saturating_add(1);
-                                    let alt = g.transport.other();
-                                    if g.tls_errors >= 3
-                                        && g.bootstrap_pct < 100
-                                        && !g.attempted_transports.contains(&alt)
-                                    {
-                                        Some(alt)
+                                    if g.tls_errors >= 3 && g.bootstrap_pct < 100 {
+                                        mgr.next_fallback_attempt(&g)
                                     } else {
                                         None
                                     }
@@ -753,10 +952,11 @@ impl TorManager {
                                     None
                                 }
                             };
-                            if let Some(next) = next_transport {
-                                let _ = mgr.spawn_with_transport(
+                            if let Some(next) = next_attempt {
+                                let _ = mgr.spawn_with_attempt(
                                     &tor_bin_owned,
                                     &pt_owned,
+                                    &custom_owned,
                                     next,
                                     Some(my_gen),
                                 );
@@ -771,10 +971,11 @@ impl TorManager {
                     let mgr = self.clone();
                     let tor_bin_owned = tor_bin.to_path_buf();
                     let pt_owned = pt.clone();
+                    let custom_owned = custom_bridges.to_vec();
                     std::thread::spawn(move || {
                         let reader = BufReader::new(err_stream);
                         for line in reader.lines().map_while(Result::ok) {
-                            let next_transport = {
+                            let next_attempt = {
                                 let Ok(mut g) = mgr.inner.lock() else {
                                     break;
                                 };
@@ -786,12 +987,8 @@ impl TorManager {
                                 }
                                 if is_tls_or_block_error(&line) {
                                     g.tls_errors = g.tls_errors.saturating_add(1);
-                                    let alt = g.transport.other();
-                                    if g.tls_errors >= 3
-                                        && g.bootstrap_pct < 100
-                                        && !g.attempted_transports.contains(&alt)
-                                    {
-                                        Some(alt)
+                                    if g.tls_errors >= 3 && g.bootstrap_pct < 100 {
+                                        mgr.next_fallback_attempt(&g)
                                     } else {
                                         None
                                     }
@@ -799,10 +996,11 @@ impl TorManager {
                                     None
                                 }
                             };
-                            if let Some(next) = next_transport {
-                                let _ = mgr.spawn_with_transport(
+                            if let Some(next) = next_attempt {
+                                let _ = mgr.spawn_with_attempt(
                                     &tor_bin_owned,
                                     &pt_owned,
+                                    &custom_owned,
                                     next,
                                     Some(my_gen),
                                 );
@@ -812,16 +1010,17 @@ impl TorManager {
                     });
                 }
 
-                // Сторожевой поток автопереключения мостов (obfs4 <-> snowflake),
+                // Сторожевой поток автопереключения мостов (custom -> obfs4 <-> snowflake),
                 // завершается мгновенно при достижении 100%, смене generation или остановке Tor.
                 {
                     let mgr = self.clone();
                     let tor_bin_owned = tor_bin.to_path_buf();
                     let pt_owned = pt.clone();
+                    let custom_owned = custom_bridges.to_vec();
                     std::thread::spawn(move || {
                         loop {
                             std::thread::sleep(Duration::from_millis(500));
-                            let next_transport = {
+                            let next_attempt = {
                                 let Ok(g) = mgr.inner.lock() else {
                                     break;
                                 };
@@ -834,22 +1033,21 @@ impl TorManager {
                                 let elapsed = g
                                     .started_at
                                     .map_or(Duration::ZERO, |t| t.elapsed());
-                                let alt = g.transport.other();
                                 if elapsed >= Duration::from_secs(BRIDGE_STALL_SECS)
                                     && g.bootstrap_pct < 50
-                                    && !g.attempted_transports.contains(&alt)
                                 {
-                                    Some(alt)
+                                    mgr.next_fallback_attempt(&g)
                                 } else if elapsed >= Duration::from_secs(45) {
                                     break;
                                 } else {
                                     None
                                 }
                             };
-                            if let Some(next) = next_transport {
-                                let _ = mgr.spawn_with_transport(
+                            if let Some(next) = next_attempt {
+                                let _ = mgr.spawn_with_attempt(
                                     &tor_bin_owned,
                                     &pt_owned,
+                                    &custom_owned,
                                     next,
                                     Some(my_gen),
                                 );
@@ -953,6 +1151,31 @@ pub fn render_tor_gateway_html(query: &str, _engine_pref: &str) -> String {
   }}
   a.btn.primary, button.btn.primary {{ background: #7D4698; border-color: #9e62bd; }}
   a.btn:hover, button.btn:hover {{ filter: brightness(1.12); }}
+  details.bridges-box {{
+    margin-top: 18px; border-radius: 12px; padding: 12px 14px;
+    background: rgba(255,255,255,0.035); border: 1px solid rgba(173, 126, 232, 0.22);
+  }}
+  details.bridges-box summary {{
+    cursor: pointer; font-size: 13.5px; font-weight: 600; color: #e2d5f7;
+    list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }}
+  details.bridges-box summary::-webkit-details-marker {{ display: none; }}
+  .bridge-pill {{
+    font-size: 11.5px; font-weight: 500; padding: 2px 8px; border-radius: 999px;
+    background: rgba(125, 70, 152, 0.28); color: #dec9ff;
+  }}
+  .bridge-hint {{
+    margin: 10px 0 8px; padding: 8px 10px; border-radius: 9px; font-size: 12.5px; line-height: 1.45;
+    background: rgba(125, 70, 152, 0.16); border: 1px solid rgba(173, 126, 232, 0.26); color: #e9dcff;
+  }}
+  textarea.bridges-input {{
+    width: 100%; box-sizing: border-box; min-height: 92px; resize: vertical;
+    padding: 9px 10px; border-radius: 9px; border: 1px solid rgba(173, 126, 232, 0.3);
+    background: #14101d; color: #f1eaff; font-family: Consolas, ui-monospace, monospace;
+    font-size: 12px; line-height: 1.4;
+  }}
+  .bridge-msg {{ margin-top: 8px; font-size: 12px; color: #c7b6e3; min-height: 16px; }}
+  .bridge-msg.err {{ color: #ff9eb5; }}
 </style>
 </head>
 <body>
@@ -967,6 +1190,19 @@ pub fn render_tor_gateway_html(query: &str, _engine_pref: &str) -> String {
     <div class="bar-bg"><div class="bar" id="bar"></div></div>
     <div class="status" id="status">Запуск встроенной сети Tor (через мосты)…</div>
     <div class="actions" id="actions"></div>
+    <details class="bridges-box" id="bridges-box" open>
+      <summary>
+        <span>Свои мосты Tor (obfs4 / snowflake)</span>
+        <span class="bridge-pill" id="bridges-mode-pill">Авто</span>
+      </summary>
+      <div class="bridge-hint">Получить свежие мосты (obfs4 / snowflake) можно в Telegram-боте @GetBridgesBot</div>
+      <textarea class="bridges-input" id="bridges-input" spellcheck="false" placeholder="obfs4 1.2.3.4:443 FINGERPRINT cert=... iat-mode=0&#10;snowflake 192.0.2.3:80 ..."></textarea>
+      <div class="actions" style="margin-top:10px">
+        <button type="button" class="btn primary" id="bridges-save-btn">Сохранить и подключить</button>
+        <button type="button" class="btn" id="bridges-reset-btn">Сбросить</button>
+      </div>
+      <div class="bridge-msg" id="bridges-msg"></div>
+    </details>
   </div>
 <script>
 const RAW_QUERY = {q_json}.trim();
@@ -980,7 +1216,80 @@ function targetSearchUrl(q) {{
 const bar = document.getElementById("bar");
 const statusEl = document.getElementById("status");
 const actionsEl = document.getElementById("actions");
+const bridgesBox = document.getElementById("bridges-box");
+const bridgesInput = document.getElementById("bridges-input");
+const bridgesModePill = document.getElementById("bridges-mode-pill");
+const bridgesSaveBtn = document.getElementById("bridges-save-btn");
+const bridgesResetBtn = document.getElementById("bridges-reset-btn");
+const bridgesMsg = document.getElementById("bridges-msg");
 let waitToken = 0;
+
+function updateBridgesPill(mode, count) {{
+  if (mode === "custom" && count > 0) {{
+    bridgesModePill.textContent = "Свои: " + count;
+  }} else {{
+    bridgesModePill.textContent = "Авто";
+  }}
+}}
+
+async function loadCustomBridges() {{
+  try {{
+    const r = await fetch("/api/system/tor/bridges", {{ cache: "no-store" }});
+    const data = await r.json();
+    if (data && data.ok) {{
+      bridgesInput.value = data.bridges || "";
+      updateBridgesPill(data.mode, Number(data.active_count || 0));
+    }}
+  }} catch {{}}
+}}
+
+bridgesSaveBtn.addEventListener("click", async () => {{
+  bridgesMsg.className = "bridge-msg";
+  bridgesMsg.textContent = "Сохранение мостов и переподключение Tor…";
+  try {{
+    const r = await fetch("/api/system/tor/bridges", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{ bridges: bridgesInput.value || "" }})
+    }});
+    const data = await r.json();
+    if (!data || !data.ok) {{
+      bridgesMsg.className = "bridge-msg err";
+      bridgesMsg.textContent = (data && data.message) || "Некорректные строки мостов obfs4 / snowflake";
+      return;
+    }}
+    updateBridgesPill(data.mode, Number(data.active_count || 0));
+    bridgesMsg.textContent = data.active_count > 0
+      ? ("Сохранено мостов: " + data.active_count + ". Переподключаемся…")
+      : "Свои мосты очищены — используются встроенные мосты.";
+    waitForTor();
+  }} catch {{
+    bridgesMsg.className = "bridge-msg err";
+    bridgesMsg.textContent = "Ошибка сохранения мостов";
+  }}
+}});
+
+bridgesResetBtn.addEventListener("click", async () => {{
+  bridgesInput.value = "";
+  bridgesMsg.className = "bridge-msg";
+  bridgesMsg.textContent = "Сброс к встроенным мостам…";
+  try {{
+    const r = await fetch("/api/system/tor/bridges", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{ bridges: "" }})
+    }});
+    const data = await r.json();
+    if (data && data.ok) {{
+      updateBridgesPill("auto", 0);
+      bridgesMsg.textContent = "Используются встроенные мосты (авто).";
+      waitForTor();
+    }}
+  }} catch {{
+    bridgesMsg.className = "bridge-msg err";
+    bridgesMsg.textContent = "Ошибка сброса мостов";
+  }}
+}});
 
 function renderActions(showRetry) {{
   actionsEl.innerHTML = "";
@@ -1055,11 +1364,13 @@ async function waitForTor() {{
     }} catch {{}}
   }}
   if (myToken === waitToken) {{
-    statusEl.textContent = "Не удалось установить цепочку Tor за 60 секунд. Повторите попытку или откройте DuckDuckGo напрямую:";
+    statusEl.textContent = "Не удалось установить цепочку Tor за 60 секунд. Вставьте свежие мосты из @GetBridgesBot, повторите попытку или откройте DuckDuckGo напрямую:";
+    if (bridgesBox) bridgesBox.open = true;
     renderActions(true);
   }}
 }}
 
+loadCustomBridges();
 waitForTor();
 </script>
 </body>
@@ -1133,6 +1444,54 @@ mod tests {
         assert!(html.contains("https://duckduckgo.com/"));
         assert!(html.contains("Открыть DuckDuckGo напрямую (без Tor)"));
         assert!(html.contains("Повторить подключение к Tor"));
+        assert!(html.contains("Свои мосты Tor (obfs4 / snowflake)"));
+        assert!(html.contains("@GetBridgesBot"));
+        assert!(html.contains("Получить свежие мосты (obfs4 / snowflake) можно в Telegram-боте @GetBridgesBot"));
+        assert!(html.contains("Сохранить и подключить"));
+        assert!(html.contains("Сбросить"));
+    }
+
+    #[test]
+    fn test_parse_custom_bridge_lines_and_persistence() {
+        let sample = "\n\
+            # comment line\n\
+            Bridge obfs4 37.218.245.14:38224 D9A82D2F9C2F65A18407B1D2B764F130847F8B5D cert=abc iat-mode=0\n\
+            bridge snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 fingerprint=2B280B23\n\
+            OBFS4 209.148.46.65:443 74FAD13168806246602538555B5521A0383A1875 cert=xyz iat-mode=0\n\
+            direct\n\
+            1.2.3.4:443 ABCDEF\n\
+            obfs4 not-a-port ABCDEF\n\
+            obfs4 1.2.3.4:443\n\
+            webtunnel 1.2.3.4:443 ABC\n\
+        ";
+        let parsed = parse_custom_bridge_lines(sample);
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed[0].starts_with("obfs4 37.218.245.14:38224 "));
+        assert!(parsed[1].starts_with("snowflake 192.0.2.3:80 "));
+        assert!(parsed[2].starts_with("obfs4 209.148.46.65:443 "));
+
+        let tmp = std::env::temp_dir().join(format!("lc_tor_bridges_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mgr = TorManager::new(tmp.clone());
+
+        assert_eq!(mgr.get_custom_bridges().1.len(), 0);
+        assert!(mgr.set_custom_bridges("direct\ninvalid line").is_err());
+
+        let saved = mgr.set_custom_bridges(sample).unwrap();
+        assert_eq!(saved, 3);
+        let (raw, lines) = mgr.get_custom_bridges();
+        assert_eq!(lines.len(), 3);
+        assert!(raw.contains("obfs4 37.218.245.14:38224"));
+        let st = mgr.status();
+        assert_eq!(st.custom_bridges_count, 3);
+        assert!(!st.using_custom_bridges);
+
+        // Resetting with empty text removes custom bridges
+        assert_eq!(mgr.set_custom_bridges("   ").unwrap(), 0);
+        assert_eq!(mgr.get_custom_bridges().1.len(), 0);
+        assert_eq!(mgr.status().custom_bridges_count, 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -1219,5 +1578,14 @@ mod tests {
         );
         let job = win_tor_job::TorJob::new();
         assert!(job.is_some(), "TorJob creation and SetInformationJobObject must succeed");
+    }
+
+    #[test]
+    fn test_tor_gateway_html_shows_custom_bridges_open_by_default() {
+        let html = render_tor_gateway_html("hello", "");
+        assert!(html.contains(r#"<details class="bridges-box" id="bridges-box" open>"#));
+        assert!(html.contains("@GetBridgesBot"));
+        assert!(html.contains(r#"id="bridges-input""#));
+        assert!(html.contains(r#"id="bridges-save-btn""#));
     }
 }

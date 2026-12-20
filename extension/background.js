@@ -14,7 +14,18 @@ const state = {
   lastSyncAt: 0,
   pendingSaves: new Map(), // tabId -> { action, itemId, url, host, name, username, password, ts }
   recentUsernames: new Map(), // origin -> { username, ts } (для 2-шагового входа)
+  knownHosts: new Set(), // RAM-only кэш доменов с сохранёнными паролями (для подсказки при заблокированном Vault)
 };
+
+function refreshKnownHosts() {
+  state.knownHosts.clear();
+  const items = (state.vault && Array.isArray(state.vault.items)) ? state.vault.items : [];
+  for (const it of items) {
+    if (!it || it.deleted || !it.url) continue;
+    const h = VaultDomain.getHost(it.url);
+    if (h) state.knownHosts.add(h);
+  }
+}
 
 async function persistLocalSession() {
   if (!state.encryptionKey || !state.token || !state.email) return;
@@ -159,6 +170,7 @@ async function pullVault() {
     );
     state.version = res.data.version;
     state.vault = decrypted;
+    refreshKnownHosts();
     state.lastSyncAt = Date.now();
     await browser.storage.local.set({
       cachedVault: {
@@ -179,6 +191,7 @@ async function pullVault() {
         cachedVault.iv,
         cachedVault.ciphertext
       );
+      refreshKnownHosts();
       state.version = cachedVault.version || 1;
       updateAllTabBadges();
       return state.vault;
@@ -204,6 +217,7 @@ async function pushVault(retries = 2) {
   if (res.ok) {
     state.version = res.data.version;
     state.lastSyncAt = Date.now();
+    refreshKnownHosts();
     await browser.storage.local.set({
       cachedVault: {
         email: state.email,
@@ -509,6 +523,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         state.version = 0;
         state.lastSyncAt = 0;
         state.vault = { schema: 1, items: [], neverSave: [] };
+        state.knownHosts.clear();
         stopVaultSyncInterval();
         await clearPersistedLocalSession();
         await browser.storage.local.remove(["token", "cachedVault", "savedKeyB64"]);
@@ -538,7 +553,12 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       }
       const unlocked = Boolean(state.encryptionKey && state.token);
       const items = unlocked ? VaultDomain.matchItems(state.vault.items, url) : [];
-      return Promise.resolve({ isVaultPage: false, unlocked, items });
+      const host = VaultDomain.getHost(url);
+      const hasDomainHint = Boolean(
+        (unlocked && items.length > 0) ||
+        (host && state.knownHosts.has(host))
+      );
+      return Promise.resolve({ isVaultPage: false, unlocked, items, hasDomainHint });
     }
 
     case "SEARCH_ITEMS": {
@@ -670,7 +690,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
 // ==================== БЫСТРЫЙ ПОЛНОСТРАНИЧНЫЙ ПЕРЕВОДЧИК (POST BATCH + LRU + RETRY) ====================
 const TRANSLATE_CACHE_MAX = 6000;
 const translateCache = new Map();
-const translateConfig = { autoTranslate: true, targetLang: "ru" };
+const translateConfig = { autoTranslate: false, targetLang: "ru" };
 
 browser.storage.local.get("translateConfig").then((res) => {
   if (res && res.translateConfig) {
@@ -951,6 +971,7 @@ const torProxyState = {
 
 const torTabIds = new Set();
 let torAutoStopTimer = null;
+let broadTorProxyActive = false;
 
 function isLocalhostHost(host) {
   return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
@@ -972,6 +993,39 @@ function cancelTorAutoStop() {
     clearTimeout(torAutoStopTimer);
     torAutoStopTimer = null;
   }
+}
+
+function syncTorBroadProxyListener() {
+  if (typeof browser === "undefined" || !browser.proxy || !browser.proxy.onRequest) return;
+  if (torTabIds.size > 0) {
+    if (!broadTorProxyActive) {
+      broadTorProxyActive = true;
+      try {
+        browser.proxy.onRequest.addListener(onBroadTorProxyRequest, { urls: ["<all_urls>"] });
+      } catch {
+        broadTorProxyActive = false;
+      }
+    }
+  } else if (broadTorProxyActive) {
+    broadTorProxyActive = false;
+    try {
+      browser.proxy.onRequest.removeListener(onBroadTorProxyRequest);
+    } catch {}
+  }
+}
+
+function addTorTab(tabId) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  torTabIds.add(tabId);
+  cancelTorAutoStop();
+  syncTorBroadProxyListener();
+}
+
+function removeTorTab(tabId) {
+  if (!torTabIds.delete(tabId)) return false;
+  syncTorBroadProxyListener();
+  scheduleTorAutoStopIfIdle();
+  return true;
 }
 
 function scheduleTorAutoStopIfIdle() {
@@ -1049,86 +1103,101 @@ if (typeof browser !== "undefined" && browser.tabs) {
         torTabIds.has(tab.openerTabId) &&
         !isNonTorInternalUrl(tab.url)
       ) {
-        torTabIds.add(tab.id);
-        cancelTorAutoStop();
+        addTorTab(tab.id);
       }
     });
   }
   if (browser.tabs.onRemoved) {
     browser.tabs.onRemoved.addListener((tabId) => {
-      if (torTabIds.delete(tabId)) {
-        scheduleTorAutoStopIfIdle();
-      }
+      removeTorTab(tabId);
     });
   }
   if (browser.tabs.onUpdated) {
     browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
       if (changeInfo && typeof changeInfo.url === "string" && torTabIds.has(tabId)) {
         if (isNonTorInternalUrl(changeInfo.url)) {
-          torTabIds.delete(tabId);
-          scheduleTorAutoStopIfIdle();
+          removeTorTab(tabId);
         }
       }
     });
   }
 }
 
-if (typeof browser !== "undefined" && browser.proxy && browser.proxy.onRequest) {
-  browser.proxy.onRequest.addListener(
-    async (requestInfo) => {
-      try {
-        const u = new URL(requestInfo.url);
-        const host = (u.hostname || "").toLowerCase();
-        const tabId = typeof requestInfo.tabId === "number" ? requestInfo.tabId : -1;
+async function handleTorProxyRequest(requestInfo, isBroadListener) {
+  try {
+    const u = new URL(requestInfo.url);
+    const host = (u.hostname || "").toLowerCase();
+    const tabId = typeof requestInfo.tabId === "number" ? requestInfo.tabId : -1;
+    const isOnion = host.endsWith(".onion");
+    const isLocalhostTorPage =
+      isLocalhostHost(host) && (u.pathname === "/tor" || u.pathname.startsWith("/tor/"));
 
-        if (isLocalhostHost(host)) {
-          if (tabId >= 0) {
-            if (u.pathname === "/tor" || u.pathname.startsWith("/tor/")) {
-              torTabIds.add(tabId);
-              cancelTorAutoStop();
-            } else if (
-              u.pathname === "/api/system/tor/stop" ||
-              (u.pathname === "/api/system/tor/status" && u.searchParams.get("direct") === "1")
-            ) {
-              torTabIds.delete(tabId);
-              if (u.pathname === "/api/system/tor/stop") {
-                torProxyState.ready = false;
-                torProxyState.lastCheckAt = 0;
-              }
-              scheduleTorAutoStopIfIdle();
-            }
-          }
-          return { type: "direct" };
-        }
+    // Узкий постоянный слушатель уже обработал .onion и localhost /tor* — не дублируем работу!
+    if (isBroadListener && (isOnion || isLocalhostTorPage)) {
+      return undefined;
+    }
 
-        const isOnion = host.endsWith(".onion");
-        const isTorTab = tabId >= 0 && torTabIds.has(tabId);
-        if (isTorTab || isOnion) {
-          if (tabId >= 0 && isOnion) {
-            torTabIds.add(tabId);
-            cancelTorAutoStop();
+    if (isLocalhostHost(host)) {
+      if (tabId >= 0) {
+        if (isLocalhostTorPage) {
+          addTorTab(tabId);
+        } else if (
+          u.pathname === "/api/system/tor/stop" ||
+          (u.pathname === "/api/system/tor/status" && u.searchParams.get("direct") === "1")
+        ) {
+          if (u.pathname === "/api/system/tor/stop") {
+            torProxyState.ready = false;
+            torProxyState.lastCheckAt = 0;
           }
-          const port = await ensureTorSocksReady();
-          if (port) {
-            return {
-              type: "socks",
-              host: "127.0.0.1",
-              port,
-              proxyDNS: true,
-            };
-          }
-          if (isOnion) {
-            return {
-              type: "socks",
-              host: "127.0.0.1",
-              port: torProxyState.port,
-              proxyDNS: true,
-            };
-          }
+          removeTorTab(tabId);
         }
-      } catch {}
+      }
       return { type: "direct" };
-    },
-    { urls: ["<all_urls>"] }
-  );
+    }
+
+    const isTorTab = tabId >= 0 && torTabIds.has(tabId);
+    if (isTorTab || isOnion) {
+      if (tabId >= 0 && isOnion) {
+        addTorTab(tabId);
+      }
+      const port = await ensureTorSocksReady();
+      if (port) {
+        return {
+          type: "socks",
+          host: "127.0.0.1",
+          port,
+          proxyDNS: true,
+        };
+      }
+      if (isOnion) {
+        return {
+          type: "socks",
+          host: "127.0.0.1",
+          port: torProxyState.port,
+          proxyDNS: true,
+        };
+      }
+    }
+  } catch {}
+  return { type: "direct" };
+}
+
+function onNarrowTorProxyRequest(requestInfo) {
+  return handleTorProxyRequest(requestInfo, false);
+}
+
+function onBroadTorProxyRequest(requestInfo) {
+  return handleTorProxyRequest(requestInfo, true);
+}
+
+if (typeof browser !== "undefined" && browser.proxy && browser.proxy.onRequest) {
+  // Постоянный узкий слушатель ТОЛЬКО для .onion и стартовой страницы Tor (0% накладных расходов на Spotify/обычные сайты!)
+  // Широкий слушатель <all_urls> подключается динамически, только пока открыта хотя бы одна вкладка Tor.
+  browser.proxy.onRequest.addListener(onNarrowTorProxyRequest, {
+    urls: [
+      "*://*.onion/*",
+      "http://127.0.0.1:8765/tor*",
+      "http://localhost:8765/tor*",
+    ],
+  });
 }

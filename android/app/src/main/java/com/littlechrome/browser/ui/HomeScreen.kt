@@ -21,6 +21,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -44,6 +47,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.littlechrome.browser.R
 import com.littlechrome.browser.engine.BrowserSettingsState
+import com.littlechrome.browser.engine.UpdatePhase
+import com.littlechrome.browser.engine.UpdateUiState
 
 /**
  * Clean minimal LittleChrome Home Page: logo + title + search pill ONLY (zero widgets).
@@ -56,6 +61,8 @@ fun HomeScreen(
     isPrivate: Boolean,
     onSelectPrivateSearch: (String) -> Unit,
     onSearchSubmit: (String) -> Unit,
+    updateState: UpdateUiState = UpdateUiState(),
+    onClickUpdate: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var query by remember { mutableStateOf("") }
@@ -117,7 +124,7 @@ fun HomeScreen(
                     )
                     Spacer(Modifier.width(5.dp))
                     Text(
-                        text = "Куки и все разрешения вкладок отключены",
+                        text = "Куки только в ОЗУ · история и следы на диске отключены",
                         color = colors.onSurfaceVariant,
                         fontSize = 12.sp,
                     )
@@ -190,6 +197,58 @@ fun HomeScreen(
                         selected = activeEngine == BrowserSettingsState.SEARCH_TOR,
                         onClick = { onSelectPrivateSearch(BrowserSettingsState.SEARCH_TOR) },
                         label = { Text("Tor") },
+                    )
+                }
+            }
+
+            if (updateState.updateAvailable) {
+                Spacer(modifier = Modifier.height(18.dp))
+                val isDownloading = updateState.phase == UpdatePhase.DOWNLOADING
+                Button(
+                    onClick = onClickUpdate,
+                    enabled = !isDownloading,
+                    shape = RoundedCornerShape(22.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.primary,
+                        contentColor = colors.onPrimary,
+                    ),
+                ) {
+                    if (isDownloading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.onPrimary,
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Загрузка… ${updateState.progressPct}%",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = LittleChromeIcons.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = when (updateState.phase) {
+                                UpdatePhase.NEEDS_PERMISSION -> "Разрешите установку и нажмите снова"
+                                UpdatePhase.ERROR -> "Доступно обновление v${updateState.latestVersion} · Повторить"
+                                else -> "Доступно обновление · v${updateState.latestVersion}"
+                            },
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+                if (updateState.phase == UpdatePhase.ERROR && updateState.errorMessage.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = updateState.errorMessage,
+                        color = colors.error,
+                        fontSize = 12.sp,
                     )
                 }
             }

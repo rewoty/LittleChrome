@@ -116,11 +116,7 @@ user_pref("identity.fxaccounts.toolbar.enabled", false);
 user_pref("identity.fxaccounts.pairing.enabled", false);
 user_pref("services.sync.engine.passwords", false);
 
-// --- 6. Отключение встроенного менеджера паролей Firefox (используем LittleChrome Vault) ---
-user_pref("signon.rememberSignons", false);
-user_pref("signon.autofillForms", false);
-user_pref("signon.generation.enabled", false);
-user_pref("signon.management.page.breach-alerts.enabled", false);
+// --- 6. Настройки автозаполнения (signon.* по умолчанию задаются через AutoConfig littlechrome.cfg, чтобы выбор пользователя сохранялся) ---
 user_pref("extensions.formautofill.creditCards.enabled", false);
 
 // --- 7. Автоподключение встроенного расширения LittleChrome ---
@@ -149,6 +145,8 @@ user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("toolkit.startup.max_resumed_crashes", -1);
 user_pref("browser.sessionstore.resume_from_crash", false);
 user_pref("datareporting.healthreport.uploadEnabled", false);
+user_pref("datareporting.healthreport.service.enabled", false);
+user_pref("telemetry.fog.init_on_shutdown", false);
 user_pref("datareporting.usage.uploadEnabled", false);
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
 user_pref("toolkit.telemetry.enabled", false);
@@ -225,7 +223,7 @@ user_pref("browser.tabs.closeWindowWithLastTab", true);
 user_pref("layers.gpu-process.enabled", true);
 user_pref("gfx.webrender.compositor", true);
 user_pref("gfx.webrender.precache-shaders", false);
-user_pref("layout.frame_rate", -1);
+user_pref("layout.frame_rate", 60);
 user_pref("apz.frame_delay.enabled", false);
 user_pref("extensions.webextensions.remote", false);
 user_pref("network.process.enabled", false);
@@ -244,7 +242,7 @@ user_pref("media.utility-vorbis.enabled", false);
 user_pref("media.utility-wav.enabled", false);
 user_pref("browser.tabs.remote.separatePrivilegedContentProcess", false);
 user_pref("browser.tabs.remote.separatePrivilegedMozillaWebContentProcess", false);
-user_pref("browser.tabs.remote.separateFileUriProcess", false);
+user_pref("browser.tabs.remote.separateFileUriProcess", true);
 user_pref("browser.ml.llama.hwInference", false);
 
 // Единый общий контент-процесс (минимум процессов без дублирования SpiderMonkey/XPCOM!)
@@ -280,20 +278,20 @@ user_pref("browser.cache.memory.capacity", 2048);
 user_pref("browser.cache.memory.max_entry_size", 512);
 user_pref("image.mem.discardable", true);
 user_pref("image.mem.animated.discardable", true);
-user_pref("image.mem.surfacecache.max_size_kb", 4096);
-user_pref("image.mem.surfacecache.min_expiration_ms", 6000);
+user_pref("image.mem.surfacecache.max_size_kb", 8192);
+user_pref("image.mem.surfacecache.min_expiration_ms", 30000);
 user_pref("image.mem.surfacecache.discard_factor", 2);
 user_pref("image.mem.max_decoded_image_kb", 8192);
 user_pref("image.mem.decode_bytes_at_a_time", 524288);
-user_pref("image.mem.shared.unmap.min_expiration_ms", 6000);
+user_pref("image.mem.shared.unmap.min_expiration_ms", 30000);
 user_pref("image.mem.shared.unmap.force-enabled", true);
-user_pref("media.memory_cache_max_size", 16384);
-user_pref("media.memory_caches_combined_limit_kb", 32768);
-user_pref("media.cache_size", 16384);
-user_pref("media.mediasource.eviction_threshold.audio", 4194304);
+user_pref("media.memory_cache_max_size", 6144);
+user_pref("media.memory_caches_combined_limit_kb", 12288);
+user_pref("media.cache_size", 8192);
+user_pref("media.mediasource.eviction_threshold.audio", 2097152);
 user_pref("media.mediasource.eviction_threshold.video", 16777216);
-user_pref("media.cache_readahead_limit", 12);
-user_pref("media.cache_resume_threshold", 8);
+user_pref("media.cache_readahead_limit", 8);
+user_pref("media.cache_resume_threshold", 4);
 user_pref("media.suspend-bkgnd-video.enabled", true);
 user_pref("gfx.canvas.accelerated", false);
 user_pref("gfx.canvas.accelerated.cache-items", 64);
@@ -322,28 +320,29 @@ user_pref("network.predictor.enable-prefetch", false);
 user_pref("network.http.rcwn.enabled", false);
 user_pref("browser.tabs.remote.tabCacheSize", 0);
 
-// Сбалансированный SpiderMonkey GC + отзывчивый JIT (срез GC <= 4 мс укладывается в один кадр 165 Гц!)
-user_pref("javascript.options.mem.gc_compacting", true);
+// Сбалансированный SpiderMonkey GC + отзывчивый JIT (без stop-the-world компактации и срез GC <= 4 мс!)
+user_pref("javascript.options.mem.gc_compacting", false);
 user_pref("javascript.options.mem.gc_per_zone", true);
 user_pref("javascript.options.mem.gc_incremental", true);
 user_pref("javascript.options.mem.gc_balanced_heap_limits", true);
-user_pref("javascript.options.mem.gc_high_frequency_heap_growth_max", 125);
-user_pref("javascript.options.mem.gc_high_frequency_heap_growth_min", 112);
-user_pref("javascript.options.mem.gc_low_frequency_heap_growth", 112);
-user_pref("javascript.options.mem.high_water_mark", 12);
-user_pref("javascript.options.mem.gc_allocation_threshold_mb", 8);
+user_pref("javascript.options.mem.gc_high_frequency_heap_growth_max", 150);
+user_pref("javascript.options.mem.gc_high_frequency_heap_growth_min", 120);
+user_pref("javascript.options.mem.gc_low_frequency_heap_growth", 130);
+user_pref("javascript.options.mem.high_water_mark", 48);
+user_pref("javascript.options.mem.gc_allocation_threshold_mb", 24);
 user_pref("javascript.options.mem.gc_dynamic_heap_growth", true);
-user_pref("javascript.options.mem.gc_malloc_threshold_base_mb", 16);
-user_pref("javascript.options.mem.gc_min_empty_chunk_count", 0);
-user_pref("javascript.options.mem.gc_max_empty_chunk_count", 1);
-user_pref("javascript.options.mem.nursery.max_kb", 2048);
+user_pref("javascript.options.mem.gc_malloc_threshold_base_mb", 24);
+user_pref("javascript.options.mem.gc_min_empty_chunk_count", 1);
+user_pref("javascript.options.mem.gc_max_empty_chunk_count", 2);
+user_pref("javascript.options.mem.nursery.max_kb", 8192);
 user_pref("javascript.options.mem.gc_incremental_slice_ms", 4);
-user_pref("javascript.options.compact_on_user_inactive", true);
-user_pref("javascript.options.compact_on_user_inactive_delay", 8000);
+// Отключаем 60-секундный full-heap compacting GC по простою: на Spotify он поднимал +270 МБ за 1с и давал 6-7% CPU-пик!
+user_pref("javascript.options.compact_on_user_inactive", false);
+user_pref("javascript.options.compact_on_user_inactive_delay", 60000);
 user_pref("javascript.options.blinterp.threshold", 10);
 user_pref("javascript.options.baselinejit.threshold", 500);
-user_pref("javascript.options.ion.threshold", 4000);
-user_pref("javascript.options.wasm_optimizingjit", false);
+user_pref("javascript.options.ion.threshold", 1500);
+user_pref("javascript.options.wasm_optimizingjit", true);
 user_pref("javascript.options.discardSystemSource", true);
 user_pref("memory.ghost_window_timeout_seconds", 30);
 
@@ -371,7 +370,11 @@ user_pref("browser.sessionstore.max_tabs_undo", 2);
 user_pref("browser.sessionstore.max_windows_undo", 1);
 user_pref("browser.sessionstore.max_serialize_back", 3);
 user_pref("browser.sessionstore.max_serialize_forward", 1);
-user_pref("browser.sessionstore.interval", 180000);
+user_pref("browser.sessionstore.interval", 300000);
+// Ленивое восстановление фоновых и закреплённых вкладок при старте (убирает стартовый разгон до 400–500 МБ ОЗУ!)
+user_pref("browser.sessionstore.restore_on_demand", true);
+user_pref("browser.sessionstore.restore_pinned_tabs_on_demand", true);
+user_pref("browser.sessionstore.restore_tabs_lazily", true);
 // Отключаем жёсткую автовыгрузку Firefox, чтобы работала мягкая заморозка LittleChrome без перезагрузки и потери данных
 user_pref("browser.tabs.unloadOnLowMemory", false);
 user_pref("browser.tabs.min_inactive_duration_before_unload", 60000);
@@ -430,6 +433,15 @@ user_pref("littlechrome.memorySaver.idleMinutes", 2);
 // Изоляция куки в инкогнито только в RAM (5 = Total Cookie Protection, без записи на диск)
 user_pref("network.cookie.cookieBehavior.pbmode", 5);
 user_pref("browser.privatebrowsing.forceMediaMemoryCache", true);
+user_pref("privacy.fingerprintingProtection.pbmode", false);
+user_pref("privacy.trackingprotection.pbmode.enabled", false);
+// Совместимость с локальными помощниками Windows (Intel DSA, драйвер-агенты, локальные службы 127.0.0.1)
+user_pref("security.enterprise_roots.enabled", true);
+user_pref("dom.security.https_only_mode.upgrade_local", false);
+user_pref("network.lna.blocking", false);
+user_pref("network.lna.block_trackers", false);
+user_pref("network.lna.etp.enabled", false);
+user_pref("network.websocket.allowInsecureFromHTTPS", true);
 // Отдельный поиск в режиме инкогнито (только DuckDuckGo или Tor)
 user_pref("browser.search.separatePrivateDefault", true);
 user_pref("browser.search.separatePrivateDefault.enabled", true);

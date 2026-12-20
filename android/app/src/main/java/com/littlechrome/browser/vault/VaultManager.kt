@@ -402,12 +402,28 @@ class VaultManager(context: Context) : Autocomplete.StorageDelegate {
             return GeckoResult.fromValue(emptyArray())
         }
         val cleanDomain = domain.lowercase().removePrefix("www.")
-        val matches = activeItems().filter { item ->
-            val host = UrlHelper.extractHost(item.url)
-            host.isNotEmpty() && (host == cleanDomain || host.endsWith(".$cleanDomain") || cleanDomain.endsWith(".$host"))
-        }.map { item ->
-            toGeckoLoginEntry(item, domain)
-        }.toTypedArray()
+        val seen = HashSet<Pair<String, String>>()
+        val matches = activeItems()
+            .mapNotNull { item ->
+                val host = UrlHelper.extractHost(item.url)
+                if (host.isEmpty()) return@mapNotNull null
+                val rank = when {
+                    host == cleanDomain -> 0
+                    cleanDomain.endsWith(".$host") -> 1
+                    host.endsWith(".$cleanDomain") -> 2
+                    else -> return@mapNotNull null
+                }
+                rank to item
+            }
+            .sortedWith(
+                compareBy<Pair<Int, VaultItem>> { it.first }
+                    .thenByDescending { it.second.updatedAt }
+            )
+            .mapNotNull { (_, item) ->
+                val dedupKey = item.username.trim().lowercase() to item.password
+                if (seen.add(dedupKey)) toGeckoLoginEntry(item, domain) else null
+            }
+            .toTypedArray()
         return GeckoResult.fromValue(matches)
     }
 

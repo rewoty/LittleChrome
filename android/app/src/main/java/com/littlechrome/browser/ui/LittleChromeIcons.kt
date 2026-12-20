@@ -444,4 +444,26 @@ object LittleChromeIcons {
                 close()
             }
         }.also { _autoFixHigh = it }
+
+    private var _download: ImageVector? = null
+    val Download: ImageVector
+        get() = _download ?: icon24("Download") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(5f, 20f)
+                horizontalLineTo(19f)
+                verticalLineTo(18f)
+                horizontalLineTo(5f)
+                verticalLineTo(20f)
+                close()
+                moveTo(19f, 9f)
+                horizontalLineTo(15f)
+                verticalLineTo(3f)
+                horizontalLineTo(9f)
+                verticalLineTo(9f)
+                horizontalLineTo(5f)
+                lineTo(12f, 16f)
+                lineTo(19f, 9f)
+                close()
+            }
+        }.also { _download = it }
 }

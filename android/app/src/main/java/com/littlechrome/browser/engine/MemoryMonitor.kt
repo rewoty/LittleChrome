@@ -14,6 +14,7 @@ import kotlinx.coroutines.withContext
 import org.mozilla.geckoview.ExperimentalGeckoViewApi
 import org.mozilla.geckoview.GeckoPreferenceController
 import org.mozilla.geckoview.GeckoRuntime
+import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.StorageController
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -60,10 +61,10 @@ class MemoryMonitor(private val context: Context) {
               browser.cache.offline.enable: false
               browser.tabs.remote.tabCacheSize: 0
               browser.sessionstore.max_tabs_undo: 0
-              image.mem.surfacecache.max_size_kb: 24576
+              image.mem.surfacecache.max_size_kb: 8192
               image.mem.surfacecache.min_expiration_ms: 15000
               image.mem.surfacecache.discard_factor: 2
-              image.mem.max_decoded_image_kb: 24576
+              image.mem.max_decoded_image_kb: 8192
               image.mem.discardable: true
               image.mem.animated.discardable: true
               image.mem.decode_bytes_at_a_time: 262144
@@ -73,7 +74,7 @@ class MemoryMonitor(private val context: Context) {
               gfx.webrender.max-shared-surface-size: 4096
               gfx.webrender.max-partial-present-rects: 4
               gfx.canvas.accelerated.cache-items: 1024
-              gfx.canvas.accelerated.cache-size: 24
+              gfx.canvas.accelerated.cache-size: 8
               gfx.content.skia-font-cache-size: 2
               javascript.options.mem.gc_compacting: true
               javascript.options.mem.gc_per_zone: true
@@ -83,7 +84,7 @@ class MemoryMonitor(private val context: Context) {
               javascript.options.mem.gc_high_frequency_heap_growth_min: 106
               javascript.options.mem.gc_low_frequency_heap_growth: 106
               javascript.options.mem.gc_incremental_slice_ms: 4
-              javascript.options.mem.high_water_mark: 10
+              javascript.options.mem.high_water_mark: 24
               javascript.options.mem.gc_allocation_threshold_mb: 6
               javascript.options.mem.gc_min_empty_chunk_count: 0
               javascript.options.mem.gc_max_empty_chunk_count: 1
@@ -95,12 +96,13 @@ class MemoryMonitor(private val context: Context) {
               javascript.options.compact_on_user_inactive: true
               javascript.options.compact_on_user_inactive_delay: 4000
               javascript.options.discardSystemSource: true
+              dom.min_background_timeout_value: 10000
               media.cache_size: 16384
-              media.memory_cache_max_size: 2048
-              media.memory_caches_combined_limit_kb: 4096
+              media.memory_cache_max_size: 12288
+              media.memory_caches_combined_limit_kb: 24576
               media.cache_readahead_limit: 12
               media.cache_resume_threshold: 8
-              media.rdd-process.enabled: false
+              media.rdd-process.enabled: true
               media.utility-process.enabled: false
               media.eme.enabled: true
               reader.parse-on-load.enabled: false
@@ -129,9 +131,11 @@ class MemoryMonitor(private val context: Context) {
               network.http.speculative-parallel-limit: 6
               accessibility.force_disabled: 1
               dom.push.enabled: false
-              # Strict Incognito: reject 100% of cookies in Private Mode
-              network.cookie.cookieBehavior.pbmode: 2
+              # Incognito: RAM-only partitioned cookies (zero disk trace, fixes VK / video players / DRM)
+              network.cookie.cookieBehavior.pbmode: 5
               browser.privatebrowsing.forceMediaMemoryCache: true
+              privacy.fingerprintingProtection.pbmode: false
+              privacy.trackingprotection.pbmode.enabled: false
               # DNS-over-HTTPS (Cloudflare / Google / OpenDNS / Custom / System)
               network.trr.mode: ${dns.trrMode}
               network.trr.uri: "${dns.dohUri}"
@@ -143,11 +147,12 @@ class MemoryMonitor(private val context: Context) {
               network.proxy.socks: "127.0.0.1"
               network.proxy.socks_port: 9150
               network.proxy.socks_version: 5
-              # Privacy parity with Windows — forcibly enforce HTTPS-Only in ALL windows (normal + private)
-              dom.security.https_only_mode: true
-              dom.security.https_only_mode_pbm: true
-              dom.security.https_only_mode_ever_enabled: true
-              dom.security.https_only_mode_ever_enabled_pbm: true
+              # Toggleable HTTPS-Only (ON by default on install)
+              dom.security.https_only_mode: ${settings.httpsOnlyMode}
+              dom.security.https_only_mode_pbm: ${settings.httpsOnlyMode}
+              dom.security.https_only_mode_ever_enabled: ${settings.httpsOnlyMode}
+              dom.security.https_only_mode_ever_enabled_pbm: ${settings.httpsOnlyMode}
+              dom.security.https_only_mode.upgrade_local: false
               privacy.donottrackheader.enabled: ${settings.doNotTrackEnabled}
               # Zero AI, zero local 80MB WASM translator bloat, 100% zero telemetry (Glean, Usage Ping, DAP, PPA, Crash Reports, Studies)
               browser.translations.enable: false
@@ -204,12 +209,22 @@ class MemoryMonitor(private val context: Context) {
 
     /**
      * Applies DNS-over-HTTPS, HTTPS-Only & Do Not Track live
-     * to the running GeckoRuntime AND updates `littlechrome-gecko.yaml`.
+     * to the running GeckoRuntime (only when initialized) AND updates `littlechrome-gecko.yaml`.
      */
     @OptIn(ExperimentalGeckoViewApi::class)
-    fun applyNetworkAndPrivacyRuntime(settings: BrowserSettingsState) {
+    fun applyNetworkAndPrivacyRuntime(
+        settings: BrowserSettingsState,
+        runtime: GeckoRuntime? = null,
+    ) {
         ensureGeckoConfigFile(settings)
+        if (runtime == null) return
         val dns = BrowserSettingsState.resolveDns(settings.dnsProvider, settings.customDohUri)
+        runCatching {
+            runtime.settings.setAllowInsecureConnections(
+                if (settings.httpsOnlyMode) GeckoRuntimeSettings.HTTPS_ONLY
+                else GeckoRuntimeSettings.ALLOW_ALL
+            )
+        }
         runCatching {
             val branch = GeckoPreferenceController.PREF_BRANCH_USER
             GeckoPreferenceController.setGeckoPrefs(
@@ -223,10 +238,14 @@ class MemoryMonitor(private val context: Context) {
                     ),
                     GeckoPreferenceController.SetGeckoPreference.setStringPref("network.trr.bootstrapAddr", dns.bootstrapAddr, branch),
                     GeckoPreferenceController.SetGeckoPreference.setBoolPref("network.proxy.socks_remote_dns", true, branch),
-                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode", true, branch),
-                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode_pbm", true, branch),
-                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode_ever_enabled", true, branch),
-                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode_ever_enabled_pbm", true, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode", settings.httpsOnlyMode, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode_pbm", settings.httpsOnlyMode, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode_ever_enabled", settings.httpsOnlyMode, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode_ever_enabled_pbm", settings.httpsOnlyMode, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("dom.security.https_only_mode.upgrade_local", false, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setIntPref("network.cookie.cookieBehavior.pbmode", 5, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("privacy.fingerprintingProtection.pbmode", false, branch),
+                    GeckoPreferenceController.SetGeckoPreference.setBoolPref("privacy.trackingprotection.pbmode.enabled", false, branch),
                     GeckoPreferenceController.SetGeckoPreference.setBoolPref("privacy.donottrackheader.enabled", settings.doNotTrackEnabled, branch),
                     GeckoPreferenceController.SetGeckoPreference.setBoolPref("datareporting.usage.uploadEnabled", false, branch),
                     GeckoPreferenceController.SetGeckoPreference.setBoolPref("datareporting.policy.dataSubmissionEnabled", false, branch),

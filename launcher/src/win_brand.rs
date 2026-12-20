@@ -1183,11 +1183,26 @@ pub fn patch_exe_brand_resources(_exe_path: &Path, _ico_path: &Path) -> Result<(
     Ok(())
 }
 
+pub fn all_windows_branded(seen: &std::collections::HashMap<usize, (u8, bool)>) -> bool {
+    let mut has_visible = false;
+    for &(hits, is_visible) in seen.values() {
+        if is_visible {
+            has_visible = true;
+            if hits < 4 {
+                return false;
+            }
+        } else if hits < 1 {
+            return false;
+        }
+    }
+    has_visible
+}
+
 #[cfg(target_os = "windows")]
 pub fn rebrand_browser_windows(
     icons: Option<&WindowIconHandles>,
     identity: Option<&TaskbarIdentity>,
-    seen_counts: &mut std::collections::HashMap<usize, u8>,
+    seen_counts: &mut std::collections::HashMap<usize, (u8, bool)>,
 ) {
     use std::ffi::c_void;
 
@@ -1205,7 +1220,7 @@ pub fn rebrand_browser_windows(
         small_icon: *mut c_void,
         big_icon: *mut c_void,
         identity: Option<&'a TaskbarIdentity>,
-        seen: &'a mut std::collections::HashMap<usize, u8>,
+        seen: &'a mut std::collections::HashMap<usize, (u8, bool)>,
     }
 
     #[link(name = "user32")]
@@ -1251,15 +1266,16 @@ pub fn rebrand_browser_windows(
         if lparam != 0 {
             let ctx = &mut *(lparam as *mut EnumCtx);
             let key = hwnd as usize;
-            let count = ctx.seen.entry(key).or_insert(0);
+            let entry = ctx.seen.entry(key).or_insert((0, is_visible));
+            entry.1 = is_visible;
             let target_hits: u8 = if is_visible { 4 } else { 1 };
             let aumid_drifted = is_visible
                 && ctx
                     .identity
                     .map_or(false, |id| !window_has_expected_app_id(hwnd, &id.app_id));
-            if *count < target_hits || aumid_drifted {
-                if *count < target_hits {
-                    *count += 1;
+            if entry.0 < target_hits || aumid_drifted {
+                if entry.0 < target_hits {
+                    entry.0 += 1;
                 }
                 if !ctx.small_icon.is_null() {
                     SendNotifyMessageW(hwnd, WM_SETICON, ICON_SMALL, ctx.small_icon as LPARAM);
@@ -1292,7 +1308,7 @@ pub fn rebrand_browser_windows(
 pub fn rebrand_browser_windows(
     _icons: Option<&WindowIconHandles>,
     _identity: Option<&TaskbarIdentity>,
-    _seen_counts: &mut std::collections::HashMap<usize, u8>,
+    _seen_counts: &mut std::collections::HashMap<usize, (u8, bool)>,
 ) {}
 
 #[cfg(target_os = "windows")]
@@ -1329,6 +1345,621 @@ pub fn show_error_dialog(title: &str, message: &str) {
     eprintln!("[{title}] {message}");
 }
 
+/// Проверяет, относится ли имя родительского процесса к безопасной системной оболочке,
+/// терминалу, установщику или самому `LittleChrome` (не требует отвязки от Job Object).
+pub fn is_safe_parent_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "explorer.exe"
+            | "svchost.exe"
+            | "runtimebroker.exe"
+            | "sihost.exe"
+            | "taskhostw.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "windowsterminal.exe"
+            | "conhost.exe"
+            | "littlechrome.exe"
+            | "littlechrome-setup-x64.exe"
+            | "littlechrome-setup.exe"
+            | "uninstall.exe"
+            | "cargo.exe"
+            | "rustc.exe"
+    )
+}
+
+/// Проверяет, является ли родительский процесс сторонним GUI-приложением (мессенджер / лаунчер),
+/// из которого `LittleChrome` должен отвязаться в дерево `explorer.exe`.
+pub fn is_known_host_app_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "discord.exe"
+            | "discordptb.exe"
+            | "discordcanary.exe"
+            | "telegram.exe"
+            | "steam.exe"
+            | "steamwebhelper.exe"
+            | "slack.exe"
+            | "teams.exe"
+            | "ms-teams.exe"
+            | "whatsapp.exe"
+            | "viber.exe"
+            | "element.exe"
+            | "signal.exe"
+            | "skype.exe"
+            | "epicgameslauncher.exe"
+    )
+}
+
+/// Форматирует аргументы командной строки Windows по правилам `CommandLineToArgvW`.
+pub fn format_windows_cmdline_args(args: &[String]) -> String {
+    let mut out = String::new();
+    for (idx, arg) in args.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let needs_quotes = arg.is_empty()
+            || arg
+                .chars()
+                .any(|c| c == ' ' || c == '\t' || c == '"' || c == '\n' || c == '\r');
+        if !needs_quotes {
+            out.push_str(arg);
+            continue;
+        }
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            if ch == '\\' {
+                backslashes += 1;
+            } else if ch == '"' {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            } else {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+mod win_detach {
+    use super::format_windows_cmdline_args;
+    use std::ffi::c_void;
+    use std::os::windows::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+    const CLSCTX_LOCAL_SERVER: u32 = 0x4;
+    const SWC_DESKTOP: i32 = 8;
+    const SWFO_NEEDDISPATCH: i32 = 1;
+    const SVGIO_BACKGROUND: u32 = 0;
+    const VT_EMPTY: u16 = 0;
+    const VT_I4: u16 = 3;
+    const VT_BSTR: u16 = 8;
+    const SW_SHOWNORMAL: usize = 1;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Guid {
+        pub data1: u32,
+        pub data2: u16,
+        pub data3: u16,
+        pub data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct ComVariant {
+        pub vt: u16,
+        pub r1: u16,
+        pub r2: u16,
+        pub r3: u16,
+        pub val1: usize,
+        pub val2: usize,
+    }
+
+    #[repr(C)]
+    pub struct ProcessEntry32W {
+        pub dw_size: u32,
+        pub cnt_usage: u32,
+        pub th32_process_id: u32,
+        pub th32_default_heap_id: usize,
+        pub th32_module_id: u32,
+        pub cnt_threads: u32,
+        pub th32_parent_process_id: u32,
+        pub pc_pri_class_base: i32,
+        pub dw_flags: u32,
+        pub sz_exe_file: [u16; 260],
+    }
+
+    #[repr(C)]
+    struct IUnknownVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    #[repr(C)]
+    struct IShellWindowsVtbl {
+        unk: IUnknownVtbl,
+        _disp: [*const c_void; 4],
+        _methods: [*const c_void; 8],
+        find_window_sw: unsafe extern "system" fn(
+            *mut c_void,
+            *mut ComVariant,
+            *mut ComVariant,
+            i32,
+            *mut i32,
+            i32,
+            *mut *mut c_void,
+        ) -> i32,
+    }
+
+    #[repr(C)]
+    struct IServiceProviderVtbl {
+        unk: IUnknownVtbl,
+        query_service: unsafe extern "system" fn(
+            *mut c_void,
+            *const Guid,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> i32,
+    }
+
+    #[repr(C)]
+    struct IShellBrowserVtbl {
+        unk: IUnknownVtbl,
+        _ole_win: [*const c_void; 2],
+        _methods: [*const c_void; 10],
+        query_active_shell_view: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32,
+    }
+
+    #[repr(C)]
+    struct IShellViewVtbl {
+        unk: IUnknownVtbl,
+        _ole_win: [*const c_void; 2],
+        _methods: [*const c_void; 10],
+        get_item_object:
+            unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> i32,
+    }
+
+    #[repr(C)]
+    struct IShellFolderViewDualVtbl {
+        unk: IUnknownVtbl,
+        _disp: [*const c_void; 4],
+        get_application: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32,
+    }
+
+    #[repr(C)]
+    struct IShellDispatch2Vtbl {
+        unk: IUnknownVtbl,
+        _disp: [*const c_void; 4],
+        _shell_disp: [*const c_void; 23],
+        _is_restricted: *const c_void,
+        shell_execute: unsafe extern "system" fn(
+            *mut c_void,
+            *mut u16,
+            ComVariant,
+            ComVariant,
+            ComVariant,
+            ComVariant,
+        ) -> i32,
+    }
+
+    // CLSID_ShellWindows = {9BA05972-F6A8-11CF-A442-00A0C90A8F39}
+    const CLSID_SHELL_WINDOWS: Guid = Guid {
+        data1: 0x9BA0_5972,
+        data2: 0xF6A8,
+        data3: 0x11CF,
+        data4: [0xA4, 0x42, 0x00, 0xA0, 0xC9, 0x0A, 0x8F, 0x39],
+    };
+    // IID_IShellWindows = {85CB6900-4D95-11CF-960C-0080C7F4EE85}
+    const IID_SHELL_WINDOWS: Guid = Guid {
+        data1: 0x85CB_6900,
+        data2: 0x4D95,
+        data3: 0x11CF,
+        data4: [0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85],
+    };
+    // IID_IDispatch = {00020400-0000-0000-C000-000000000046}
+    const IID_IDISPATCH: Guid = Guid {
+        data1: 0x0002_0400,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    // IID_IServiceProvider = {6D5140C1-7436-11CE-8034-00AA006009FA}
+    const IID_SERVICE_PROVIDER: Guid = Guid {
+        data1: 0x6D51_40C1,
+        data2: 0x7436,
+        data3: 0x11CE,
+        data4: [0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA],
+    };
+    // SID_STopLevelBrowser = {4C96BE40-915C-11CF-99D3-00AA004AE837}
+    const SID_TOP_LEVEL_BROWSER: Guid = Guid {
+        data1: 0x4C96_BE40,
+        data2: 0x915C,
+        data3: 0x11CF,
+        data4: [0x99, 0xD3, 0x00, 0xAA, 0x00, 0x4A, 0xE8, 0x37],
+    };
+    // IID_IShellBrowser = {000214E2-0000-0000-C000-000000000046}
+    const IID_SHELL_BROWSER: Guid = Guid {
+        data1: 0x0002_14E2,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    // IID_IShellFolderViewDual = {E7A1AF80-4D96-11CF-960C-0080C7F4EE85}
+    const IID_SHELL_FOLDER_VIEW_DUAL: Guid = Guid {
+        data1: 0xE7A1_AF80,
+        data2: 0x4D96,
+        data3: 0x11CF,
+        data4: [0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85],
+    };
+    // IID_IShellDispatch2 = {A4C6892C-3BA9-11D2-9DEA-00C04FB16162}
+    const IID_SHELL_DISPATCH2: Guid = Guid {
+        data1: 0xA4C6_892C,
+        data2: 0x3BA9,
+        data3: 0x11D2,
+        data4: [0x9D, 0xEA, 0x00, 0xC0, 0x4F, 0xB1, 0x61, 0x62],
+    };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetCurrentProcessId() -> u32;
+        fn IsProcessInJob(h_proc: *mut c_void, h_job: *mut c_void, result: *mut i32) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        fn Process32FirstW(h_snap: *mut c_void, pe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snap: *mut c_void, pe: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            p_unk_outer: *mut c_void,
+            dw_cls_context: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "oleaut32")]
+    extern "system" {
+        fn SysAllocString(psz: *const u16) -> *mut u16;
+        fn SysFreeString(bstr: *mut u16);
+    }
+
+    unsafe fn release_com(ptr: *mut c_void) {
+        if !ptr.is_null() {
+            let vtbl = *(ptr as *const *const IUnknownVtbl);
+            let _ = ((*vtbl).release)(ptr);
+        }
+    }
+
+    pub fn is_current_process_in_job() -> bool {
+        let mut in_job: i32 = 0;
+        unsafe {
+            IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) != 0
+                && in_job != 0
+        }
+    }
+
+    pub fn parent_process_name() -> Option<String> {
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let my_pid = GetCurrentProcessId();
+            let mut pe = ProcessEntry32W {
+                dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+                cnt_usage: 0,
+                th32_process_id: 0,
+                th32_default_heap_id: 0,
+                th32_module_id: 0,
+                cnt_threads: 0,
+                th32_parent_process_id: 0,
+                pc_pri_class_base: 0,
+                dw_flags: 0,
+                sz_exe_file: [0u16; 260],
+            };
+
+            let mut entries: Vec<(u32, u32, String)> = Vec::new();
+            if Process32FirstW(snap, &mut pe) != 0 {
+                loop {
+                    let len = pe
+                        .sz_exe_file
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(pe.sz_exe_file.len());
+                    let name = String::from_utf16_lossy(&pe.sz_exe_file[..len]);
+                    entries.push((pe.th32_process_id, pe.th32_parent_process_id, name));
+                    if Process32NextW(snap, &mut pe) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+
+            let parent_pid = entries
+                .iter()
+                .find(|(pid, _, _)| *pid == my_pid)
+                .map(|(_, ppid, _)| *ppid)?;
+            entries
+                .into_iter()
+                .find(|(pid, _, _)| *pid == parent_pid)
+                .map(|(_, _, name)| name)
+        }
+    }
+
+    fn alloc_bstr(s: &str) -> *mut u16 {
+        let mut wide: Vec<u16> = s.encode_utf16().collect();
+        wide.push(0);
+        unsafe { SysAllocString(wide.as_ptr()) }
+    }
+
+    fn try_explorer_com_shell_execute(exe_path: &Path, args: &[String]) -> bool {
+        super::init_com_for_thread();
+        let file_str = exe_path.to_string_lossy().to_string();
+        let dir_str = exe_path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let args_str = format_windows_cmdline_args(args);
+
+        unsafe {
+            let mut p_shell_windows: *mut c_void = std::ptr::null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_SHELL_WINDOWS,
+                std::ptr::null_mut(),
+                CLSCTX_LOCAL_SERVER,
+                &IID_SHELL_WINDOWS,
+                &mut p_shell_windows,
+            );
+            if hr < 0 || p_shell_windows.is_null() {
+                return false;
+            }
+
+            let mut v_empty1 = ComVariant {
+                vt: VT_EMPTY,
+                ..Default::default()
+            };
+            let mut v_empty2 = ComVariant {
+                vt: VT_EMPTY,
+                ..Default::default()
+            };
+            let mut hwnd: i32 = 0;
+            let mut p_disp_browser: *mut c_void = std::ptr::null_mut();
+            let sw_vtbl = *(p_shell_windows as *const *const IShellWindowsVtbl);
+            let hr_find = ((*sw_vtbl).find_window_sw)(
+                p_shell_windows,
+                &mut v_empty1,
+                &mut v_empty2,
+                SWC_DESKTOP,
+                &mut hwnd,
+                SWFO_NEEDDISPATCH,
+                &mut p_disp_browser,
+            );
+            release_com(p_shell_windows);
+            if hr_find < 0 || p_disp_browser.is_null() {
+                return false;
+            }
+
+            let mut p_sp: *mut c_void = std::ptr::null_mut();
+            let disp_vtbl = *(p_disp_browser as *const *const IUnknownVtbl);
+            let hr_sp = ((*disp_vtbl).query_interface)(
+                p_disp_browser,
+                &IID_SERVICE_PROVIDER,
+                &mut p_sp,
+            );
+            release_com(p_disp_browser);
+            if hr_sp < 0 || p_sp.is_null() {
+                return false;
+            }
+
+            let mut p_browser: *mut c_void = std::ptr::null_mut();
+            let sp_vtbl = *(p_sp as *const *const IServiceProviderVtbl);
+            let hr_sb = ((*sp_vtbl).query_service)(
+                p_sp,
+                &SID_TOP_LEVEL_BROWSER,
+                &IID_SHELL_BROWSER,
+                &mut p_browser,
+            );
+            release_com(p_sp);
+            if hr_sb < 0 || p_browser.is_null() {
+                return false;
+            }
+
+            let mut p_view: *mut c_void = std::ptr::null_mut();
+            let sb_vtbl = *(p_browser as *const *const IShellBrowserVtbl);
+            let hr_sv = ((*sb_vtbl).query_active_shell_view)(p_browser, &mut p_view);
+            release_com(p_browser);
+            if hr_sv < 0 || p_view.is_null() {
+                return false;
+            }
+
+            let mut p_disp_view: *mut c_void = std::ptr::null_mut();
+            let sv_vtbl = *(p_view as *const *const IShellViewVtbl);
+            let hr_item = ((*sv_vtbl).get_item_object)(
+                p_view,
+                SVGIO_BACKGROUND,
+                &IID_IDISPATCH,
+                &mut p_disp_view,
+            );
+            release_com(p_view);
+            if hr_item < 0 || p_disp_view.is_null() {
+                return false;
+            }
+
+            let mut p_folder_view: *mut c_void = std::ptr::null_mut();
+            let dv_vtbl = *(p_disp_view as *const *const IUnknownVtbl);
+            let hr_fv = ((*dv_vtbl).query_interface)(
+                p_disp_view,
+                &IID_SHELL_FOLDER_VIEW_DUAL,
+                &mut p_folder_view,
+            );
+            release_com(p_disp_view);
+            if hr_fv < 0 || p_folder_view.is_null() {
+                return false;
+            }
+
+            let mut p_disp_app: *mut c_void = std::ptr::null_mut();
+            let fv_vtbl = *(p_folder_view as *const *const IShellFolderViewDualVtbl);
+            let hr_app = ((*fv_vtbl).get_application)(p_folder_view, &mut p_disp_app);
+            release_com(p_folder_view);
+            if hr_app < 0 || p_disp_app.is_null() {
+                return false;
+            }
+
+            let mut p_dispatch2: *mut c_void = std::ptr::null_mut();
+            let da_vtbl = *(p_disp_app as *const *const IUnknownVtbl);
+            let hr_d2 = ((*da_vtbl).query_interface)(
+                p_disp_app,
+                &IID_SHELL_DISPATCH2,
+                &mut p_dispatch2,
+            );
+            release_com(p_disp_app);
+            if hr_d2 < 0 || p_dispatch2.is_null() {
+                return false;
+            }
+
+            let bstr_file = alloc_bstr(&file_str);
+            let bstr_args = alloc_bstr(&args_str);
+            let bstr_dir = alloc_bstr(&dir_str);
+            let bstr_op = alloc_bstr("open");
+
+            let v_args = ComVariant {
+                vt: VT_BSTR,
+                val1: bstr_args as usize,
+                ..Default::default()
+            };
+            let v_dir = ComVariant {
+                vt: VT_BSTR,
+                val1: bstr_dir as usize,
+                ..Default::default()
+            };
+            let v_op = ComVariant {
+                vt: VT_BSTR,
+                val1: bstr_op as usize,
+                ..Default::default()
+            };
+            let v_show = ComVariant {
+                vt: VT_I4,
+                val1: SW_SHOWNORMAL,
+                ..Default::default()
+            };
+
+            let d2_vtbl = *(p_dispatch2 as *const *const IShellDispatch2Vtbl);
+            let hr_exec =
+                ((*d2_vtbl).shell_execute)(p_dispatch2, bstr_file, v_args, v_dir, v_op, v_show);
+
+            if !bstr_file.is_null() {
+                SysFreeString(bstr_file);
+            }
+            if !bstr_args.is_null() {
+                SysFreeString(bstr_args);
+            }
+            if !bstr_dir.is_null() {
+                SysFreeString(bstr_dir);
+            }
+            if !bstr_op.is_null() {
+                SysFreeString(bstr_op);
+            }
+            release_com(p_dispatch2);
+
+            hr_exec >= 0
+        }
+    }
+
+    pub fn detach_via_explorer_or_breakaway(exe_path: &Path, orig_args: &[String]) -> bool {
+        let mut relaunch_args = Vec::with_capacity(orig_args.len() + 1);
+        relaunch_args.push("--lc-detached".to_string());
+        for a in orig_args {
+            if a != "--lc-detached" {
+                relaunch_args.push(a.clone());
+            }
+        }
+
+        // 1. Основной путь: перезапуск через Explorer COM (`IShellDispatch2::ShellExecute`),
+        //    чтобы родителем стал `explorer.exe` полностью вне Job Object Discord/Telegram/Steam!
+        if try_explorer_com_shell_execute(exe_path, &relaunch_args) {
+            return true;
+        }
+
+        // 2. Резервный путь: `CreateProcessW` с `CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS`
+        let mut cmd = Command::new(exe_path);
+        cmd.args(&relaunch_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(
+                CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
+            );
+        if cmd.spawn().is_ok() {
+            return true;
+        }
+
+        let mut fallback = Command::new(exe_path);
+        fallback
+            .args(&relaunch_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        fallback.spawn().is_ok()
+    }
+}
+
+/// Возвращает `true`, если родительский процесс — `explorer.exe`, системная оболочка, терминал,
+/// установщик или сам `LittleChrome`. Возвращает `false`, если запуск пришёл из стороннего
+/// приложения (Discord / Telegram / Steam и т.п. или из чужого Job Object) и нужна отвязка.
+#[cfg(target_os = "windows")]
+pub fn is_parent_explorer_or_self() -> bool {
+    let Some(parent_name) = win_detach::parent_process_name() else {
+        return true;
+    };
+    if is_safe_parent_name(&parent_name) {
+        return true;
+    }
+    !(is_known_host_app_name(&parent_name) || win_detach::is_current_process_in_job())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_parent_explorer_or_self() -> bool {
+    true
+}
+
+#[cfg(target_os = "windows")]
+pub fn detach_via_explorer_or_breakaway(exe_path: &Path, orig_args: &[String]) -> bool {
+    win_detach::detach_via_explorer_or_breakaway(exe_path, orig_args)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn detach_via_explorer_or_breakaway(_exe_path: &Path, _orig_args: &[String]) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1360,5 +1991,64 @@ mod tests {
             Some("Настройки — LittleChrome".to_string())
         );
         assert_eq!(rewrite_window_title("Visual Studio Code"), None);
+    }
+
+    #[test]
+    fn test_all_windows_branded_handles_hidden_and_visible_windows() {
+        let mut seen = std::collections::HashMap::new();
+        assert!(!all_windows_branded(&seen));
+
+        // Only hidden window branded once: still false until a visible window appears
+        seen.insert(1usize, (1u8, false));
+        assert!(!all_windows_branded(&seen));
+
+        // Visible window with < 4 hits: still false
+        seen.insert(2usize, (3u8, true));
+        assert!(!all_windows_branded(&seen));
+
+        // Visible window hits 4 while hidden window stays capped at 1 -> true!
+        seen.insert(2usize, (4u8, true));
+        assert!(all_windows_branded(&seen));
+
+        // Second hidden window unbranded -> false
+        seen.insert(3usize, (0u8, false));
+        assert!(!all_windows_branded(&seen));
+    }
+
+    #[test]
+    fn test_parent_classification_and_cmdline_quoting() {
+        assert!(is_safe_parent_name("explorer.exe"));
+        assert!(is_safe_parent_name("EXPLORER.EXE"));
+        assert!(is_safe_parent_name("powershell.exe"));
+        assert!(is_safe_parent_name("LittleChrome-Setup-x64.exe"));
+        assert!(!is_safe_parent_name("Discord.exe"));
+        assert!(!is_safe_parent_name("Telegram.exe"));
+
+        assert!(is_known_host_app_name("Discord.exe"));
+        assert!(is_known_host_app_name("Telegram.exe"));
+        assert!(is_known_host_app_name("Steam.exe"));
+        assert!(!is_known_host_app_name("explorer.exe"));
+
+        let args = vec![
+            "--lc-detached".to_string(),
+            "https://example.com/a?b=1&c=2".to_string(),
+            r"C:\My Docs\page 1.html".to_string(),
+            r#"say "hi""#.to_string(),
+        ];
+        assert_eq!(
+            format_windows_cmdline_args(&args),
+            r#"--lc-detached https://example.com/a?b=1&c=2 "C:\My Docs\page 1.html" "say \"hi\"""#
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_win_detach_abi_and_parent_probe() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<win_detach::ComVariant>(), 24);
+            assert_eq!(std::mem::size_of::<win_detach::ProcessEntry32W>(), 568);
+        }
+        assert!(win_detach::parent_process_name().is_some());
     }
 }

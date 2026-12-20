@@ -109,6 +109,7 @@ pub struct AppState {
     pub governor: engine::MemoryGovernor,
     pub governor_wake: Arc<Notify>,
     pub tor: crate::tor::TorManager,
+    pub updater: crate::updater::UpdateManager,
     pub autoclean: Arc<std::sync::Mutex<AutoCleanRuntimeState>>,
     pub autoclean_wake: Arc<Notify>,
     pub translator: Arc<engine::translator::TranslateEngine>,
@@ -276,6 +277,7 @@ pub async fn engine_purge(
     let req = payload.map(|j| j.0).unwrap_or_default();
     let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
         "post_load" | "post-load" => engine::PurgeMode::PostLoad,
+        "startup" => engine::PurgeMode::Startup,
         "tray_minimize" | "tray-minimize" => engine::PurgeMode::TrayMinimize,
         "tray_restore" | "tray-restore" => engine::PurgeMode::TrayRestore,
         "background" | "no-gpu" => engine::PurgeMode::Background,
@@ -1113,6 +1115,97 @@ pub async fn tor_stop(State(state): State<AppState>) -> impl IntoResponse {
     let st = tokio::task::spawn_blocking(move || tor.stop())
         .await
         .unwrap_or_else(|_| state.tor.status());
+    json_utf8_no_store(&st)
+}
+
+pub async fn tor_get_bridges(State(state): State<AppState>) -> impl IntoResponse {
+    let tor = state.tor.clone();
+    let (raw, parsed) = tokio::task::spawn_blocking(move || tor.get_custom_bridges())
+        .await
+        .unwrap_or_else(|_| state.tor.get_custom_bridges());
+    let active_count = parsed.len();
+    let mode = if active_count > 0 { "custom" } else { "auto" };
+    json_utf8_no_store(&serde_json::json!({
+        "ok": true,
+        "bridges": raw,
+        "active_count": active_count,
+        "mode": mode,
+        "hint_bot": "@GetBridgesBot",
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct TorSetBridgesRequest {
+    #[serde(default)]
+    pub bridges: String,
+}
+
+pub async fn tor_set_bridges(
+    State(state): State<AppState>,
+    Json(req): Json<TorSetBridgesRequest>,
+) -> Response {
+    let tor = state.tor.clone();
+    let raw = req.bridges;
+    let res = tokio::task::spawn_blocking(move || {
+        let count = tor.set_custom_bridges(&raw)?;
+        let st = tor.status();
+        Ok::<(usize, crate::tor::TorStatus), String>((count, st))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Ошибка потока сохранения мостов Tor: {e}")));
+
+    match res {
+        Ok((active_count, st)) => {
+            let mode = if active_count > 0 { "custom" } else { "auto" };
+            json_utf8_no_store(&serde_json::json!({
+                "ok": true,
+                "active_count": active_count,
+                "mode": mode,
+                "status": st,
+            }))
+        }
+        Err(msg) => json_utf8_status_no_store(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({
+                "ok": false,
+                "error": "invalid_bridges",
+                "message": msg,
+            }),
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct UpdateCheckQuery {
+    #[serde(default)]
+    pub force: Option<String>,
+}
+
+pub async fn update_check(
+    State(state): State<AppState>,
+    Query(query): Query<UpdateCheckQuery>,
+) -> impl IntoResponse {
+    let force = matches!(
+        query.force.as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    );
+    let updater = state.updater.clone();
+    let res = tokio::task::spawn_blocking(move || updater.check_for_updates(force))
+        .await
+        .unwrap_or_else(|_| state.updater.check_for_updates(force));
+    json_utf8_no_store(&res)
+}
+
+pub async fn update_install(State(state): State<AppState>) -> impl IntoResponse {
+    let updater = state.updater.clone();
+    let res = tokio::task::spawn_blocking(move || updater.start_install())
+        .await
+        .unwrap_or_else(|_| state.updater.current_status());
+    json_utf8_no_store(&res)
+}
+
+pub async fn update_status(State(state): State<AppState>) -> impl IntoResponse {
+    let st = state.updater.current_status();
     json_utf8_no_store(&st)
 }
 

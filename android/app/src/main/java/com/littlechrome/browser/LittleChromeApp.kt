@@ -6,12 +6,14 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.littlechrome.browser.engine.AppUpdater
 import com.littlechrome.browser.engine.BrowserSettings
 import com.littlechrome.browser.engine.BrowserSettingsState
 import com.littlechrome.browser.engine.LittleChromeNative
 import com.littlechrome.browser.engine.MemoryMonitor
 import com.littlechrome.browser.engine.TabManager
 import com.littlechrome.browser.engine.TorEngine
+import com.littlechrome.browser.engine.TorPhase
 import com.littlechrome.browser.vault.VaultManager
 import org.json.JSONObject
 import org.mozilla.geckoview.ContentBlocking
@@ -38,11 +40,22 @@ class LittleChromeApp : Application() {
     lateinit var vaultManager: VaultManager
         private set
 
-    lateinit var geckoRuntime: GeckoRuntime
+    lateinit var appUpdater: AppUpdater
         private set
 
     lateinit var tabManager: TabManager
         private set
+
+    private val runtimeLock = Any()
+
+    @Volatile
+    private var _geckoRuntime: GeckoRuntime? = null
+
+    val isGeckoInitialized: Boolean
+        get() = _geckoRuntime != null
+
+    val geckoRuntimeOrNull: GeckoRuntime?
+        get() = _geckoRuntime
 
     private var mainProcess: Boolean = false
 
@@ -72,46 +85,89 @@ class LittleChromeApp : Application() {
         settings = BrowserSettings(this)
         memoryMonitor = MemoryMonitor(this)
         vaultManager = VaultManager(this)
+        appUpdater = AppUpdater(this)
 
-        val geckoConfigFile = memoryMonitor.ensureGeckoConfigFile(settings.current)
+        // Write updated gecko YAML config on disk without instantiating GeckoRuntime yet!
+        // GeckoRuntime + Translator WebExtension are initialized lazily on the first real web tab
+        // so cold-start Home tab stays at ~35-50 MB RAM.
+        memoryMonitor.ensureGeckoConfigFile(settings.current)
 
-        val cbSettings = ContentBlocking.Settings.Builder()
-            .antiTracking(ContentBlocking.AntiTracking.STRICT)
-            .safeBrowsing(ContentBlocking.SafeBrowsing.DEFAULT)
-            .cookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS)
-            // Zero cookies saved in Incognito mode!
-            .cookieBehaviorPrivateMode(ContentBlocking.CookieBehavior.ACCEPT_NONE)
-            .enhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.STRICT)
-            .enhancedTrackingProtectionCategory(ContentBlocking.EtpCategory.STRICT)
-            .strictSocialTrackingProtection(true)
-            .build()
+        torEngine = TorEngine(
+            context = this,
+            customBridgesProvider = {
+                settings.current.torUseCustomBridges to settings.current.torCustomBridges
+            },
+            onProxyStateChanged = { enabled, port ->
+                applyTorProxyRuntime(enabled, port)
+            },
+        )
 
-        val runtimeSettings = GeckoRuntimeSettings.Builder()
-            .configFilePath(geckoConfigFile.absolutePath)
-            .javaScriptEnabled(true)
-            .contentBlocking(cbSettings)
-            .preferredColorScheme(resolveGeckoColorScheme(settings.current.themeMode))
-            .loginAutofillEnabled(true)
-            .aboutConfigEnabled(false)
-            .consoleOutput(false)
-            .extensionsProcessEnabled(false)
-            .build()
+        tabManager = TabManager(
+            runtimeProvider = ::getOrCreateGeckoRuntime,
+            isRuntimeInitialized = { isGeckoInitialized },
+            settings = settings,
+        )
 
-        geckoRuntime = GeckoRuntime.create(this, runtimeSettings)
-        geckoRuntime.setAutocompleteStorageDelegate(vaultManager)
+        // Compact native allocator shortly after cold start to keep Home tab RAM minimal.
+        mainHandler.postDelayed(
+            {
+                translateExecutor.execute {
+                    LittleChromeNative.reclaimNativeHeap()
+                }
+            },
+            1_500L,
+        )
+    }
 
-        // Strict on-demand Tor invariant: guarantee direct clearnet proxy (type = 0) on every startup,
-        // and keep TorEngine 100% dormant (0 processes, 0 MB RAM) until explicitly requested.
-        memoryMonitor.applyTorProxy(geckoRuntime, enabled = false)
-        // Enforce HTTPS-Only in all windows + DNS-over-HTTPS on startup (including upgraded profiles).
-        memoryMonitor.applyNetworkAndPrivacyRuntime(settings.current)
-        torEngine = TorEngine(this) { enabled, port ->
-            applyTorProxyRuntime(enabled, port)
+    fun getOrCreateGeckoRuntime(): GeckoRuntime {
+        _geckoRuntime?.let { return it }
+        synchronized(runtimeLock) {
+            _geckoRuntime?.let { return it }
+            val currentSettings = settings.current
+            val geckoConfigFile = memoryMonitor.ensureGeckoConfigFile(currentSettings)
+
+            val cbSettings = ContentBlocking.Settings.Builder()
+                .antiTracking(ContentBlocking.AntiTracking.DEFAULT)
+                .safeBrowsing(ContentBlocking.SafeBrowsing.DEFAULT)
+                .cookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS)
+                // RAM-only partitioned cookies in Incognito (zero disk trace, keeps VK/video players working!)
+                .cookieBehaviorPrivateMode(ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS)
+                .enhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.DEFAULT)
+                .enhancedTrackingProtectionCategory(ContentBlocking.EtpCategory.STANDARD)
+                .strictSocialTrackingProtection(false)
+                .build()
+
+            val runtimeSettings = GeckoRuntimeSettings.Builder()
+                .configFilePath(geckoConfigFile.absolutePath)
+                .javaScriptEnabled(true)
+                .contentBlocking(cbSettings)
+                .allowInsecureConnections(
+                    if (currentSettings.httpsOnlyMode) GeckoRuntimeSettings.HTTPS_ONLY
+                    else GeckoRuntimeSettings.ALLOW_ALL
+                )
+                .preferredColorScheme(resolveGeckoColorScheme(currentSettings.themeMode))
+                .loginAutofillEnabled(true)
+                .aboutConfigEnabled(false)
+                .consoleOutput(false)
+                .extensionsProcessEnabled(false)
+                .build()
+
+            val runtime = GeckoRuntime.create(this, runtimeSettings)
+            runtime.setAutocompleteStorageDelegate(vaultManager)
+
+            val curTor = torEngine.status.value
+            val useTor = curTor.phase == TorPhase.CONNECTED && curTor.port > 0
+            memoryMonitor.applyTorProxy(
+                runtime = runtime,
+                enabled = useTor,
+                port = if (useTor) curTor.port else 9150,
+            )
+            memoryMonitor.applyNetworkAndPrivacyRuntime(currentSettings, runtime)
+
+            _geckoRuntime = runtime
+            installFastTranslatorExtension(runtime)
+            return runtime
         }
-
-        installFastTranslatorExtension()
-
-        tabManager = TabManager(geckoRuntime, settings)
     }
 
     private fun resolveGeckoColorScheme(themeMode: String): Int = when (themeMode) {
@@ -121,21 +177,23 @@ class LittleChromeApp : Application() {
     }
 
     fun applyThemeRuntime(themeMode: String) {
-        if (!mainProcess || !::geckoRuntime.isInitialized) return
+        val runtime = _geckoRuntime ?: return
+        if (!mainProcess) return
         runCatching {
-            geckoRuntime.settings.setPreferredColorScheme(resolveGeckoColorScheme(themeMode))
+            runtime.settings.setPreferredColorScheme(resolveGeckoColorScheme(themeMode))
         }
     }
 
     fun applyNetworkAndPrivacyRuntime(state: BrowserSettingsState) {
         if (!mainProcess || !::memoryMonitor.isInitialized) return
-        memoryMonitor.applyNetworkAndPrivacyRuntime(state)
+        memoryMonitor.applyNetworkAndPrivacyRuntime(state, _geckoRuntime)
     }
 
     fun applyTorProxyRuntime(enabled: Boolean, port: Int = 9150) {
-        if (!mainProcess || !::memoryMonitor.isInitialized || !::geckoRuntime.isInitialized) return
+        val runtime = _geckoRuntime ?: return
+        if (!mainProcess || !::memoryMonitor.isInitialized) return
         memoryMonitor.applyTorProxy(
-            runtime = geckoRuntime,
+            runtime = runtime,
             enabled = enabled,
             port = if (port > 0) port else 9150,
         )
@@ -190,18 +248,16 @@ class LittleChromeApp : Application() {
             }
         }
         runCatching {
-            if (::geckoRuntime.isInitialized) {
-                geckoRuntime.storageController.clearData(StorageController.ClearFlags.ALL)
-            }
+            _geckoRuntime?.storageController?.clearData(StorageController.ClearFlags.ALL)
         }
         if (wipeLocalVault && ::vaultManager.isInitialized) {
             vaultManager.wipeLocalVault()
         }
     }
 
-    private fun installFastTranslatorExtension() {
+    private fun installFastTranslatorExtension(runtime: GeckoRuntime) {
         runCatching {
-            geckoRuntime.webExtensionController
+            runtime.webExtensionController
                 .ensureBuiltIn(
                     "resource://android/assets/extensions/littlechrome_translate/",
                     "translate@littlechrome.local",
@@ -330,6 +386,14 @@ class LittleChromeApp : Application() {
         if (!mainProcess) return
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && ::tabManager.isInitialized) {
             tabManager.hibernateInactiveTabs()
+        }
+        if (level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        ) {
+            translateExecutor.execute {
+                LittleChromeNative.reclaimNativeHeap()
+            }
         }
     }
 

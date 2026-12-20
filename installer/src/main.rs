@@ -24,6 +24,54 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[cfg(target_os = "windows")]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+#[cfg(target_os = "windows")]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+#[cfg(target_os = "windows")]
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InstallerFlags {
+    silent: bool,
+    uninstall: bool,
+    relaunch: bool,
+}
+
+fn parse_installer_flags(args: &[String]) -> InstallerFlags {
+    InstallerFlags {
+        silent: args.iter().any(|a| a == "--silent" || a == "/S" || a == "-s"),
+        uninstall: args.iter().any(|a| a == "--uninstall" || a == "/uninstall"),
+        relaunch: args.iter().any(|a| a == "--relaunch" || a == "/relaunch"),
+    }
+}
+
+fn spawn_installed_browser_detached(exe_path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new(exe_path);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(
+                CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
+            );
+        if cmd.spawn().is_ok() {
+            return;
+        }
+        let mut fallback = Command::new(exe_path);
+        fallback
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        let _ = fallback.spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = Command::new(exe_path).spawn();
+    }
+}
 
 const PAYLOAD_MAGIC: &[u8; 8] = b"LCSETUP1";
 const FOOTER_LEN: u64 = 16;
@@ -535,6 +583,36 @@ fn install_or_update_files(
     if stale_profile_policies.exists() {
         let _ = fs::remove_file(&stale_profile_policies);
     }
+    // Удаляем телеметрический бинарник Mozilla default-browser-agent.exe (если остался от прошлой установки)
+    let stale_dba = install_dir.join("runtime").join("default-browser-agent.exe");
+    if stale_dba.exists() {
+        let _ = fs::remove_file(&stale_dba);
+    }
+    // Всегда актуализируем встроенный AutoConfig (`autoconfig.js` + `littlechrome.cfg`, строго LF),
+    // даже если движок Gecko был сохранён более новым.
+    if runtime_dst.is_dir() {
+        let pref_dir = runtime_dst.join("defaults").join("pref");
+        let _ = fs::create_dir_all(&pref_dir);
+        let _ = fs::write(
+            pref_dir.join("autoconfig.js"),
+            "pref(\"general.config.filename\", \"littlechrome.cfg\");\npref(\"general.config.obscure_value\", 0);\n",
+        );
+        let _ = fs::write(
+            runtime_dst.join("littlechrome.cfg"),
+            concat!(
+                "// LittleChrome built-in default preferences (user choices in about:preferences persist)\n",
+                "defaultPref(\"dom.security.https_only_mode\", true);\n",
+                "defaultPref(\"dom.security.https_only_mode.upgrade_local\", false);\n",
+                "defaultPref(\"dom.security.https_only_mode_pbm\", false);\n",
+                "defaultPref(\"dom.security.https_only_mode_ever_enabled\", true);\n",
+                "defaultPref(\"dom.security.https_only_mode_ever_enabled_pbm\", false);\n",
+                "defaultPref(\"signon.rememberSignons\", false);\n",
+                "defaultPref(\"signon.autofillForms\", false);\n",
+                "defaultPref(\"signon.generation.enabled\", false);\n",
+                "defaultPref(\"signon.management.page.breach-alerts.enabled\", false);\n",
+            ),
+        );
+    }
 
     // 4. Маркер `.installed`: указывает LittleChrome.exe хранить профиль и пароли в `%LOCALAPPDATA%\LittleChrome\UserData`
     fs::write(
@@ -683,8 +761,10 @@ fn run_uninstall(silent: bool) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let silent = args.iter().any(|a| a == "--silent" || a == "/S" || a == "-s");
-    let uninstall = args.iter().any(|a| a == "--uninstall" || a == "/uninstall");
+    let flags = parse_installer_flags(&args);
+    let silent = flags.silent;
+    let uninstall = flags.uninstall;
+    let relaunch = flags.relaunch;
 
     if uninstall {
         run_uninstall(silent);
@@ -819,7 +899,9 @@ fn main() {
         if open_defaults == win_ui::IDYES {
             win_ui::open_shell_uri("ms-settings:defaultapps?registeredAppUser=LittleChrome");
         }
-        let _ = Command::new(&installed_exe).spawn();
+        spawn_installed_browser_detached(&installed_exe);
+    } else if relaunch {
+        spawn_installed_browser_detached(&installed_exe);
     }
 }
 
@@ -1037,5 +1119,22 @@ mod tests {
         assert_eq!(fs::read(dst.join("runtime/tor/tor.exe")).unwrap(), b"tor-new");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_parse_installer_flags_silent_relaunch_and_uninstall() {
+        let f1 = parse_installer_flags(&["--silent".into(), "--relaunch".into()]);
+        assert!(f1.silent);
+        assert!(f1.relaunch);
+        assert!(!f1.uninstall);
+
+        let f2 = parse_installer_flags(&["/S".into(), "/relaunch".into()]);
+        assert!(f2.silent);
+        assert!(f2.relaunch);
+
+        let f3 = parse_installer_flags(&["--uninstall".into()]);
+        assert!(!f3.silent);
+        assert!(!f3.relaunch);
+        assert!(f3.uninstall);
     }
 }

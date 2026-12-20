@@ -3,6 +3,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=../assets/littlechrome.ico");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -24,13 +25,24 @@ fn main() {
         return;
     }
 
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.1.7".to_string());
+    let mut parts = pkg_ver
+        .split('.')
+        .map(|s| s.parse::<u16>().unwrap_or(0))
+        .collect::<Vec<_>>();
+    while parts.len() < 4 {
+        parts.push(0);
+    }
+    let ver_comma = format!("{},{},{},{}", parts[0], parts[1], parts[2], parts[3]);
+    let ver_dot = format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3]);
+
     let rc_content = format!(
         r#"LANGUAGE 0x09, 0x01
 1 ICON "{ico}"
 
 1 VERSIONINFO
-FILEVERSION 1,1,5,0
-PRODUCTVERSION 1,1,5,0
+FILEVERSION {ver_comma}
+PRODUCTVERSION {ver_comma}
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -43,12 +55,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "LittleChrome\0"
       VALUE "FileDescription", "LittleChrome\0"
-      VALUE "FileVersion", "1.1.5.0\0"
+      VALUE "FileVersion", "{ver_dot}\0"
       VALUE "InternalName", "LittleChrome\0"
       VALUE "LegalCopyright", "LittleChrome\0"
       VALUE "OriginalFilename", "LittleChrome.exe\0"
       VALUE "ProductName", "LittleChrome\0"
-      VALUE "ProductVersion", "1.1.5.0\0"
+      VALUE "ProductVersion", "{ver_dot}\0"
     END
   END
   BLOCK "VarFileInfo"
@@ -57,7 +69,9 @@ BEGIN
   END
 END
 "#,
-        ico = ico_dst.to_string_lossy().replace('\\', "/")
+        ico = ico_dst.to_string_lossy().replace('\\', "/"),
+        ver_comma = ver_comma,
+        ver_dot = ver_dot
     );
     if std::fs::write(&rc_path, rc_content).is_err() {
         return;

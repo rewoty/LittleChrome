@@ -14,7 +14,6 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -55,9 +54,13 @@ data class TorStatus(
  */
 class TorEngine(
     context: Context,
+    private val customBridgesProvider: () -> Pair<Boolean, String> = { false to "" },
     private val onProxyStateChanged: (enabled: Boolean, port: Int) -> Unit = { _, _ -> },
 ) {
     private val appContext: Context = context.applicationContext
+
+    @Volatile
+    private var customBridgesOverride: Pair<Boolean, String>? = null
 
     private val nativeLibDir: File
         get() = File(appContext.applicationInfo.nativeLibraryDir)
@@ -91,6 +94,17 @@ class TorEngine(
     val status: StateFlow<TorStatus> = _status.asStateFlow()
 
     fun isAvailable(): Boolean = torBinary.isFile
+
+    fun setCustomBridges(enabled: Boolean, raw: String) {
+        customBridgesOverride = enabled to raw
+    }
+
+    fun restartIfActive() {
+        if (_status.value.isActive) {
+            stop()
+            ensureStarted()
+        }
+    }
 
     fun touchActivity() {
         lastActivityMs.set(System.currentTimeMillis())
@@ -220,8 +234,28 @@ class TorEngine(
         runCatching { torDataDir.mkdirs() }
 
         val hasLyrebird = lyrebirdBinary.isFile
+        if (!hasLyrebird) {
+            onProxyStateChanged(false, 0)
+            _status.value = TorStatus(
+                phase = TorPhase.ERROR,
+                bootstrapPct = 0,
+                port = 0,
+                transport = "",
+                available = false,
+                message = "Модуль мостов Tor (liblyrebird.so) не найден в этой сборке.",
+                isExternal = false,
+            )
+            return
+        }
+
+        val (useCustom, customRaw) = customBridgesOverride ?: customBridgesProvider()
+        val customBridges = if (useCustom) parseCustomBridges(customRaw) else emptyList()
         val savedTransport = loadSavedTransport()
-        val plan = buildTransportPlan(savedTransport, hasLyrebird)
+        val plan = buildTransportPlan(
+            savedTransport = savedTransport,
+            hasLyrebird = hasLyrebird,
+            hasCustomBridges = customBridges.isNotEmpty(),
+        )
 
         var lastFailureReason: String? = null
 
@@ -243,7 +277,7 @@ class TorEngine(
                 isExternal = false,
             )
 
-            when (val outcome = runSingleAttempt(gen, port, transport)) {
+            when (val outcome = runSingleAttempt(gen, port, transport, customBridges)) {
                 AttemptOutcome.Connected -> return
                 AttemptOutcome.Cancelled -> return
                 is AttemptOutcome.Failed -> {
@@ -291,8 +325,13 @@ class TorEngine(
         data class Failed(val reason: String) : AttemptOutcome()
     }
 
-    private fun runSingleAttempt(gen: Long, port: Int, transport: String): AttemptOutcome {
-        val cmd = buildTorCommand(port, transport)
+    private fun runSingleAttempt(
+        gen: Long,
+        port: Int,
+        transport: String,
+        customBridges: List<String>,
+    ): AttemptOutcome {
+        val cmd = buildTorCommand(port, transport, customBridges)
         val proc = try {
             ProcessBuilder(cmd).apply {
                 redirectErrorStream(true)
@@ -314,7 +353,6 @@ class TorEngine(
         }
 
         val currentPct = AtomicInteger(5)
-        val tlsBlocked = AtomicBoolean(false)
         val lastLogError = AtomicReference<String?>(null)
         val startedAtMs = System.currentTimeMillis()
         val lastProgressAtMs = AtomicLong(startedAtMs)
@@ -341,11 +379,6 @@ class TorEngine(
                                     isExternal = false,
                                 )
                             }
-                        }
-
-                        if (transport == TRANSPORT_DIRECT && isTlsOrDpiBlockLine(line)) {
-                            Log.w(TAG, "ISP TLS/DPI block detected on direct Tor: $line")
-                            tlsBlocked.set(true)
                         }
 
                         if (line.contains("[err]") || line.contains("[warn]")) {
@@ -399,17 +432,13 @@ class TorEngine(
             val stalledMs = now - lastProgressAtMs.get()
 
             when (transport) {
-                TRANSPORT_DIRECT -> {
-                    if (tlsBlocked.get()) {
-                        failureReason = "Обнаружена блокировка TLS — переход на obfs4"
+                TRANSPORT_CUSTOM -> {
+                    if (pct < 50 && elapsedMs >= CUSTOM_STALL_TIMEOUT_MS) {
+                        failureReason = "Свои мосты зависли на $pct% — переход на встроенные мосты"
                         break
                     }
-                    if (pct <= 15 && elapsedMs >= DIRECT_STALL_TIMEOUT_MS) {
-                        failureReason = "Прямое подключение зависло на $pct% — переход на obfs4"
-                        break
-                    }
-                    if (elapsedMs >= DIRECT_TOTAL_TIMEOUT_MS) {
-                        failureReason = "Прямое подключение не ответило за ${DIRECT_TOTAL_TIMEOUT_MS / 1000} с"
+                    if (elapsedMs >= CUSTOM_TOTAL_TIMEOUT_MS || stalledMs >= 28_000L) {
+                        failureReason = "Свои мосты не ответили"
                         break
                     }
                 }
@@ -477,7 +506,11 @@ class TorEngine(
         destroyProcessSync(proc)
     }
 
-    private fun buildTorCommand(port: Int, transport: String): List<String> {
+    private fun buildTorCommand(
+        port: Int,
+        transport: String,
+        customBridges: List<String> = emptyList(),
+    ): List<String> {
         val cmd = mutableListOf(
             torBinary.absolutePath,
             "--SocksPort", "127.0.0.1:$port",
@@ -494,8 +527,12 @@ class TorEngine(
             cmd += listOf("--GeoIPv6File", geoip6.absolutePath)
         }
 
-        if ((transport == TRANSPORT_OBFS4 || transport == TRANSPORT_SNOWFLAKE) && lyrebirdBinary.isFile) {
-            val bridges = loadBridges(transport)
+        if (lyrebirdBinary.isFile) {
+            val bridges = when (transport) {
+                TRANSPORT_CUSTOM -> customBridges
+                TRANSPORT_OBFS4, TRANSPORT_SNOWFLAKE -> loadBridges(transport)
+                else -> emptyList()
+            }
             if (bridges.isNotEmpty()) {
                 cmd += listOf("--UseBridges", "1")
                 cmd += listOf(
@@ -555,14 +592,15 @@ class TorEngine(
         val saved = runCatching {
             if (transportFile.isFile) transportFile.readText(Charsets.UTF_8).trim().lowercase() else ""
         }.getOrDefault("")
+        // Bridges-only mode: auto-migrate legacy "direct" (or empty/unknown) to obfs4
         return when (saved) {
-            TRANSPORT_OBFS4, TRANSPORT_SNOWFLAKE, TRANSPORT_DIRECT -> saved
-            else -> TRANSPORT_DIRECT
+            TRANSPORT_OBFS4, TRANSPORT_SNOWFLAKE -> saved
+            else -> TRANSPORT_OBFS4
         }
     }
 
     private fun saveWorkingTransport(transport: String) {
-        if (transport != TRANSPORT_DIRECT && transport != TRANSPORT_OBFS4 && transport != TRANSPORT_SNOWFLAKE) {
+        if (transport != TRANSPORT_OBFS4 && transport != TRANSPORT_SNOWFLAKE) {
             return
         }
         runCatching {
@@ -657,15 +695,15 @@ class TorEngine(
     companion object {
         private const val TAG = "LittleChromeTor"
 
-        const val TRANSPORT_DIRECT = "direct"
+        const val TRANSPORT_CUSTOM = "custom"
         const val TRANSPORT_OBFS4 = "obfs4"
         const val TRANSPORT_SNOWFLAKE = "snowflake"
         const val TRANSPORT_EXTERNAL = "external"
 
         private val PREFERRED_TOR_PORTS = intArrayOf(9150, 9050)
 
-        private const val DIRECT_STALL_TIMEOUT_MS = 9_000L
-        private const val DIRECT_TOTAL_TIMEOUT_MS = 25_000L
+        private const val CUSTOM_STALL_TIMEOUT_MS = 28_000L
+        private const val CUSTOM_TOTAL_TIMEOUT_MS = 48_000L
         private const val OBFS4_STALL_TIMEOUT_MS = 22_000L
         private const val OBFS4_TOTAL_TIMEOUT_MS = 40_000L
         private const val SNOWFLAKE_STALL_TIMEOUT_MS = 35_000L
@@ -688,22 +726,56 @@ class TorEngine(
         )
 
         fun transportLabel(transport: String): String = when (transport.lowercase()) {
-            TRANSPORT_DIRECT -> "Прямое"
+            TRANSPORT_CUSTOM -> "Свои мосты"
             TRANSPORT_OBFS4 -> "obfs4"
             TRANSPORT_SNOWFLAKE -> "Snowflake"
             TRANSPORT_EXTERNAL -> "Локальный SOCKS5"
             else -> "Авто"
         }
 
+        fun parseCustomBridges(raw: String): List<String> {
+            if (raw.isBlank()) return emptyList()
+            val out = LinkedHashSet<String>()
+            for (rawLine in raw.lineSequence()) {
+                var line = rawLine.trim()
+                if (line.isEmpty() || line.startsWith("#") || line.startsWith("//")) continue
+                if (line.startsWith("Bridge ", ignoreCase = true)) {
+                    line = line.substring("Bridge ".length).trim()
+                }
+                val parts = line.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                if (parts.size < 3) continue
+                val kind = parts[0].lowercase()
+                if (kind == TRANSPORT_OBFS4 || kind == TRANSPORT_SNOWFLAKE) {
+                    val normalized = buildString {
+                        append(kind)
+                        for (i in 1 until parts.size) {
+                            append(' ')
+                            append(parts[i])
+                        }
+                    }
+                    out.add(normalized)
+                }
+            }
+            return out.toList()
+        }
+
         internal fun formatConnectingMessage(transport: String, pct: Int): String =
             "Подключение к сети Tor (${transportLabel(transport)}): $pct%…"
 
-        internal fun buildTransportPlan(savedTransport: String, hasLyrebird: Boolean): List<String> {
-            if (!hasLyrebird) return listOf(TRANSPORT_DIRECT)
-            return when (savedTransport.lowercase()) {
-                TRANSPORT_OBFS4 -> listOf(TRANSPORT_OBFS4, TRANSPORT_SNOWFLAKE, TRANSPORT_DIRECT)
-                TRANSPORT_SNOWFLAKE -> listOf(TRANSPORT_SNOWFLAKE, TRANSPORT_OBFS4, TRANSPORT_DIRECT)
-                else -> listOf(TRANSPORT_DIRECT, TRANSPORT_OBFS4, TRANSPORT_SNOWFLAKE)
+        internal fun buildTransportPlan(
+            savedTransport: String,
+            hasLyrebird: Boolean,
+            hasCustomBridges: Boolean = false,
+        ): List<String> {
+            if (!hasLyrebird) return emptyList()
+            val basePlan = when (savedTransport.lowercase()) {
+                TRANSPORT_SNOWFLAKE -> listOf(TRANSPORT_SNOWFLAKE, TRANSPORT_OBFS4)
+                else -> listOf(TRANSPORT_OBFS4, TRANSPORT_SNOWFLAKE)
+            }
+            return if (hasCustomBridges) {
+                listOf(TRANSPORT_CUSTOM) + basePlan
+            } else {
+                basePlan
             }
         }
 

@@ -4,9 +4,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -16,20 +18,25 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -53,11 +60,14 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -73,6 +83,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,6 +102,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.littlechrome.browser.engine.BrowserSettingsState
 import com.littlechrome.browser.engine.LittleChromeNative
 import com.littlechrome.browser.engine.MemorySnapshot
@@ -98,6 +114,7 @@ import com.littlechrome.browser.engine.PendingLoginPrompt
 import com.littlechrome.browser.engine.TorEngine
 import com.littlechrome.browser.engine.TorPhase
 import com.littlechrome.browser.engine.TorStatus
+import com.littlechrome.browser.engine.UpdateUiState
 import com.littlechrome.browser.engine.UrlHelper
 import com.littlechrome.browser.ui.HomeScreen
 import com.littlechrome.browser.ui.LittleChromeIcons
@@ -149,6 +166,10 @@ class MainActivity : ComponentActivity() {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    if (app.tabManager.state.value.isFullscreen) {
+                        app.tabManager.exitFullscreen()
+                        return
+                    }
                     if (pendingTorNavState.value != null) {
                         cancelPendingTor()
                         return
@@ -169,6 +190,7 @@ class MainActivity : ComponentActivity() {
             val tabsState by app.tabManager.state.collectAsState()
             val vaultState by app.vaultManager.state.collectAsState()
             val torStatus by app.torEngine.status.collectAsState()
+            val updateState by app.appUpdater.state.collectAsState()
             val snackbarHostState = remember { SnackbarHostState() }
             val scope = rememberCoroutineScope()
 
@@ -260,6 +282,11 @@ class MainActivity : ComponentActivity() {
                 ) {
                     app.pushTranslatorConfig(next.autoTranslateEnabled, next.translateTargetLang)
                 }
+                if (next.torUseCustomBridges != prev.torUseCustomBridges ||
+                    next.torCustomBridges != prev.torCustomBridges
+                ) {
+                    app.torEngine.restartIfActive()
+                }
             }
 
             fun triggerMemoryClean(isAuto: Boolean) {
@@ -268,7 +295,7 @@ class MainActivity : ComponentActivity() {
                     isCleaningMemory = true
                     val result = app.memoryMonitor.cleanMemory(
                         application = app,
-                        runtime = app.geckoRuntime,
+                        runtime = app.geckoRuntimeOrNull,
                         hibernateBackgroundTabs = { app.tabManager.hibernateInactiveTabs() },
                         clearDiskCaches = !isAuto,
                     )
@@ -289,46 +316,88 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Live RAM badge poller + stateful Rust AndroidMemoryGovernor tick (every 3s on IO dispatcher)
+            // Immersive fullscreen video mode: hide status & navigation bars, keep screen on, extend into cutout
+            LaunchedEffect(tabsState.isFullscreen) {
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                if (tabsState.isFullscreen) {
+                    controller.systemBarsBehavior =
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    controller.hide(WindowInsetsCompat.Type.systemBars())
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val attrs = window.attributes
+                        attrs.layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                        window.attributes = attrs
+                    }
+                } else {
+                    controller.show(WindowInsetsCompat.Type.systemBars())
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val attrs = window.attributes
+                        attrs.layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+                        window.attributes = attrs
+                    }
+                }
+            }
+
+            // Asynchronous GitHub Releases self-update check (2.5s after launch, Dispatchers.IO, zero startup impact)
             LaunchedEffect(Unit) {
-                while (isActive) {
-                    val snap = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
-                    memorySnapshotFlow.value = snap
-                    if (!isCleaningMemory) {
-                        val activeTabs = app.tabManager.state.value.tabs.count { !it.isHibernated }
-                        val action = LittleChromeNative.governorTick(
-                            pssMb = snap.totalPssMb,
-                            privateDirtyMb = snap.privateDirtyMb,
-                            activeTabs = activeTabs,
-                        )
-                        val isPdfActive = app.tabManager.isActiveTabPdf()
-                        val isCriticalOom = snap.displayMb > 350
-                        if (isPdfActive && !isCriticalOom) {
-                            // Never fire TRIM_MEMORY_COMPLETE while viewing/zooming a PDF —
-                            // it evicts HiDPI PDF.js <canvas> tiles and causes reflow/scroll jumps.
-                            if ((action and LittleChromeNative.GOVERNOR_ACTION_DEEP_CLEAN) != 0) {
-                                if (activeTabs > 1) {
-                                    app.tabManager.hibernateInactiveTabs()
+                delay(2_500L)
+                app.appUpdater.checkForUpdates()
+            }
+
+            // Lifecycle-gated RAM badge poller + stateful Rust AndroidMemoryGovernor tick
+            // Stops completely when app is backgrounded; uses 10s interval on Home / hidden pill, 4s while browsing.
+            LaunchedEffect(Unit) {
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    while (isActive) {
+                        val snap = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
+                        memorySnapshotFlow.value = snap
+                        val curTabs = app.tabManager.state.value
+                        val onHome = curTabs.activeTab?.isHome != false
+                        if (!isCleaningMemory && app.isGeckoInitialized) {
+                            val activeTabs = curTabs.tabs.count { !it.isHibernated }
+                            val action = LittleChromeNative.governorTick(
+                                pssMb = snap.totalPssMb,
+                                privateDirtyMb = snap.privateDirtyMb,
+                                activeTabs = activeTabs,
+                            )
+                            val isPdfActive = app.tabManager.isActiveTabPdf()
+                            val isCriticalOom = snap.displayMb > 350
+                            if (isPdfActive && !isCriticalOom) {
+                                // Never fire TRIM_MEMORY_COMPLETE while viewing/zooming a PDF —
+                                // it evicts HiDPI PDF.js <canvas> tiles and causes reflow/scroll jumps.
+                                if ((action and LittleChromeNative.GOVERNOR_ACTION_DEEP_CLEAN) != 0) {
+                                    if (activeTabs > 1) {
+                                        app.tabManager.hibernateInactiveTabs()
+                                    }
+                                    withContext(Dispatchers.Default) {
+                                        LittleChromeNative.reclaimNativeHeap()
+                                    }
+                                } else if ((action and (LittleChromeNative.GOVERNOR_ACTION_HEAP_MINIMIZE or LittleChromeNative.GOVERNOR_ACTION_RECLAIM_HEAP)) != 0) {
+                                    withContext(Dispatchers.Default) {
+                                        LittleChromeNative.reclaimNativeHeap()
+                                    }
                                 }
+                            } else if ((action and LittleChromeNative.GOVERNOR_ACTION_DEEP_CLEAN) != 0) {
+                                triggerMemoryClean(isAuto = true)
+                            } else if ((action and LittleChromeNative.GOVERNOR_ACTION_HEAP_MINIMIZE) != 0) {
+                                app.memoryMonitor.softHeapMinimize(app)
+                            } else if ((action and LittleChromeNative.GOVERNOR_ACTION_RECLAIM_HEAP) != 0) {
                                 withContext(Dispatchers.Default) {
                                     LittleChromeNative.reclaimNativeHeap()
                                 }
-                            } else if ((action and (LittleChromeNative.GOVERNOR_ACTION_HEAP_MINIMIZE or LittleChromeNative.GOVERNOR_ACTION_RECLAIM_HEAP)) != 0) {
-                                withContext(Dispatchers.Default) {
-                                    LittleChromeNative.reclaimNativeHeap()
-                                }
-                            }
-                        } else if ((action and LittleChromeNative.GOVERNOR_ACTION_DEEP_CLEAN) != 0) {
-                            triggerMemoryClean(isAuto = true)
-                        } else if ((action and LittleChromeNative.GOVERNOR_ACTION_HEAP_MINIMIZE) != 0) {
-                            app.memoryMonitor.softHeapMinimize(app)
-                        } else if ((action and LittleChromeNative.GOVERNOR_ACTION_RECLAIM_HEAP) != 0) {
-                            withContext(Dispatchers.Default) {
-                                LittleChromeNative.reclaimNativeHeap()
                             }
                         }
+                        val pollIntervalMs = if (onHome || !app.settings.current.showMemoryPillInToolbar) {
+                            10_000L
+                        } else {
+                            4_000L
+                        }
+                        delay(pollIntervalMs)
                     }
-                    delay(3_000L)
                 }
             }
 
@@ -390,8 +459,9 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Auto-stop Tor after 10 minutes of inactivity when no Tor tab is active
-            LaunchedEffect(Unit) {
+            // Auto-stop Tor after 10 minutes of inactivity when no Tor tab is active (0 wakeups while Tor is IDLE)
+            LaunchedEffect(torStatus.isActive) {
+                if (!torStatus.isActive) return@LaunchedEffect
                 while (isActive) {
                     delay(30_000L)
                     val stopped = app.torEngine.checkIdleTimeout(
@@ -404,10 +474,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Background tab sleep timer matching Windows `littlechrome.memorySaver.idleMinutes`
-            LaunchedEffect(settings.autoHibernateBackgroundTabs, settings.tabSleepIdleMinutes) {
+            // Background tab soft-freeze timer (configurable in seconds, minutes, or hours)
+            LaunchedEffect(settings.autoHibernateBackgroundTabs, settings.tabSleepIdleSeconds) {
                 if (!settings.autoHibernateBackgroundTabs) return@LaunchedEffect
-                val sleepMs = settings.tabSleepIdleMinutes.coerceIn(1, 60) * 60_000L
+                val sleepMs = settings.tabSleepIdleSeconds.coerceIn(5, 86400) * 1_000L
                 while (isActive) {
                     delay(sleepMs)
                     app.tabManager.hibernateInactiveTabs()
@@ -542,15 +612,33 @@ class MainActivity : ComponentActivity() {
                             activeTab = tabsState.activeTab,
                             activeSession = tabsState.activeSession,
                             isFullscreen = tabsState.isFullscreen,
+                            isAtTop = tabsState.isAtTop,
+                            isPdfActive = app.tabManager.isActiveTabPdf(),
+                            isGeckoInitialized = app.isGeckoInitialized,
                             pendingPrompt = tabsState.pendingPrompt,
                             torStatus = torStatus,
                             pendingTorNav = pendingTorNavState.value,
+                            updateState = updateState,
                             memorySnapshotFlow = memorySnapshotFlow,
                             isCleaningMemory = isCleaningMemory,
                             snackbarHostState = snackbarHostState,
                             onNavigate = { input -> handleNavigate(input) },
                             onSelectPrivateSearch = { engine ->
                                 updateSettingsAndApply { it.copy(privateSearchEngine = engine) }
+                            },
+                            onClickUpdate = {
+                                scope.launch {
+                                    app.appUpdater.downloadAndInstall(this@MainActivity)
+                                }
+                            },
+                            onSaveTorBridges = { useCustom, raw ->
+                                updateSettingsAndApply {
+                                    it.copy(
+                                        torUseCustomBridges = useCustom,
+                                        torCustomBridges = raw.trim(),
+                                    )
+                                }
+                                app.torEngine.ensureStarted()
                             },
                             onDisconnectTor = { disconnectTor(showNotice = true) },
                             onCancelTor = { cancelPendingTor() },
@@ -562,6 +650,8 @@ class MainActivity : ComponentActivity() {
                             onBack = { app.tabManager.goBack() },
                             onForward = { app.tabManager.goForward() },
                             onReloadOrStop = { app.tabManager.reloadOrStop() },
+                            onPullToRefresh = { app.tabManager.reloadActiveTab() },
+                            onDismissPrompt = { app.tabManager.dismissPrompt() },
                             onToggleDesktop = { app.tabManager.toggleDesktopMode() },
                             onTranslateNow = {
                                 app.triggerTranslatePage(settings.translateTargetLang)
@@ -637,14 +727,20 @@ private fun BrowserMainScreen(
     activeTab: com.littlechrome.browser.engine.BrowserTab?,
     activeSession: GeckoSession?,
     isFullscreen: Boolean,
+    isAtTop: Boolean,
+    isPdfActive: Boolean,
+    isGeckoInitialized: Boolean,
     pendingPrompt: PendingLoginPrompt?,
     torStatus: TorStatus,
     pendingTorNav: PendingTorNavigation?,
+    updateState: UpdateUiState,
     memorySnapshotFlow: StateFlow<MemorySnapshot>,
     isCleaningMemory: Boolean,
     snackbarHostState: SnackbarHostState,
     onNavigate: (String) -> Unit,
     onSelectPrivateSearch: (String) -> Unit,
+    onClickUpdate: () -> Unit,
+    onSaveTorBridges: (useCustom: Boolean, raw: String) -> Unit,
     onDisconnectTor: () -> Unit,
     onCancelTor: () -> Unit,
     onRetryTor: () -> Unit,
@@ -652,6 +748,8 @@ private fun BrowserMainScreen(
     onBack: () -> Unit,
     onForward: () -> Unit,
     onReloadOrStop: () -> Unit,
+    onPullToRefresh: () -> Unit,
+    onDismissPrompt: () -> Unit,
     onToggleDesktop: () -> Unit,
     onTranslateNow: () -> Unit,
     onNewTab: (Boolean) -> Unit,
@@ -757,6 +855,7 @@ private fun BrowserMainScreen(
                                     .onFocusChanged { state ->
                                         isEditingUrl = state.isFocused
                                         if (state.isFocused) {
+                                            onDismissPrompt()
                                             urlInput = if (isHome) "" else currentUrl
                                         }
                                     },
@@ -965,50 +1064,104 @@ private fun BrowserMainScreen(
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 val showWeb = !isHome && activeSession != null
                 val coverArgb = colors.background.toArgb()
+                val spinnerColorArgb = colors.primary.toArgb()
+                val spinnerBgArgb = colors.surface.toArgb()
+                val canPullToRefresh = showWeb && isAtTop && !isFullscreen && !isPdfActive
+                val latestCanPullToRefresh by rememberUpdatedState(canPullToRefresh)
+                val latestOnPullToRefresh by rememberUpdatedState(onPullToRefresh)
+                var pullRefreshing by remember { mutableStateOf(false) }
 
-                AndroidView(
-                    factory = { ctx ->
-                        GeckoView(ctx).apply {
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                            )
-                            setDynamicToolbarMaxHeight(0)
-                            setVerticalClipping(0)
-                            coverUntilFirstPaint(coverArgb)
-                            visibility = View.INVISIBLE
-                        }
-                    },
-                    update = { view ->
-                        val targetVis = if (showWeb) View.VISIBLE else View.INVISIBLE
-                        if (view.visibility != targetVis) {
-                            view.visibility = targetVis
-                        }
-                        if (!showWeb) {
-                            if (view.session != null) {
-                                runCatching { view.releaseSession() }
+                LaunchedEffect(pullRefreshing) {
+                    if (pullRefreshing) {
+                        delay(2_500L)
+                        pullRefreshing = false
+                    }
+                }
+
+                LaunchedEffect(activeTab?.isLoading, activeTab?.progress) {
+                    if (pullRefreshing && (activeTab?.isLoading == false || (activeTab?.progress ?: 0) >= 40)) {
+                        pullRefreshing = false
+                    }
+                }
+
+                // Lazy-mount GeckoView only once a real web page is opened (or GeckoRuntime is initialized)
+                // so cold-start Home tab stays pure Jetpack Compose (~35-50 MB RAM).
+                if (showWeb || isGeckoInitialized) {
+                    AndroidView(
+                        factory = { ctx ->
+                            val geckoView = GeckoView(ctx).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                )
+                                setDynamicToolbarMaxHeight(0)
+                                setVerticalClipping(0)
+                                coverUntilFirstPaint(coverArgb)
+                                visibility = View.INVISIBLE
                             }
-                        } else if (activeSession != null && view.session !== activeSession) {
-                            val targetSession = activeSession
-                            view.post {
-                                if (!view.isAttachedToWindow || !targetSession.isOpen) return@post
-                                if (view.session !== targetSession) {
-                                    runCatching {
-                                        if (view.session != null) {
-                                            view.releaseSession()
+                            SwipeRefreshLayout(ctx).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                )
+                                tag = geckoView
+                                setColorSchemeColors(spinnerColorArgb)
+                                setProgressBackgroundColorSchemeColor(spinnerBgArgb)
+                                setOnChildScrollUpCallback { _, _ -> !latestCanPullToRefresh }
+                                setOnRefreshListener {
+                                    pullRefreshing = true
+                                    latestOnPullToRefresh()
+                                }
+                                addView(
+                                    geckoView,
+                                    ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ),
+                                )
+                            }
+                        },
+                        update = { swipe ->
+                            val view = swipe.tag as? GeckoView ?: return@AndroidView
+                            val targetVis = if (showWeb) View.VISIBLE else View.INVISIBLE
+                            if (view.visibility != targetVis) {
+                                view.visibility = targetVis
+                            }
+                            if (swipe.visibility != targetVis) {
+                                swipe.visibility = targetVis
+                            }
+                            swipe.isEnabled = latestCanPullToRefresh
+                            if (swipe.isRefreshing != pullRefreshing) {
+                                swipe.isRefreshing = pullRefreshing
+                            }
+                            if (!showWeb) {
+                                if (view.session != null) {
+                                    runCatching { view.releaseSession() }
+                                }
+                            } else if (activeSession != null && view.session !== activeSession) {
+                                val targetSession = activeSession
+                                view.post {
+                                    if (!view.isAttachedToWindow || !targetSession.isOpen) return@post
+                                    if (view.session !== targetSession) {
+                                        runCatching {
+                                            if (view.session != null) {
+                                                view.releaseSession()
+                                            }
+                                            view.coverUntilFirstPaint(coverArgb)
+                                            view.setSession(targetSession)
                                         }
-                                        view.coverUntilFirstPaint(coverArgb)
-                                        view.setSession(targetSession)
                                     }
                                 }
                             }
-                        }
-                    },
-                    onRelease = { view ->
-                        runCatching { view.releaseSession() }
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
+                        },
+                        onRelease = { swipe ->
+                            (swipe.tag as? GeckoView)?.let { view ->
+                                runCatching { view.releaseSession() }
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
 
                 if (!showWeb) {
                     HomeScreen(
@@ -1017,6 +1170,8 @@ private fun BrowserMainScreen(
                         isPrivate = activeTab?.isPrivate == true,
                         onSelectPrivateSearch = onSelectPrivateSearch,
                         onSearchSubmit = onNavigate,
+                        updateState = updateState,
+                        onClickUpdate = onClickUpdate,
                     )
                 }
 
@@ -1035,11 +1190,12 @@ private fun BrowserMainScreen(
                 }
 
                 if (pendingPrompt != null) {
-                    LoginPromptBanner(
+                    LoginPromptBar(
                         prompt = pendingPrompt,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
-                            .padding(12.dp),
+                            .fillMaxWidth()
+                            .zIndex(4f),
                     )
                 }
 
@@ -1047,6 +1203,9 @@ private fun BrowserMainScreen(
                     TorConnectingOverlay(
                         torStatus = torStatus,
                         queryDisplay = pendingTorNav.queryDisplay,
+                        useCustomBridges = settings.torUseCustomBridges,
+                        customBridges = settings.torCustomBridges,
+                        onSaveCustomBridges = onSaveTorBridges,
                         onCancel = onCancelTor,
                         onRetry = onRetryTor,
                         modifier = Modifier
@@ -1118,6 +1277,9 @@ private fun ToolbarTorPill(
 private fun TorConnectingOverlay(
     torStatus: TorStatus,
     queryDisplay: String,
+    useCustomBridges: Boolean,
+    customBridges: String,
+    onSaveCustomBridges: (useCustom: Boolean, raw: String) -> Unit,
     onCancel: () -> Unit,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1126,6 +1288,8 @@ private fun TorConnectingOverlay(
     val torPurple = Color(0xFF7D4698)
     val torAccent = Color(0xFFB37CE8)
     val isError = torStatus.phase == TorPhase.ERROR
+    var customMode by remember(useCustomBridges) { mutableStateOf(useCustomBridges) }
+    var bridgesDraft by remember(customBridges) { mutableStateOf(customBridges) }
 
     Box(
         modifier = modifier
@@ -1142,8 +1306,10 @@ private fun TorConnectingOverlay(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(
-                modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1205,6 +1371,64 @@ private fun TorConnectingOverlay(
                         color = colors.error,
                         fontSize = 13.sp,
                     )
+                    Text(
+                        text = "Получить свежие мосты (obfs4 / snowflake) можно в Telegram-боте @GetBridgesBot",
+                        color = colors.primary,
+                        fontSize = 12.sp,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = !customMode,
+                            onClick = { customMode = false },
+                            label = { Text("Авто (obfs4 / Snowflake)") },
+                        )
+                        FilterChip(
+                            selected = customMode,
+                            onClick = { customMode = true },
+                            label = { Text("Свои мосты") },
+                        )
+                    }
+                    if (customMode) {
+                        OutlinedTextField(
+                            value = bridgesDraft,
+                            onValueChange = { bridgesDraft = it },
+                            placeholder = { Text("obfs4 IP:PORT FINGERPRINT cert=... iat-mode=0", fontSize = 12.sp) },
+                            minLines = 2,
+                            maxLines = 4,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = {
+                                    onSaveCustomBridges(true, bridgesDraft.trim())
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = torPurple,
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Сохранить мосты")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    bridgesDraft = ""
+                                    customMode = false
+                                    onSaveCustomBridges(false, "")
+                                },
+                            ) {
+                                Text("Сбросить")
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.End,
@@ -1214,7 +1438,13 @@ private fun TorConnectingOverlay(
                         }
                         Spacer(Modifier.width(8.dp))
                         Button(
-                            onClick = onRetry,
+                            onClick = {
+                                if (!customMode && useCustomBridges) {
+                                    onSaveCustomBridges(false, customBridges)
+                                } else {
+                                    onRetry()
+                                }
+                            },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = torPurple,
                                 contentColor = Color.White,
@@ -1313,73 +1543,131 @@ private fun CleanMemoryMenuLabel(
     )
 }
 
+/**
+ * Slim single-row keyboard-accessory bar docked right above the IME so autofill suggestions
+ * and save prompts NEVER cover Google's "Next" button or form inputs.
+ */
 @Composable
-private fun LoginPromptBanner(
+private fun LoginPromptBar(
     prompt: PendingLoginPrompt,
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
-        shape = RoundedCornerShape(16.dp),
         color = colors.surface,
-        tonalElevation = 6.dp,
+        tonalElevation = 4.dp,
         shadowElevation = 6.dp,
+        border = BorderStroke(0.5.dp, colors.outline.copy(alpha = 0.45f)),
         modifier = modifier.fillMaxWidth(),
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            when (prompt) {
-                is PendingLoginPrompt.Save -> {
-                    val entry = prompt.option.value
-                    Text(
-                        text = "Сохранить пароль в LittleChrome?",
-                        color = colors.onSurface,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp,
-                    )
-                    Text(
-                        text = "${entry.username} · ${UrlHelper.extractHost(entry.origin)}",
-                        color = colors.onSurfaceVariant,
-                        fontSize = 12.sp,
-                    )
-                    Spacer(Modifier.height(8.dp))
+        when (prompt) {
+            is PendingLoginPrompt.Select -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 46.dp)
+                        .padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        TextButton(onClick = prompt.onDismiss) { Text("Не сейчас") }
-                        Spacer(Modifier.width(8.dp))
-                        Button(onClick = prompt.onConfirm) { Text("Сохранить") }
-                    }
-                }
-
-                is PendingLoginPrompt.Select -> {
-                    Text(
-                        text = "Автозаполнение LittleChrome",
-                        color = colors.onSurface,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    for (opt in prompt.options.take(3)) {
-                        val entry = opt.value
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { prompt.onConfirm(opt) }
-                                .padding(vertical = 8.dp, horizontal = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(LittleChromeIcons.Key, contentDescription = null, tint = colors.primary, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(10.dp))
-                            Column {
-                                Text(entry.username.ifEmpty { "(без логина)" }, color = colors.onSurface, fontSize = 14.sp)
-                                Text(UrlHelper.extractHost(entry.origin), color = colors.onSurfaceVariant, fontSize = 12.sp)
+                        for (opt in prompt.options.take(6)) {
+                            val entry = opt.value
+                            val label = entry.username.ifEmpty {
+                                UrlHelper.extractHost(entry.origin).ifEmpty { "(логин)" }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .height(34.dp)
+                                    .clip(RoundedCornerShape(17.dp))
+                                    .background(colors.surfaceVariant)
+                                    .border(1.dp, colors.outline.copy(alpha = 0.5f), RoundedCornerShape(17.dp))
+                                    .clickable { prompt.onConfirm(opt) }
+                                    .padding(horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = LittleChromeIcons.Key,
+                                    contentDescription = null,
+                                    tint = colors.primary,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = label,
+                                    color = colors.onSurface,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        TextButton(onClick = prompt.onDismiss) { Text("Отмена") }
+                    IconButton(
+                        onClick = prompt.onDismiss,
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Закрыть",
+                            tint = colors.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+
+            is PendingLoginPrompt.Save -> {
+                val entry = prompt.option.value
+                val subtitle = entry.username.ifEmpty { UrlHelper.extractHost(entry.origin) }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .padding(start = 12.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = LittleChromeIcons.Key,
+                        contentDescription = null,
+                        tint = colors.primary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (subtitle.isNotEmpty()) "Сохранить: $subtitle" else "Сохранить пароль?",
+                        color = colors.onSurface,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = prompt.onConfirm,
+                        shape = RoundedCornerShape(16.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp),
+                    ) {
+                        Text("Сохранить", fontSize = 12.sp)
+                    }
+                    IconButton(
+                        onClick = prompt.onDismiss,
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Не сейчас",
+                            tint = colors.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
             }

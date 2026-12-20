@@ -13,6 +13,7 @@
   let dropdownShadow = null;
   let bubbleHost = null;
   let lastFilledPair = null;
+  let hasPasswordField = Boolean(document.querySelector('input[type="password"]'));
 
   // ==================== СОВМЕСТИМОЕ ЗАПОЛНЕНИЕ (React / Vue / Angular) ====================
   function setInputValue(input, value) {
@@ -30,6 +31,14 @@
     input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
   }
 
+  function getDeepActiveElement(root = document) {
+    let active = root ? root.activeElement : null;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+      active = active.shadowRoot.activeElement;
+    }
+    return active;
+  }
+
   function isVisible(el) {
     if (!el || el.disabled || el.readOnly) return false;
     const style = window.getComputedStyle(el);
@@ -37,17 +46,80 @@
       return false;
     }
     const rect = el.getBoundingClientRect();
-    return rect.width > 10 && rect.height > 10;
+    return rect.width >= 10 && rect.height >= 10;
+  }
+
+  const NON_AUTH_INPUT_RE =
+    /(?:^|[^a-zа-яё0-9])(?:search|query|subscribe|newsletter|comment|reply|coupon|promo|feedback|message|subject)(?:$|[^a-zа-яё0-9])|(?:поиск|подпис|комментар|отзыв|промокод)/i;
+  const AUTH_CONTEXT_RE =
+    /(auth|login|log-in|log_in|signin|sign-in|sign_in|account|accounts|passport|sso|oauth|session|id\.|вход|авториз)/i;
+  const USERNAME_HINT_RE =
+    /(user|login|email|mail|phone|account|identifier|логин|почт|телефон|аккаунт)/i;
+  const IGNORED_CAPTURE_BTN_RE =
+    /(?:^|[^a-zа-яё0-9])(?:show|hide|eye|toggle|reveal|cancel|back|close)(?:$|[^a-zа-яё0-9])|(?:показ|скрыт|назад|отмен)/i;
+
+  function splitCamelCase(str) {
+    return String(str || "").replace(/([a-z])([A-Z])/g, "$1 $2");
+  }
+
+  function isIgnoredCaptureButton(btn) {
+    if (!btn) return true;
+    const rawMeta = [
+      btn.getAttribute && btn.getAttribute("aria-label"),
+      btn.getAttribute && btn.getAttribute("title"),
+      typeof btn.className === "string" ? btn.className : "",
+      btn.id || "",
+      btn.name || "",
+      (btn.textContent || "").trim().slice(0, 60),
+    ]
+      .filter(Boolean)
+      .join(" ");
+    return IGNORED_CAPTURE_BTN_RE.test(splitCamelCase(rawMeta));
   }
 
   function isUsernameInput(el) {
     if (!el || el.tagName !== "INPUT") return false;
     const type = (el.type || "text").toLowerCase();
     if (!["text", "email", "tel", "username"].includes(type)) return false;
+
     const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
-    if (ac.includes("username") || ac === "email") return true;
-    const hint = `${el.name || ""} ${el.id || ""} ${el.placeholder || ""} ${el.getAttribute("aria-label") || ""}`.toLowerCase();
-    return /(user|login|email|mail|phone|account|логин|почт|телефон|аккаунт)/i.test(hint);
+    const hasStrongAuthAc = /\b(username|webauthn)\b/i.test(ac);
+    const hasEmailAc = /\bemail\b/i.test(ac);
+    const hasAuthAc = hasStrongAuthAc || hasEmailAc;
+
+    const idLow = (el.id || "").toLowerCase();
+    const nameLow = (el.name || "").toLowerCase();
+    const isKnownAuthId =
+      idLow === "identifierid" ||
+      nameLow === "identifier" ||
+      idLow === "login_field" ||
+      nameLow === "loginfmt";
+
+    const form = el.form || (el.closest ? el.closest("form") : null);
+    const formHasPw = Boolean(form && form.querySelector('input[type="password"]'));
+    const formMeta = form
+      ? splitCamelCase(`${form.id || ""} ${form.name || ""} ${form.action || ""} ${typeof form.className === "string" ? form.className : ""}`).toLowerCase()
+      : "";
+    const urlMeta = `${window.location.hostname || ""} ${window.location.pathname || ""}`.toLowerCase();
+    const hasAuthUrlOrForm = AUTH_CONTEXT_RE.test(urlMeta) || AUTH_CONTEXT_RE.test(formMeta);
+
+    const hint = splitCamelCase(
+      `${nameLow} ${idLow} ${el.placeholder || ""} ${el.getAttribute("aria-label") || ""}`
+    ).toLowerCase();
+    const looksLikeUsernameHint = USERNAME_HINT_RE.test(hint);
+
+    // Отсекаем рассылки, поиск, комментарии и промо-поля вне явного контекста входа
+    if (!formHasPw && !hasStrongAuthAc && !isKnownAuthId) {
+      if (NON_AUTH_INPUT_RE.test(hint) || NON_AUTH_INPUT_RE.test(formMeta)) {
+        return false;
+      }
+    }
+
+    if (isKnownAuthId || hasStrongAuthAc) return true;
+    if (formHasPw && (looksLikeUsernameHint || type === "email" || hasAuthAc)) return true;
+    if (hasAuthUrlOrForm && (looksLikeUsernameHint || type === "email" || hasAuthAc)) return true;
+    if (hasEmailAc && !NON_AUTH_INPUT_RE.test(hint) && !NON_AUTH_INPUT_RE.test(formMeta)) return true;
+    return false;
   }
 
   function isPasswordInput(el) {
@@ -449,13 +521,66 @@
   }
 
   let dropdownPositionListenersBound = false;
+  let dropdownSettleRaf = null;
+  let dropdownResizeObserver = null;
+  let blurCloseTimer = null;
+  let pointerDownInDropdown = false;
   const onDropdownReposition = () => positionDropdown(activeInput);
+  const onGlobalPointerRelease = () => {
+    pointerDownInDropdown = false;
+  };
+
+  function stopDropdownSettleTracker() {
+    if (dropdownSettleRaf !== null) {
+      window.cancelAnimationFrame(dropdownSettleRaf);
+      dropdownSettleRaf = null;
+    }
+  }
+
+  function startDropdownSettleTracker(input) {
+    stopDropdownSettleTracker();
+    let remainingFrames = 8;
+    const tick = () => {
+      dropdownSettleRaf = null;
+      if (!dropdownHost || activeInput !== input) return;
+      positionDropdown(input);
+      if (remainingFrames > 0 && dropdownHost && activeInput === input) {
+        remainingFrames--;
+        dropdownSettleRaf = window.requestAnimationFrame(tick);
+      }
+    };
+    dropdownSettleRaf = window.requestAnimationFrame(tick);
+  }
+
+  function attachDropdownResizeObserver(input) {
+    if (dropdownResizeObserver) {
+      try { dropdownResizeObserver.disconnect(); } catch {}
+      dropdownResizeObserver = null;
+    }
+    if (typeof ResizeObserver !== "function" || !input) return;
+    try {
+      dropdownResizeObserver = new ResizeObserver(() => {
+        if (dropdownHost && activeInput === input) {
+          positionDropdown(input);
+        }
+      });
+      dropdownResizeObserver.observe(input);
+    } catch {
+      dropdownResizeObserver = null;
+    }
+  }
 
   function bindDropdownPositionListeners() {
     if (dropdownPositionListenersBound) return;
     dropdownPositionListenersBound = true;
     window.addEventListener("scroll", onDropdownReposition, true);
     window.addEventListener("resize", onDropdownReposition);
+    window.addEventListener("pointerup", onGlobalPointerRelease, true);
+    window.addEventListener("mouseup", onGlobalPointerRelease, true);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", onDropdownReposition);
+      window.visualViewport.addEventListener("scroll", onDropdownReposition);
+    }
   }
 
   function unbindDropdownPositionListeners() {
@@ -463,10 +588,26 @@
     dropdownPositionListenersBound = false;
     window.removeEventListener("scroll", onDropdownReposition, true);
     window.removeEventListener("resize", onDropdownReposition);
+    window.removeEventListener("pointerup", onGlobalPointerRelease, true);
+    window.removeEventListener("mouseup", onGlobalPointerRelease, true);
+    if (window.visualViewport) {
+      window.visualViewport.removeEventListener("resize", onDropdownReposition);
+      window.visualViewport.removeEventListener("scroll", onDropdownReposition);
+    }
   }
 
   // ==================== DROPDOWN АВТОЗАПОЛНЕНИЯ (CHROME STYLE, CLOSED SHADOW DOM) ====================
-  function hideDropdown() {
+  function closeDropdown() {
+    if (blurCloseTimer !== null) {
+      window.clearTimeout(blurCloseTimer);
+      blurCloseTimer = null;
+    }
+    pointerDownInDropdown = false;
+    stopDropdownSettleTracker();
+    if (dropdownResizeObserver) {
+      try { dropdownResizeObserver.disconnect(); } catch {}
+      dropdownResizeObserver = null;
+    }
     unbindDropdownPositionListeners();
     if (dropdownHost) {
       const host = dropdownHost;
@@ -479,11 +620,29 @@
     }
     syncOverlayGuards();
   }
+  const hideDropdown = closeDropdown;
 
   function positionDropdown(input) {
     if (!dropdownHost || !input) return;
     if (!input.isConnected || !isVisible(input)) {
-      hideDropdown();
+      closeDropdown();
+      return;
+    }
+
+    const vv = window.visualViewport;
+    const vpLeft = vv ? vv.offsetLeft : 0;
+    const vpTop = vv ? vv.offsetTop : 0;
+    const vw = vv ? vv.width : (window.innerWidth || document.documentElement.clientWidth || 0);
+    const vh = vv ? vv.height : (window.innerHeight || document.documentElement.clientHeight || 0);
+
+    const rect = input.getBoundingClientRect();
+    if (
+      rect.width < 10 ||
+      rect.height < 10 ||
+      (vh > 0 && (rect.bottom <= vpTop || rect.top >= vpTop + vh)) ||
+      (vw > 0 && (rect.right <= vpLeft || rect.left >= vpLeft + vw))
+    ) {
+      closeDropdown();
       return;
     }
 
@@ -493,10 +652,6 @@
     } else if (typeof dropdownHost.showPopover === "function" && !isPopoverOpen(dropdownHost)) {
       promoteToTopLayer(dropdownHost);
     }
-
-    const rect = input.getBoundingClientRect();
-    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
-    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
 
     const baseWidth = Math.max(270, Math.min(380, rect.width));
     const width = vw > 0 ? Math.min(Math.max(200, vw - 16), baseWidth) : baseWidth;
@@ -508,12 +663,13 @@
     const measuredH = dropdownHost.getBoundingClientRect().height;
     const menuH = measuredH > 0 ? measuredH : 220;
 
-    const maxLeft = Math.max(8, vw - width - 8);
-    const left = Math.max(8, Math.min(maxLeft, rect.left));
+    const minLeft = vpLeft + 8;
+    const maxLeft = Math.max(minLeft, vpLeft + vw - width - 8);
+    const left = Math.max(minLeft, Math.min(maxLeft, rect.left));
 
     let top = rect.bottom + 4;
-    if (vh > 0 && rect.bottom + 4 + menuH > vh && rect.top > menuH + 8) {
-      top = Math.max(8, rect.top - menuH - 4);
+    if (vh > 0 && rect.bottom + 4 + menuH > vpTop + vh && rect.top - vpTop > menuH + 8) {
+      top = Math.max(vpTop + 8, rect.top - menuH - 4);
     }
 
     runInternalOverlayUpdate(() => {
@@ -522,13 +678,20 @@
     });
   }
 
-  function showDropdown(input, { unlocked, items, isNewPw }) {
-    hideDropdown();
+  function showDropdown(input, { unlocked, items, isNewPw, hasDomainHint = false }) {
     if (!unlocked && !isNewPw) {
-      // Показываем компактную подсказку разблокировки только в полях пароля/логина
-      if (!isPasswordInput(input) && !isUsernameInput(input)) return;
+      // При заблокированном Vault не спамим подсказкой на обычных полях:
+      // показываем ТОЛЬКО на поле пароля или на подтверждённом поле логина для известного домена.
+      if (!isPasswordInput(input) && !(hasDomainHint && isUsernameInput(input))) {
+        closeDropdown();
+        return;
+      }
     }
-    if (unlocked && items.length === 0 && !isNewPw) return;
+    if (unlocked && items.length === 0 && !isNewPw) {
+      closeDropdown();
+      return;
+    }
+    closeDropdown();
 
     activeInput = input;
     dropdownHost = createOverlayHost();
@@ -608,14 +771,23 @@
     const box = document.createElement("div");
     box.className = "box";
     box.addEventListener("mousedown", (e) => {
+      pointerDownInDropdown = true;
       e.preventDefault();
       e.stopPropagation();
     });
-    for (const evtName of ["pointerdown", "mouseup", "pointerup", "click"]) {
+    box.addEventListener("pointerdown", (e) => {
+      pointerDownInDropdown = true;
+      e.stopPropagation();
+    });
+    for (const evtName of ["mouseup", "pointerup", "pointercancel"]) {
       box.addEventListener(evtName, (e) => {
+        pointerDownInDropdown = false;
         e.stopPropagation();
       });
     }
+    box.addEventListener("click", (e) => {
+      e.stopPropagation();
+    });
 
     if (!unlocked) {
       const row = document.createElement("div");
@@ -692,7 +864,10 @@
     dropdownShadow.append(style, box);
     mountAndPromoteOverlay(dropdownHost, input, true);
     positionDropdown(input);
+    if (!dropdownHost) return;
     bindDropdownPositionListeners();
+    attachDropdownResizeObserver(input);
+    startDropdownSettleTracker(input);
     syncOverlayGuards();
   }
 
@@ -903,7 +1078,20 @@
     const el = ev.target;
     if (isOwnOverlayNode(el)) return;
     if (!el || el.tagName !== "INPUT" || !isVisible(el)) return;
-    if (!isPasswordInput(el) && !isUsernameInput(el)) return;
+    const isPw = isPasswordInput(el);
+    if (isPw) hasPasswordField = true;
+    if (!isPw && !isUsernameInput(el)) return;
+
+    if (blurCloseTimer !== null) {
+      window.clearTimeout(blurCloseTimer);
+      blurCloseTimer = null;
+    }
+
+    // Не пересоздаём и не дёргаем popover повторно, если dropdown уже открыт для этого же поля
+    if (dropdownHost && activeInput === el && isPopoverOpen(dropdownHost)) {
+      positionDropdown(el);
+      return;
+    }
 
     try {
       const res = await browser.runtime.sendMessage({
@@ -911,11 +1099,16 @@
         url: window.location.href,
       });
       if (!res || res.isVaultPage) return;
-      if (!el.isConnected || !isVisible(el)) return;
+      if (!el.isConnected || !isVisible(el) || getDeepActiveElement() !== el) return;
+      if (dropdownHost && activeInput === el && isPopoverOpen(dropdownHost)) {
+        positionDropdown(el);
+        return;
+      }
       showDropdown(el, {
         unlocked: res.unlocked,
         items: res.items || [],
         isNewPw: isNewPasswordInput(el),
+        hasDomainHint: Boolean(res.hasDomainHint),
       });
     } catch {
       // background unavailable
@@ -969,6 +1162,32 @@
   document.addEventListener("focusin", handleInputFocus, true);
 
   document.addEventListener(
+    "focusout",
+    (ev) => {
+      if (!dropdownHost || !activeInput) return;
+      if (ev.target !== activeInput) return;
+      const prevInput = activeInput;
+      if (blurCloseTimer !== null) {
+        window.clearTimeout(blurCloseTimer);
+      }
+      blurCloseTimer = window.setTimeout(() => {
+        blurCloseTimer = null;
+        if (!dropdownHost || activeInput !== prevInput) return;
+        if (pointerDownInDropdown) return;
+        const deepActive = getDeepActiveElement();
+        if (deepActive !== prevInput && deepActive !== dropdownHost) {
+          closeDropdown();
+        }
+      }, 120);
+    },
+    true
+  );
+
+  window.addEventListener("blur", () => {
+    if (dropdownHost) closeDropdown();
+  });
+
+  document.addEventListener(
     "change",
     (ev) => {
       const el = ev.target;
@@ -1001,17 +1220,22 @@
       const btn = ev.target && ev.target.closest
         ? ev.target.closest('button, input[type="submit"], [role="button"]')
         : null;
-      if (btn) {
-        const scope = btn.form || btn.closest("form") || document;
-        if (scope.querySelector('input[type="password"]')) {
-          tryCaptureFromScope(scope);
+      if (btn && !isIgnoredCaptureButton(btn)) {
+        const form = btn.form || (btn.closest ? btn.closest("form") : null);
+        if (form) {
+          if (form.querySelector('input[type="password"]')) {
+            hasPasswordField = true;
+            tryCaptureFromScope(form);
+          }
+        } else if (hasPasswordField && document.querySelector('input[type="password"]')) {
+          tryCaptureFromScope(document);
         }
       }
       if (dropdownHost) {
         if (ev.target === activeInput) {
-          reconcileActiveOverlays(true);
+          reconcileActiveOverlays(false);
         } else {
-          hideDropdown();
+          closeDropdown();
         }
       }
     },
@@ -1032,6 +1256,7 @@
     }
     if (msg.type === "FILL_CREDENTIALS" && msg.item) {
       const pw = Array.from(document.querySelectorAll('input[type="password"]')).find(isVisible);
+      if (pw) hasPasswordField = true;
       const user = Array.from(document.querySelectorAll("input")).find(
         (i) => isVisible(i) && isUsernameInput(i)
       );
