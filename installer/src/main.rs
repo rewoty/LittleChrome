@@ -488,11 +488,50 @@ fn compare_gecko_versions(a: &GeckoVersionInfo, b: &GeckoVersionInfo) -> Orderin
     }
 }
 
+fn is_dev_or_beta_runtime(runtime_dir: &Path) -> bool {
+    let Ok(ini) = fs::read_to_string(runtime_dir.join("application.ini")) else {
+        return false;
+    };
+    let mut in_app = false;
+    for raw in ini.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_app = line.eq_ignore_ascii_case("[App]");
+            continue;
+        }
+        if !in_app {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().to_ascii_lowercase();
+            if key.eq_ignore_ascii_case("SourceRepository")
+                && (val.contains("aurora") || val.contains("beta") || val.contains("central"))
+            {
+                return true;
+            }
+            if key.eq_ignore_ascii_case("RemotingName")
+                && (val.contains("dev-edition") || val.contains("nightly") || val.contains("aurora"))
+            {
+                return true;
+            }
+            if key.eq_ignore_ascii_case("Version") && (val.contains('b') || val.contains('a')) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn should_preserve_installed_gecko(runtime_src: &Path, runtime_dst: &Path) -> bool {
     if !runtime_dst.join("firefox.exe").is_file()
         || !runtime_dst.join("omni.ja").is_file()
         || !runtime_dst.join("application.ini").is_file()
     {
+        return false;
+    }
+    // Никогда не сохраняем старую ветку Firefox Developer Edition / Beta поверх чистого Release-движка!
+    if is_dev_or_beta_runtime(runtime_dst) && !is_dev_or_beta_runtime(runtime_src) {
         return false;
     }
     let Some(installed) = read_runtime_version(runtime_dst) else {
@@ -540,11 +579,15 @@ fn install_or_update_files(
     copy_file_with_retry(&launcher_src, &install_dir.join("LittleChrome.exe"))?;
     copy_file_with_retry(&vault_src, &install_dir.join("bin").join("vault-server.exe"))?;
 
-    // 2. Ресурсы, шаблоны профиля и расширение (обновляются атомарно, НЕ затрагивая UserData!)
+    // 2. Ресурсы, шаблоны профиля и расширение (обновляются чисто, НЕ затрагивая UserData!)
     for dir_name in ["assets", "firefox-profile", "extension"] {
         let src_dir = source_root.join(dir_name);
         if src_dir.is_dir() {
-            copy_dir_recursive(&src_dir, &install_dir.join(dir_name))?;
+            let dst_dir = install_dir.join(dir_name);
+            if dir_name == "extension" && dst_dir.is_dir() {
+                let _ = fs::remove_dir_all(&dst_dir);
+            }
+            copy_dir_recursive(&src_dir, &dst_dir)?;
         }
     }
     if source_root.join("README.md").is_file() {
@@ -1136,5 +1179,44 @@ mod tests {
         assert!(!f3.silent);
         assert!(!f3.relaunch);
         assert!(f3.uninstall);
+    }
+
+    #[test]
+    fn test_update_replaces_developer_edition_even_if_higher_beta_version() {
+        let tmp = std::env::temp_dir().join(format!("lc_replace_deved_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let src = tmp.join("src");
+        let dst = tmp.join("install");
+        let ud = tmp.join("userdata");
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::create_dir_all(src.join("runtime")).unwrap();
+        fs::create_dir_all(dst.join("runtime")).unwrap();
+        fs::write(src.join("LittleChrome.exe"), b"lc").unwrap();
+        fs::write(src.join("bin/vault-server.exe"), b"vs").unwrap();
+        fs::write(src.join("runtime/firefox.exe"), b"release-162").unwrap();
+        fs::write(src.join("runtime/omni.ja"), b"release-omni").unwrap();
+        fs::write(
+            src.join("runtime/application.ini"),
+            "[App]\nName=Firefox\nRemotingName=firefox\nVersion=162.0.1\nBuildID=20261214154921\nSourceRepository=https://hg.mozilla.org/releases/mozilla-release\n",
+        )
+        .unwrap();
+
+        // Previously installed runtime is Firefox Developer Edition 163.0b4
+        fs::write(dst.join("LittleChrome.exe"), b"old-lc").unwrap();
+        fs::write(dst.join("runtime/firefox.exe"), b"deved-163b4").unwrap();
+        fs::write(dst.join("runtime/omni.ja"), b"deved-omni").unwrap();
+        fs::write(
+            dst.join("runtime/application.ini"),
+            "[App]\nName=Firefox\nRemotingName=firefox-dev-edition\nVersion=163.0b4\nBuildID=20261215000000\nSourceRepository=https://hg.mozilla.org/releases/mozilla-beta\n",
+        )
+        .unwrap();
+
+        let self_exe = tmp.join("setup.exe");
+        fs::write(&self_exe, b"setup").unwrap();
+        install_or_update_files(&src, &dst, &ud, &self_exe).unwrap();
+
+        assert_eq!(fs::read(dst.join("runtime/firefox.exe")).unwrap(), b"release-162");
+        assert_eq!(fs::read(dst.join("runtime/omni.ja")).unwrap(), b"release-omni");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -760,8 +760,8 @@ mod tests {
             "youtube.com"
         );
         assert_eq!(
-            normalize_site_host("http://open.spotify.com:443/playlist/1"),
-            "open.spotify.com"
+            normalize_site_host("http://music.example.com:443/playlist/1"),
+            "music.example.com"
         );
         assert_eq!(normalize_site_host("www.GitHub.com/user"), "github.com");
         assert_eq!(normalize_site_host("  "), "");

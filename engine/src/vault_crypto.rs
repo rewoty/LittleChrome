@@ -440,7 +440,7 @@ mod tests {
         );
         assert_eq!(BASE64_STANDARD.decode(&full.auth_hash).unwrap().len(), 32);
 
-        let payload = r#"{"schema":1,"items":[{"id":"1","name":"Spotify"}],"neverSave":[]}"#;
+        let payload = r#"{"schema":1,"items":[{"id":"1","name":"Example"}],"neverSave":[]}"#;
         let enc = encrypt_json(&full.encryption_key_b64, payload).expect("encrypt");
         let dec = decrypt_json(&full.encryption_key_b64, &enc.iv, &enc.ciphertext).expect("decrypt");
         assert_eq!(dec, payload);

@@ -58,6 +58,7 @@ data class TabsUiState(
     val isFullscreen: Boolean = false,
     val isAtTop: Boolean = true,
     val pendingPrompt: PendingLoginPrompt? = null,
+    val pageLoadFinishedSeq: Long = 0L,
 ) {
     val activeTab: BrowserTab?
         get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.firstOrNull()
@@ -681,6 +682,14 @@ class TabManager(
 
             override fun onPageStop(session: GeckoSession, success: Boolean) {
                 updateTab(tabId) { it.copy(isLoading = false, progress = 100) }
+                if (tabId == _state.value.activeTabId) {
+                    val active = _state.value.activeTab
+                    if (active != null && !active.isHome) {
+                        _state.value = _state.value.copy(
+                            pageLoadFinishedSeq = _state.value.pageLoadFinishedSeq + 1L
+                        )
+                    }
+                }
             }
 
             override fun onProgressChange(session: GeckoSession, progress: Int) {

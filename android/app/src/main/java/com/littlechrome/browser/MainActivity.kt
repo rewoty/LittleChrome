@@ -348,21 +348,55 @@ class MainActivity : ComponentActivity() {
                 app.appUpdater.checkForUpdates()
             }
 
+            // Fast post-page-load settle reclaim: reclaims Gecko startup / search-page transient burst
+            // within 1.2s..3.7s after page load finishes (audio-safe when music is playing).
+            LaunchedEffect(tabsState.pageLoadFinishedSeq) {
+                if (tabsState.pageLoadFinishedSeq == 0L || !app.isGeckoInitialized) return@LaunchedEffect
+                delay(1_200L)
+                val active1 = app.tabManager.state.value.activeTab
+                if (!isCleaningMemory && active1 != null && !active1.isHome && !active1.isLoading && !app.tabManager.isActiveTabPdf()) {
+                    val audioPlaying1 = app.memoryMonitor.isAudioActive()
+                    if (audioPlaying1) {
+                        app.memoryMonitor.softReclaimForMedia(app)
+                    } else {
+                        app.memoryMonitor.softHeapMinimize(app)
+                    }
+                    val snap1 = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
+                    memorySnapshotFlow.value = snap1
+                    if (snap1.displayMb > 70) {
+                        delay(2_300L)
+                        val active2 = app.tabManager.state.value.activeTab
+                        if (!isCleaningMemory && active2 != null && !active2.isHome && !active2.isLoading && !app.tabManager.isActiveTabPdf()) {
+                            if (app.memoryMonitor.isAudioActive()) {
+                                app.memoryMonitor.softReclaimForMedia(app)
+                            } else {
+                                app.memoryMonitor.softHeapMinimize(app)
+                            }
+                            memorySnapshotFlow.value = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
+                        }
+                    }
+                }
+            }
+
             // Lifecycle-gated RAM badge poller + stateful Rust AndroidMemoryGovernor tick
-            // Stops completely when app is backgrounded; uses 10s interval on Home / hidden pill, 4s while browsing.
-            LaunchedEffect(Unit) {
+            // Stops completely when app is backgrounded; uses 8s on Home, 6s during audio playback, 3s while browsing.
+            LaunchedEffect(tabsState.activeTab?.isHome) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     while (isActive) {
                         val snap = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
                         memorySnapshotFlow.value = snap
                         val curTabs = app.tabManager.state.value
-                        val onHome = curTabs.activeTab?.isHome != false
-                        if (!isCleaningMemory && app.isGeckoInitialized) {
+                        val activeTabNow = curTabs.activeTab
+                        val onHome = activeTabNow?.isHome != false
+                        val isLoadingNow = activeTabNow?.isLoading == true
+                        val hasAudibleMedia = app.memoryMonitor.isAudioActive()
+                        if (!isCleaningMemory && app.isGeckoInitialized && !isLoadingNow) {
                             val activeTabs = curTabs.tabs.count { !it.isHibernated }
                             val action = LittleChromeNative.governorTick(
                                 pssMb = snap.totalPssMb,
                                 privateDirtyMb = snap.privateDirtyMb,
                                 activeTabs = activeTabs,
+                                hasAudibleMedia = hasAudibleMedia,
                             )
                             val isPdfActive = app.tabManager.isActiveTabPdf()
                             val isCriticalOom = snap.displayMb > 350
@@ -384,17 +418,21 @@ class MainActivity : ComponentActivity() {
                             } else if ((action and LittleChromeNative.GOVERNOR_ACTION_DEEP_CLEAN) != 0) {
                                 triggerMemoryClean(isAuto = true)
                             } else if ((action and LittleChromeNative.GOVERNOR_ACTION_HEAP_MINIMIZE) != 0) {
-                                app.memoryMonitor.softHeapMinimize(app)
+                                if (hasAudibleMedia) {
+                                    app.memoryMonitor.softReclaimForMedia(app)
+                                } else {
+                                    app.memoryMonitor.softHeapMinimize(app)
+                                }
                             } else if ((action and LittleChromeNative.GOVERNOR_ACTION_RECLAIM_HEAP) != 0) {
                                 withContext(Dispatchers.Default) {
                                     LittleChromeNative.reclaimNativeHeap()
                                 }
                             }
                         }
-                        val pollIntervalMs = if (onHome || !app.settings.current.showMemoryPillInToolbar) {
-                            10_000L
-                        } else {
-                            4_000L
+                        val pollIntervalMs = when {
+                            onHome -> 8_000L
+                            hasAudibleMedia -> 6_000L
+                            else -> 3_000L
                         }
                         delay(pollIntervalMs)
                     }
@@ -411,10 +449,13 @@ class MainActivity : ComponentActivity() {
                 while (isActive) {
                     autoCleanNextAtMs = System.currentTimeMillis() + intervalMs
                     delay(intervalMs)
-                    if (!app.tabManager.isActiveTabPdf()) {
-                        triggerMemoryClean(isAuto = true)
-                    } else {
+                    if (app.tabManager.isActiveTabPdf()) {
                         app.tabManager.hibernateInactiveTabs()
+                    } else if (app.memoryMonitor.isAudioActive()) {
+                        app.tabManager.hibernateInactiveTabs()
+                        app.memoryMonitor.softReclaimForMedia(app)
+                    } else {
+                        triggerMemoryClean(isAuto = true)
                     }
                 }
             }

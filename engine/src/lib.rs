@@ -1,7 +1,7 @@
 //! LittleChrome Native Rust Memory & Browser Core Engine (`littlechrome-engine`).
 //!
 //! Cross-platform modules (Windows Desktop + Android `liblittlechrome_core.so`):
-//! - `filter`: zero-allocation sorted domain/path ad, tracker, telemetry & Spotify-Canvas blocker.
+//! - `filter`: zero-allocation sorted domain/path ad, tracker, and telemetry blocker.
 //! - `url_core`: DNS-over-HTTPS presets (Cloudflare/Google/OpenDNS), search engine router
 //!   (Google/DuckDuckGo/Tor; Yandex removed; Incognito strictly DuckDuckGo/Tor), and fast
 //!   language detection for Google-speed page translation.

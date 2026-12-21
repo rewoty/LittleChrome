@@ -30,8 +30,8 @@ class VaultCryptoTest {
             items = listOf(
                 VaultItem(
                     id = "item-1",
-                    name = "Spotify",
-                    url = "https://open.spotify.com",
+                    name = "Example",
+                    url = "https://example.com",
                     username = "alice@example.com",
                     password = "s3cr3t-password",
                     notes = "Premium",
@@ -46,7 +46,7 @@ class VaultCryptoTest {
         val decrypted = VaultCrypto.decryptVault(keys.encryptionKey, encrypted.iv, encrypted.ciphertext)
 
         assertEquals(1, decrypted.items.size)
-        assertEquals("Spotify", decrypted.items[0].name)
+        assertEquals("Example", decrypted.items[0].name)
         assertEquals("s3cr3t-password", decrypted.items[0].password)
         assertEquals(listOf("bank.example.com"), decrypted.neverSave)
 

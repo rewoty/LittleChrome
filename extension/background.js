@@ -1191,7 +1191,7 @@ function onBroadTorProxyRequest(requestInfo) {
 }
 
 if (typeof browser !== "undefined" && browser.proxy && browser.proxy.onRequest) {
-  // Постоянный узкий слушатель ТОЛЬКО для .onion и стартовой страницы Tor (0% накладных расходов на Spotify/обычные сайты!)
+  // Постоянный узкий слушатель ТОЛЬКО для стартовой страницы Tor (0% накладных расходов на обычные сайты)
   // Широкий слушатель <all_urls> подключается динамически, только пока открыта хотя бы одна вкладка Tor.
   browser.proxy.onRequest.addListener(onNarrowTorProxyRequest, {
     urls: [

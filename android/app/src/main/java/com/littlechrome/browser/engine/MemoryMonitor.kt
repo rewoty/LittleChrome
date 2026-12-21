@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.app.Application
 import android.content.ComponentCallbacks2
 import android.content.Context
+import android.media.AudioManager
 import android.os.Debug
 import android.os.Handler
 import android.os.Looper
@@ -47,36 +48,37 @@ class MemoryMonitor(private val context: Context) {
         val cfgFile = File(context.filesDir, "littlechrome-gecko.yaml")
         val yaml = """
             prefs:
-              # Ultra-low-RAM Gecko tuning for <=150 MB Spotify + fast image loading on Android
+              # Ultra-low-RAM Gecko tuning for ~50-60 MB browsing + fast image loading on Android
               browser.sessionhistory.max_total_viewers: 0
               browser.sessionhistory.max_entries: 8
               fission.webContentIsolationStrategy: 0
               fission.bfcacheInParent: false
               browser.cache.memory.enable: true
-              browser.cache.memory.capacity: 3072
-              browser.cache.memory.max_entry_size: 512
-              browser.cache.disk.capacity: 65536
-              browser.cache.disk.metadata_memory_limit: 512
-              browser.cache.disk.max_entry_size: 8192
+              browser.cache.memory.capacity: 1536
+              browser.cache.memory.max_entry_size: 256
+              browser.cache.disk.capacity: 32768
+              browser.cache.disk.metadata_memory_limit: 256
+              browser.cache.disk.max_entry_size: 2048
               browser.cache.offline.enable: false
               browser.tabs.remote.tabCacheSize: 0
               browser.sessionstore.max_tabs_undo: 0
               image.mem.surfacecache.max_size_kb: 8192
-              image.mem.surfacecache.min_expiration_ms: 15000
+              image.mem.surfacecache.min_expiration_ms: 5000
               image.mem.surfacecache.discard_factor: 2
               image.mem.max_decoded_image_kb: 8192
               image.mem.discardable: true
               image.mem.animated.discardable: true
               image.mem.decode_bytes_at_a_time: 262144
-              image.mem.shared.unmap.min_expiration_ms: 8000
+              image.mem.shared.unmap.min_expiration_ms: 3000
               image.mem.shared.unmap.force-enabled: true
               gfx.webrender.precache-shaders: false
+              gfx.webrender.low-memory: true
               gfx.webrender.max-shared-surface-size: 4096
               gfx.webrender.max-partial-present-rects: 4
-              gfx.canvas.accelerated.cache-items: 1024
-              gfx.canvas.accelerated.cache-size: 8
+              gfx.canvas.accelerated.cache-items: 512
+              gfx.canvas.accelerated.cache-size: 6
               gfx.content.skia-font-cache-size: 2
-              javascript.options.mem.gc_compacting: true
+              javascript.options.mem.gc_compacting: false
               javascript.options.mem.gc_per_zone: true
               javascript.options.mem.gc_incremental: true
               javascript.options.mem.gc_balanced_heap_limits: true
@@ -84,25 +86,27 @@ class MemoryMonitor(private val context: Context) {
               javascript.options.mem.gc_high_frequency_heap_growth_min: 106
               javascript.options.mem.gc_low_frequency_heap_growth: 106
               javascript.options.mem.gc_incremental_slice_ms: 4
-              javascript.options.mem.high_water_mark: 24
-              javascript.options.mem.gc_allocation_threshold_mb: 6
+              javascript.options.mem.high_water_mark: 10
+              javascript.options.mem.gc_allocation_threshold_mb: 4
+              javascript.options.mem.gc_malloc_threshold_base_mb: 4
               javascript.options.mem.gc_min_empty_chunk_count: 0
               javascript.options.mem.gc_max_empty_chunk_count: 1
-              javascript.options.mem.nursery.max_kb: 2048
+              javascript.options.mem.nursery.max_kb: 1024
               javascript.options.blinterp.threshold: 10
               javascript.options.baselinejit.threshold: 100
               javascript.options.ion.threshold: 12000
               javascript.options.wasm_optimizingjit: false
-              javascript.options.compact_on_user_inactive: true
-              javascript.options.compact_on_user_inactive_delay: 4000
+              javascript.options.compact_on_user_inactive: false
+              javascript.options.compact_on_user_inactive_delay: 60000
               javascript.options.discardSystemSource: true
+              memory.ghost_window_timeout_seconds: 15
               dom.min_background_timeout_value: 10000
-              media.cache_size: 16384
-              media.memory_cache_max_size: 12288
-              media.memory_caches_combined_limit_kb: 24576
-              media.cache_readahead_limit: 12
-              media.cache_resume_threshold: 8
-              media.rdd-process.enabled: true
+              media.cache_size: 8192
+              media.memory_cache_max_size: 4096
+              media.memory_caches_combined_limit_kb: 8192
+              media.cache_readahead_limit: 8
+              media.cache_resume_threshold: 4
+              media.rdd-process.enabled: false
               media.utility-process.enabled: false
               media.eme.enabled: true
               reader.parse-on-load.enabled: false
@@ -125,6 +129,7 @@ class MemoryMonitor(private val context: Context) {
               network.dnsCacheExpiration: 300
               network.http.max-persistent-connections-per-server: 8
               network.http.rcwn.enabled: false
+              network.http.http3.enable: false
               network.prefetch-next: false
               network.dns.disablePrefetch: false
               network.predictor.enabled: false
@@ -386,9 +391,36 @@ class MemoryMonitor(private val context: Context) {
         )
     }
 
+    /** Returns true when system audio playback (e.g. Spotify / YouTube Music) is active. */
+    fun isAudioActive(): Boolean {
+        return try {
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            audioManager?.isMusicActive == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Gentle audio-safe memory reclaim: avoids disruptive TRIM_MEMORY_COMPLETE / full JVM GC
+     * while music is playing, using TRIM_MEMORY_RUNNING_LOW + Rust mallopt(M_PURGE) instead.
+     */
+    @Suppress("DEPRECATION")
+    suspend fun softReclaimForMedia(application: Application) {
+        withContext(Dispatchers.Main) {
+            try {
+                application.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+            } catch (_: Exception) {
+            }
+        }
+        withContext(Dispatchers.Default) {
+            LittleChromeNative.reclaimNativeHeap()
+        }
+    }
+
     /**
      * Soft Gecko heap-minimize across main + :tab0 + :gpu processes WITHOUT wiping disk caches,
-     * so Spotify album art remains instant while RAM is actively pushed below 150 MB.
+     * quickly returning post-load transient RAM back toward ~50-60 MB.
      */
     @Suppress("DEPRECATION")
     suspend fun softHeapMinimize(application: Application) {
@@ -398,6 +430,11 @@ class MemoryMonitor(private val context: Context) {
             } catch (_: Exception) {
             }
         }
+        withContext(Dispatchers.Default) {
+            Runtime.getRuntime().gc()
+            LittleChromeNative.reclaimNativeHeap()
+        }
+        delay(450L)
         withContext(Dispatchers.Default) {
             LittleChromeNative.reclaimNativeHeap()
         }

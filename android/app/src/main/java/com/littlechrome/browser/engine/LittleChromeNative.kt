@@ -52,6 +52,14 @@ object LittleChromeNative {
     private external fun nativeGovernorTick(pssMb: Int, privateDirtyMb: Int, activeTabs: Int): Int
 
     @JvmStatic
+    private external fun nativeGovernorTickEx(
+        pssMb: Int,
+        privateDirtyMb: Int,
+        activeTabs: Int,
+        hasAudibleMedia: Boolean,
+    ): Int
+
+    @JvmStatic
     private external fun nativeTranslatePlanBatch(textsJson: String, targetLang: String): String
 
     @JvmStatic
@@ -153,10 +161,20 @@ object LittleChromeNative {
      * - [GOVERNOR_ACTION_RECLAIM_HEAP] (`1`): purge freed native heap pages via `mallopt`.
      * - [GOVERNOR_ACTION_DEEP_CLEAN] (`2`): hibernate background tabs + clear caches + reclaim heap.
      */
-    fun governorTick(pssMb: Int, privateDirtyMb: Int, activeTabs: Int): Int =
+    fun governorTick(
+        pssMb: Int,
+        privateDirtyMb: Int,
+        activeTabs: Int,
+        hasAudibleMedia: Boolean = false,
+    ): Int =
         if (isLoaded) {
-            runCatching { nativeGovernorTick(pssMb, privateDirtyMb, activeTabs) }
-                .getOrDefault(GOVERNOR_ACTION_NONE)
+            runCatching {
+                if (hasAudibleMedia) {
+                    nativeGovernorTickEx(pssMb, privateDirtyMb, activeTabs, true)
+                } else {
+                    nativeGovernorTick(pssMb, privateDirtyMb, activeTabs)
+                }
+            }.getOrDefault(GOVERNOR_ACTION_NONE)
         } else {
             GOVERNOR_ACTION_NONE
         }

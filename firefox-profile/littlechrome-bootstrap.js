@@ -871,7 +871,7 @@
     }
 
     // Для главного окна browser.xhtml НИКОГДА не прогоняем полный TreeWalker по всему DOM
-    // при каждой мутации — иначе на 165 Гц появляются микрофризы при перетаскивании вкладок!
+    // при каждой мутации — иначе появляются микрофризы при перетаскивании вкладок!
     // Вместо этого точечно обрабатываем только реально добавленные/изменённые узлы.
     if (isBrowserChrome) {
       const pendingNodes = new Set();
@@ -1348,7 +1348,7 @@
   function triggerAsyncCacheShed(purgeImages = false) {
     try {
       // При авто-сбросах (post_load / tray_restore) НЕ трогаем декодированные обложки и кэш картинок,
-      // чтобы обложки Spotify прогружались мгновенно; сбрасываем только кучу JS/Gecko (`heap-minimize`).
+      // чтобы картинки и тайлы карт оставались в памяти; сбрасываем только кучу JS/Gecko (`heap-minimize`).
       if (purgeImages) {
         try {
           Services.cache2.purgeFromMemory(Ci.nsICacheStorageService.PURGE_EVERYTHING);
@@ -1399,11 +1399,13 @@
   const PREF_BROWSER_THEME = "littlechrome.theme.mode";
   const PREF_DNS_PROVIDER = "littlechrome.dns.provider";
   const PREF_DNS_INITIALIZED = "littlechrome.dns.initialized";
+  const PREF_DNS_USER_SELECTED = "littlechrome.dns.userSelected";
+  const PREF_DNS_SYSTEM_DEFAULT_V2 = "littlechrome.dns.systemDefaultV2";
   const DNS_PROVIDERS = {
+    system: { label: "Системный DNS (как в Chrome, по умолчанию)", mode: 5, uri: "", bootstrap: "" },
     cloudflare: { label: "Cloudflare (1.1.1.1)", mode: 2, uri: "https://mozilla.cloudflare-dns.com/dns-query", bootstrap: "1.1.1.1" },
     google: { label: "Google (8.8.8.8)", mode: 2, uri: "https://dns.google/dns-query", bootstrap: "8.8.8.8" },
     opendns: { label: "OpenDNS (208.67.222.222)", mode: 2, uri: "https://doh.opendns.com/dns-query", bootstrap: "208.67.222.222" },
-    system: { label: "Системный DNS (без DoH)", mode: 5, uri: "", bootstrap: "" },
   };
   const DOH_PROVIDER_LIST_JSON = JSON.stringify([
     {
@@ -1483,8 +1485,18 @@
       if (!Services.prefs.getBoolPref(PREF_DNS_INITIALIZED, false)) {
         const hasExplicitMode = Services.prefs.prefHasUserValue("network.trr.mode");
         const hasExplicitProvider = Services.prefs.prefHasUserValue(PREF_DNS_PROVIDER);
-        const active = hasExplicitMode || hasExplicitProvider ? getActiveDnsProvider() : "cloudflare";
-        applyDnsProvider(active);
+        const active = hasExplicitMode || hasExplicitProvider ? getActiveDnsProvider() : "system";
+        applyDnsProvider(active, false);
+        Services.prefs.setBoolPref(PREF_DNS_SYSTEM_DEFAULT_V2, true);
+      } else if (!Services.prefs.getBoolPref(PREF_DNS_SYSTEM_DEFAULT_V2, false)) {
+        // Однократная миграция профилей с автонавязанного Cloudflare DoH на системный DNS (как в Chrome):
+        // устраняет задержки и зависания сайтов через VPN/TUN, сохраняя явный выбор пользователя в настройках.
+        const userPicked = Services.prefs.getBoolPref(PREF_DNS_USER_SELECTED, false);
+        const curProvider = getActiveDnsProvider();
+        if (!userPicked && curProvider === "cloudflare") {
+          applyDnsProvider("system", false);
+        }
+        Services.prefs.setBoolPref(PREF_DNS_SYSTEM_DEFAULT_V2, true);
       } else {
         Services.tm.dispatchToMainThread(() => {
           try {
@@ -1544,13 +1556,16 @@
     } catch {}
   }
 
-  function applyDnsProvider(id) {
-    const key = DNS_PROVIDERS[id] ? id : "cloudflare";
+  function applyDnsProvider(id, isUserAction = false) {
+    const key = DNS_PROVIDERS[id] ? id : "system";
     const cfg = DNS_PROVIDERS[key];
     try {
       Services.prefs.setStringPref("doh-rollout.provider-list", DOH_PROVIDER_LIST_JSON);
       Services.prefs.setStringPref(PREF_DNS_PROVIDER, key);
       Services.prefs.setBoolPref(PREF_DNS_INITIALIZED, true);
+      if (isUserAction) {
+        Services.prefs.setBoolPref(PREF_DNS_USER_SELECTED, true);
+      }
       Services.prefs.setIntPref("network.trr.mode", cfg.mode);
       if (key === "system") {
         try { Services.prefs.clearUserPref("network.trr.uri"); } catch {}
@@ -1573,7 +1588,7 @@
 
   function getActiveDnsProvider() {
     try {
-      const mode = Services.prefs.getIntPref("network.trr.mode", 2);
+      const mode = Services.prefs.getIntPref("network.trr.mode", 5);
       if (mode === 5) return "system";
       const uri = Services.prefs.getStringPref("network.trr.uri", "").toLowerCase();
       if (uri.includes("dns.google")) return "google";
@@ -1583,7 +1598,7 @@
       const saved = Services.prefs.getStringPref(PREF_DNS_PROVIDER, "");
       if (saved && DNS_PROVIDERS[saved]) return saved;
     } catch {}
-    return "cloudflare";
+    return "system";
   }
 
   // ==================== ПОИСКОВЫЕ СИСТЕМЫ: TOR И ИНКОГНИТО ТОЛЬКО DDG/TOR ====================
@@ -1593,34 +1608,21 @@
 
   async function configureLittleChromeSearchEngines(force = false) {
     try {
-      const ss = getSearchService();
-      if (!ss) return false;
-      if (typeof ss.init === "function") {
-        await ss.init();
-      }
-
+      // Если профиль уже мигрирован до актуальной версии (Tor добавлен, Yandex/Ahmia удалены),
+      // НЕ вызываем ss.init() при каждом запуске — это полностью убирает 15-секундный всплеск Parent CPU/RAM!
       if (!force) {
         try {
           const curVer = Services.prefs.getIntPref(PREF_SEARCH_ENGINES_VERSION, 0);
           if (curVer >= SEARCH_ENGINES_VERSION) {
-            const existing = await ss.getEngines();
-            const tor = existing.find((e) => String(e.name || "").toLowerCase() === "tor" && !e.hidden);
-            const torUrl = String(tor?.getSubmission?.("test")?.uri?.spec || "");
-            const hasBanned = existing.some((e) => {
-              const nm = String(e.name || "").toLowerCase();
-              const id = String(e.identifier || e.id || "").toLowerCase();
-              return (
-                !e.hidden &&
-                (nm.includes("yandex") ||
-                  nm.includes("яндекс") ||
-                  id.includes("yandex") ||
-                  nm.includes("ahmia") ||
-                  id.includes("ahmia"))
-              );
-            });
-            if (tor && torUrl.includes("127.0.0.1:8765/tor") && !hasBanned) return true;
+            return true;
           }
         } catch {}
+      }
+
+      const ss = getSearchService();
+      if (!ss) return false;
+      if (typeof ss.init === "function") {
+        await ss.init();
       }
 
       Services.prefs.setBoolPref("browser.search.separatePrivateDefault", true);
@@ -4358,7 +4360,7 @@
         const dnsStatus = doc.createElementNS(htmlNs, "span");
         dnsStatus.className = "lc-pref-status";
         dnsSelect.addEventListener("change", () => {
-          const applied = applyDnsProvider(dnsSelect.value);
+          const applied = applyDnsProvider(dnsSelect.value, true);
           dnsStatus.textContent = `Применено: ${DNS_PROVIDERS[applied].label}`;
         });
         dnsRow.append(dnsLabel, dnsSelect, dnsStatus);
@@ -4683,7 +4685,7 @@
         const alwaysInput = doc.createElementNS(htmlNs, "input");
         alwaysInput.id = "lc-always-active-input";
         alwaysInput.type = "text";
-        alwaysInput.placeholder = "Например: open.spotify.com или github.com";
+        alwaysInput.placeholder = "Например: example.com или github.com";
         alwaysInput.style.cssText =
           "flex:1;min-width:220px;padding:6px 10px;border-radius:6px;border:1px solid var(--in-content-box-border-color,rgba(128,128,128,.4));background:var(--in-content-page-background,transparent);color:var(--in-content-text-color,inherit);";
         const alwaysAddBtn = doc.createElementNS(htmlNs, "button");
@@ -4975,12 +4977,13 @@
   }
 
   async function minimizeMemoryNow(discardAllBackground = true, opts = {}) {
+    const isAuto = Boolean(opts && opts.isAutoClean);
     const gentleAudibleAuto = Boolean(opts && opts.skipHeapMinimizeIfAudible && hasVisibleAudibleTab());
     // Фиксируем честный снимок Private WS ДО triggerHeapMinimize() и выгрузки вкладок,
     // чтобы бейдж «✓ −X МБ» показывал реальное чистое освобождение после стабилизации (без завышения).
     const beforeRust = await fetchRustEngineMemory(true);
-    const beforeInfo = await getCachedProcInfo(true);
-    const beforeProcBytes = getTotalBrowserBytes(beforeInfo);
+    const beforeInfo = isAuto && beforeRust ? null : await getCachedProcInfo(true);
+    const beforeProcBytes = beforeInfo ? getTotalBrowserBytes(beforeInfo) : 0;
     const beforePriv =
       beforeRust && beforeRust.private_ws_bytes > 0
         ? beforeRust.private_ws_bytes
@@ -5003,10 +5006,23 @@
     }
 
     if (gentleAudibleAuto) {
-      // Во время воспроизведения музыки (Spotify/YouTube) авто-очистка НИКОГДА не дёргает
-      // синхронный heap-minimize/Cu.forceGC и PurgeMode::All — чистим только фоновые процессы (0% CPU-пиков!).
-      const midInfo = await getCachedProcInfo(true);
-      await requestOsWorkingSetTrim(midInfo, "background");
+      // Во время воспроизведения медиа авто-очистка НИКОГДА не дёргает
+      // синхронный heap-minimize/Cu.forceGC, PurgeMode::All и лишние requestProcInfo() —
+      // чистим только фоновые процессы (0% CPU-пиков!).
+      await requestOsWorkingSetTrim(null, "background");
+    } else if (isAuto) {
+      // Фоновая авто-очистка при открытом окне не должна запускать тяжёлый stop-the-world
+      // heap-minimize поверх активной работы пользователя (карт/видео) — достаточно мягкого post_load!
+      const anyVisibleWin = Array.from(Services.wm.getEnumerator("navigator:browser")).some(
+        (w) => w && !w.closed && w.windowState !== w.STATE_MINIMIZED
+      );
+      if (anyVisibleWin) {
+        await requestOsWorkingSetTrim(null, "post_load");
+      } else {
+        triggerAsyncCacheShed(false);
+        await sleepMs(450);
+        await requestOsWorkingSetTrim(null, "all");
+      }
     } else {
       triggerHeapMinimize();
       // Даём дочерним процессам tab и gpu 850 мс завершить асинхронный compacting GC/CC
@@ -5020,8 +5036,8 @@
     await sleepMs(350);
 
     const afterRust = await fetchRustEngineMemory(true);
-    const afterInfo = await getCachedProcInfo(true);
-    const afterProcBytes = getTotalBrowserBytes(afterInfo);
+    const afterInfo = isAuto && afterRust ? null : await getCachedProcInfo(true);
+    const afterProcBytes = afterInfo ? getTotalBrowserBytes(afterInfo) : 0;
     const afterPriv =
       afterRust && afterRust.private_ws_bytes > 0
         ? afterRust.private_ws_bytes
@@ -5184,7 +5200,7 @@
         enforceMinimalTabIcon(t);
       }
 
-      // --- 4.0 Chrome-style 165 Гц перетаскивание вкладок через pointer capture по всему окну браузера ---
+      // --- 4.0 Chrome-style плавное перетаскивание вкладок через pointer capture по всему окну браузера ---
       // После захвата вкладки можно увести мышь куда угодно по браузеру (на панель, страницу, вниз окна)
       // и плавно двигать вкладку влево/вправо на чистом GPU translate3d без OLE DoDragDrop рывков!
       const tc = win.gBrowser.tabContainer;
@@ -5241,12 +5257,12 @@
         win.addEventListener("dragstart", blockNativeTabDragStart, true);
         tc.addEventListener("dragstart", blockNativeTabDragStart, true);
 
-        // Двухслойное 165 Гц отслеживание курсора при перетаскивании вкладки:
+        // Двухслойное высокочастотное отслеживание курсора при перетаскивании вкладки:
         //  1) внутри окна — прозрачный полнооконный щит #lc-drag-shield с pointer capture:
         //     pointermove приходит в chrome-документ с 0 мс задержки, даже поверх веб-страницы (<browser>);
         //  2) за пределами окна (рабочий стол, панель задач, выше заголовка, 2-й монитор)
         //     или при любом срыве DOM-событий — прямой опрос аппаратного курсора Win32 GetCursorPos
-        //     и физической ЛКМ GetAsyncKeyState через vault-server (~2.8 мс RTT, быстрее кадра 165 Гц).
+        //     и физической ЛКМ GetAsyncKeyState через vault-server (~2.8 мс RTT, быстрее кадра VSync).
         // Вкладка идёт строго 1-в-1 за курсором по X без дрейфа и не залипает при отпускании за окном.
         const HW_CURSOR_URL = "http://127.0.0.1:8765/api/system/cursor";
         const DOM_STALE_MS = 12;
@@ -5507,7 +5523,7 @@
                 });
             };
 
-            // Непрерывный VSync-цикл 165 Гц на время удержания ЛКМ
+            // Непрерывный VSync-цикл на время удержания ЛКМ
             const frameLoop = () => {
               loopId = 0;
               if (finished) return;
@@ -5675,7 +5691,7 @@
               pollHardwareCursor(true);
             }
 
-            // Страховочный таймер: при обычном 165 Гц rAF ничего не делает, но если окно
+            // Страховочный таймер: при обычном VSync rAF ничего не делает, но если окно
             // потеряло фокус/перекрылось во время переноса и rAF затормозился, продолжает вести
             // вкладку по аппаратному курсору (~83 Гц) и мгновенно ловит отпускание ЛКМ.
             watchdogId = win.setInterval(() => {
@@ -5755,7 +5771,7 @@
         }
       });
 
-      // --- Защита от всплеска ОЗУ 500 МБ при сворачивании/разворачивании из трея (особенно на Spotify с музыкой) ---
+      // --- Защита от всплеска ОЗУ 500 МБ при сворачивании/разворачивании из трея (включая медиа-вкладки) ---
       let wasMinimized = win.windowState === win.STATE_MINIMIZED;
       let trayMaintainTimer = null;
       let trayRestoreTimer1 = null;
@@ -5934,15 +5950,6 @@
             snap && snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap?.working_set_bytes || 0;
           const tabCount = win.gBrowser?.tabs?.length || 0;
           if (curPriv > 105 * 1024 * 1024 || tabCount <= 1) {
-            const anyAudible = Array.from(win.gBrowser?.tabs || []).some(
-              (t) => t && (t.soundPlaying || t.hasAttribute("soundplaying"))
-            );
-            if (!anyAudible) {
-              triggerAsyncCacheShed(false);
-              await sleepMs(400);
-              if (win.closed || isTabDragActive(win)) return;
-              if (win.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument) return;
-            }
             await fetch("http://127.0.0.1:8765/api/engine/purge", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -5954,20 +5961,29 @@
         }, 1200);
       });
 
-      // Начальная отправка контекста в Rust-губернатор (и повтор через 2с после спавна WebExtension-процесса)
+      // Начальная отправка контекста в Rust-губернатор (и повтор через 2с ТОЛЬКО при отдельном WebExtension-процессе)
       pushEngineContext(win, { force: true });
-      const extPidTimer = win.setTimeout(() => {
-        getCachedProcInfo(true)
-          .then(() => pushEngineContext(win))
-          .catch(() => {});
-      }, 2000);
-      win.addEventListener("unload", () => win.clearTimeout(extPidTimer), { once: true });
+      const extRemoteEnabled = (() => {
+        try {
+          return Services.prefs.getBoolPref("extensions.webextensions.remote", false);
+        } catch {
+          return false;
+        }
+      })();
+      if (extRemoteEnabled) {
+        const extPidTimer = win.setTimeout(() => {
+          getCachedProcInfo(true)
+            .then(() => pushEngineContext(win))
+            .catch(() => {});
+        }, 2000);
+        win.addEventListener("unload", () => win.clearTimeout(extPidTimer), { once: true });
+      }
 
       applyUrlbarThemeToWindow(win, currentTheme);
       hookUrlbarSearchSwitcherForWindow(win);
       enforceIncognitoWindowHardening(win);
 
-      // Кнопка авто-прокрутки (СКМ `#autoscroller`): плавно следует за курсором мыши на 165 Гц,
+      // Кнопка авто-прокрутки (СКМ `#autoscroller`): плавно следует за курсором мыши на VSync,
       // не нарушая расчёт скорости и направления прокрутки от исходной точки клика в APZ!
       {
         let activeAutoScrollPopup = null;
@@ -6365,6 +6381,7 @@
         try {
           res = await minimizeMemoryNow(true, {
             skipHeapMinimizeIfAudible: source === "auto",
+            isAutoClean: source === "auto",
           });
           const elapsed = Date.now() - startedAt;
           if (elapsed < 750) {
@@ -6520,7 +6537,27 @@
         return postPriv;
       };
 
-      const schedulePostLoadSettle = (allowStuckLoad = false) => {
+      let lastAudibleShedAt = 0;
+      let lastSpaRouteKey = "";
+      let lastSpaSettleAt = 0;
+
+      const extractSpaRouteKey = (spec) => {
+        try {
+          const u = new URL(spec);
+          // Игнорируем смену координат и масштаба карт (/@lat,lng,zoom), чтобы зум/перетаскивание карты не запускали GC!
+          const cleanPath = u.pathname.replace(/\/@[-0-9.,a-z]+/gi, "/@");
+          return `${u.origin}${cleanPath}`;
+        } catch {
+          return spec;
+        }
+      };
+
+      // В открытом окне НЕ вызываем stop-the-world `memory-pressure: heap-minimize`
+      // (именно он вызывал 17% CPU-пик и +105 МБ всплеск Parent через 3–4с после загрузки);
+      // холодную память без CPU-нагрузки сжимает Rust PulseLru (`postLoadPurgeOnce`).
+      const maybeShedBeforePurge = async () => {};
+
+      const schedulePostLoadSettle = (allowStuckLoad = false, fromSpaLocation = false) => {
         if (postLoadSettleTimer) {
           win.clearTimeout(postLoadSettleTimer);
           postLoadSettleTimer = null;
@@ -6533,27 +6570,39 @@
           !isTabDragActive(win) &&
           (allowStuckLoad || !win.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument);
 
-        const runLateSpaCheck = async () => {
+        const runFinalSpaCheck = async () => {
           postLoadSettleTimer = null;
           if (!isSettledAndSafe()) return;
           try {
-            const snap = await fetchRustEngineMemorySummary(false);
+            const snap = await fetchRustEngineMemorySummary(true);
             if (!isSettledAndSafe() || !snap || !snap.ok) return;
             const curPriv =
               snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap.working_set_bytes || 0;
             const activeUri = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
             const anyAudible = hasAnyAudibleTab();
-            // Как в v1.1.3: НИКОГДА не шлём синхронный `memory-pressure: heap-minimize` на открытой вкладке
-            // (он вызывал 1-секундный скачок CPU до 15–20% из-за полного GC и сброса JIT-кода!).
-            if (
-              !isPrefsTabUri(activeUri) &&
-              !anyAudible &&
-              curPriv > lastPostShedPrivBytes + 45 * MB &&
-              curPriv > 115 * MB
-            ) {
+            if (!isPrefsTabUri(activeUri) && ((!anyAudible && curPriv > 140 * MB) || (anyAudible && curPriv > 190 * MB))) {
+              await maybeShedBeforePurge(curPriv, anyAudible, 240 * MB, fromSpaLocation);
               lastPostShedPrivBytes = await postLoadPurgeOnce(curPriv);
-            } else if (anyAudible && curPriv > 220 * MB) {
+            }
+          } catch {}
+        };
+
+        const runLateSpaCheck = async () => {
+          postLoadSettleTimer = null;
+          if (!isSettledAndSafe()) return;
+          try {
+            const snap = await fetchRustEngineMemorySummary(true);
+            if (!isSettledAndSafe() || !snap || !snap.ok) return;
+            const curPriv =
+              snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap.working_set_bytes || 0;
+            const activeUri = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
+            const anyAudible = hasAnyAudibleTab();
+            if (!isPrefsTabUri(activeUri) && ((!anyAudible && curPriv > 130 * MB) || (anyAudible && curPriv > 180 * MB))) {
+              await maybeShedBeforePurge(curPriv, anyAudible, 210 * MB, fromSpaLocation);
               lastPostShedPrivBytes = await postLoadPurgeOnce(curPriv);
+              if (seq === postLoadSettleSeq && !win.closed && !fromSpaLocation) {
+                postLoadSettleTimer = win.setTimeout(runFinalSpaCheck, 4000);
+              }
             }
           } catch {}
         };
@@ -6562,31 +6611,40 @@
           postLoadSettleTimer = null;
           if (!isSettledAndSafe()) return;
           try {
-            const snap = await fetchRustEngineMemorySummary(false);
+            const snap = await fetchRustEngineMemorySummary(true);
             if (!isSettledAndSafe() || !snap || !snap.ok) return;
             const curPriv =
               snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap.working_set_bytes || 0;
             const activeUri = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
             const anyAudible = hasAnyAudibleTab();
 
-            if (!isPrefsTabUri(activeUri) && !anyAudible && curPriv > 70 * MB) {
+            if (!isPrefsTabUri(activeUri) && ((!anyAudible && curPriv > 105 * MB) || (anyAudible && curPriv > 175 * MB))) {
+              await maybeShedBeforePurge(curPriv, anyAudible, 190 * MB, fromSpaLocation);
               lastPostShedPrivBytes = await postLoadPurgeOnce(curPriv);
               if (seq === postLoadSettleSeq && !win.closed) {
-                postLoadSettleTimer = win.setTimeout(runLateSpaCheck, 5500);
-              }
-            } else if (anyAudible && curPriv > 220 * MB) {
-              lastPostShedPrivBytes = await postLoadPurgeOnce(curPriv);
-              if (seq === postLoadSettleSeq && !win.closed) {
-                postLoadSettleTimer = win.setTimeout(runLateSpaCheck, 5500);
+                postLoadSettleTimer = win.setTimeout(runLateSpaCheck, anyAudible ? 3500 : 3000);
               }
             }
           } catch {}
         };
 
-        postLoadSettleTimer = win.setTimeout(runSettleOnce, 1500);
+        postLoadSettleTimer = win.setTimeout(runSettleOnce, fromSpaLocation ? 2200 : 1400);
       };
 
       const postLoadProgressListener = {
+        onLocationChange(browser, webProgress, request, location) {
+          if (!webProgress?.isTopLevel || browser !== win.gBrowser?.selectedBrowser) return;
+          const nextSpec = location?.spec || "";
+          if (!/^https?:\/\//i.test(nextSpec)) return;
+          const routeKey = extractSpaRouteKey(nextSpec);
+          if (!routeKey || routeKey === lastSpaRouteKey) return;
+          lastSpaRouteKey = routeKey;
+          const nowTs = Date.now();
+          if (!webProgress.isLoadingDocument && nowTs - lastSpaSettleAt >= 10000) {
+            lastSpaSettleAt = nowTs;
+            schedulePostLoadSettle(true, true);
+          }
+        },
         onStateChange(browser, webProgress, request, stateFlags) {
           const START = Ci.nsIWebProgressListener.STATE_START;
           const STOP = Ci.nsIWebProgressListener.STATE_STOP;
@@ -6601,23 +6659,21 @@
               navFallbackTimer = null;
             }
             postLoadSettleSeq++;
-            // Сразу регистрируем active_tab_pid + navigating до начала загрузки HTML/картинок, чтобы контент-процесс не попал в EcoQoS и получил nav-grace!
             pushEngineContext(win, { navigating: true, force: true });
             win.setTimeout(() => pushEngineContext(win), 150);
-            // Фолбэк для SPA вроде Spotify, где STATE_STOP может не прийти из-за long-poll/стримов
             navFallbackTimer = win.setTimeout(() => {
               navFallbackTimer = null;
               if (win.closed) return;
               pushEngineContext(win, { navigating: false, force: true });
-              schedulePostLoadSettle(true);
-            }, 6000);
+              schedulePostLoadSettle(true, false);
+            }, 5500);
           } else if ((stateFlags & STOP) && (stateFlags & DOC) && webProgress?.isTopLevel) {
             if (navFallbackTimer) {
               win.clearTimeout(navFallbackTimer);
               navFallbackTimer = null;
             }
             pushEngineContext(win, { navigating: false, force: true });
-            schedulePostLoadSettle(false);
+            schedulePostLoadSettle(false, false);
           }
         },
       };
@@ -6671,7 +6727,7 @@
           }
           if (sleptAny) {
             // При открытом окне НЕ вызываем глобальный heap-minimize и PurgeMode::All ("no-gpu"),
-            // чтобы автоусыпление фоновой вкладки никогда не давало 4–6% CPU-пик на активной вкладке/Spotify!
+            // чтобы автоусыпление фоновой вкладки никогда не давало 4–6% CPU-пик на активной вкладке!
             if (win.windowState === win.STATE_MINIMIZED && !hasVisibleAudibleTab()) {
               triggerAsyncCacheShed(false);
               await sleepMs(450);
@@ -6777,7 +6833,7 @@
           if (cmd && typeof cmd.seq === "number" && cmd.seq > seq) {
             seq = cmd.seq;
             if (cmd.action === "soft_gc") {
-              // НИКОГДА не запускаем heap-minimize на открытом/видимом окне (во избежание GC-спайков в Spotify)
+              // НИКОГДА не запускаем heap-minimize на открытом/видимом окне (во избежание GC-спайков на активной вкладке)
               const win = Services.wm.getMostRecentWindow("navigator:browser");
               if (win && win.windowState === win.STATE_MINIMIZED && !isTabDragActive(win)) {
                 triggerAsyncCacheShed(false);
@@ -6797,7 +6853,10 @@
                         if (typeof win.__lcTriggerMemoryClean === "function") {
                           await win.__lcTriggerMemoryClean("auto");
                         } else {
-                          await minimizeMemoryNow(true, { skipHeapMinimizeIfAudible: true });
+                          await minimizeMemoryNow(true, {
+                            skipHeapMinimizeIfAudible: true,
+                            isAutoClean: true,
+                          });
                         }
                       } catch {}
                       const latest = getAutoCleanConfig();
@@ -6849,32 +6908,47 @@
 
   ensureNativeDohProviders();
   hookGlobalShellService();
-  refreshDefaultBrowserStatus(null);
-  refreshActiveCustomIcon();
   startThemeSyncLoop();
   startBrowserCommandSyncLoop();
   rescheduleAutoClean();
-  // Откладываем инициализацию SearchService на 1.5с (и пропускаем после миграции v3), чтобы Tor был готов до открытия инкогнито
+  // Откладываем некритичные фоновые проверки (статус браузера по умолчанию, кастомная иконка и
+  // ревалидация SearchService при уже пройденной миграции), чтобы не нагружать Parent CPU в первые 0..4с старта!
   {
-    const w = Services.wm.getMostRecentWindow("navigator:browser");
-    if (w) {
-      w.setTimeout(() => configureLittleChromeSearchEngines(false), 1500);
-    } else {
+    const scheduleStartupDeferred = (key, delayMs, fn) => {
+      const w = Services.wm.getMostRecentWindow("navigator:browser");
+      if (w && !w.closed) {
+        w.setTimeout(fn, delayMs);
+        return;
+      }
       try {
         const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
-        globalThis.__lcSearchInitTimer = timer;
+        globalThis[key] = timer;
         timer.initWithCallback(
           () => {
-            delete globalThis.__lcSearchInitTimer;
-            configureLittleChromeSearchEngines(false);
+            delete globalThis[key];
+            fn();
           },
-          1500,
+          delayMs,
           Ci.nsITimer.TYPE_ONE_SHOT
         );
       } catch {
-        configureLittleChromeSearchEngines(false);
+        fn();
       }
-    }
+    };
+    const searchCurVer = (() => {
+      try {
+        return Services.prefs.getIntPref(PREF_SEARCH_ENGINES_VERSION, 0);
+      } catch {
+        return 0;
+      }
+    })();
+    scheduleStartupDeferred("__lcCustomIconInitTimer", 3000, () => refreshActiveCustomIcon());
+    scheduleStartupDeferred("__lcDefaultBrowserInitTimer", 8000, () => refreshDefaultBrowserStatus(null));
+    scheduleStartupDeferred(
+      "__lcSearchInitTimer",
+      searchCurVer >= SEARCH_ENGINES_VERSION ? 15000 : 1500,
+      () => configureLittleChromeSearchEngines(false)
+    );
   }
 
   // Универсальная стартовая стабилизация ОЗУ (работает для ЛЮБОЙ стартовой вкладки: about:home,
@@ -6937,10 +7011,6 @@
             : 0;
         if (curPriv === 0 || curPriv > limitBytes) {
           await softFreezeStartupBgTabs();
-          if (curPriv > shedThresholdBytes && !hasVisibleAudibleTab()) {
-            triggerAsyncCacheShed(false);
-            await sleepMs(450);
-          }
           await sendStartupPurgeWithRetry(3, 500);
         }
       } catch {}
@@ -6957,19 +7027,15 @@
           return;
         }
         await softFreezeStartupBgTabs();
-        if (!hasVisibleAudibleTab()) {
-          triggerAsyncCacheShed(false);
-          await sleepMs(350);
-        }
         await sendStartupPurgeWithRetry(6, 600);
-        // Этап 2 (+2200 мс): доочистка после гидрации about:home / поисковиков / расширений
+        // Этап 2 (+2000 мс): доочистка после гидрации about:home / поисковиков / расширений
         w.setTimeout(() => {
-          runStartupFollowupStage(w, 120 * MB, 145 * MB, 210 * MB);
-        }, 2200);
-        // Этап 3 (+5500 мс): страховка от поздней гидрации восстановленной сессии / тяжёлых вкладок (400–500 МБ)
+          runStartupFollowupStage(w, 105 * MB, 120 * MB, 210 * MB);
+        }, 2000);
+        // Этап 3 (+5000 мс): страховка от поздней гидрации восстановленной сессии / тяжёлых вкладок
         w.setTimeout(() => {
-          runStartupFollowupStage(w, 125 * MB, 170 * MB, 230 * MB);
-        }, 5500);
+          runStartupFollowupStage(w, 105 * MB, 120 * MB, 230 * MB);
+        }, 5000);
       } catch {}
     };
     const w = Services.wm.getMostRecentWindow("navigator:browser");

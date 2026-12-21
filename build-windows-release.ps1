@@ -15,7 +15,7 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
 $env:PATH = "C:\Program Files\Rust stable GNU 1.100\bin;" + $env:PATH
-$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "C:\Users\rewot\AppData\Local\geckochrome-target" }
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $env:LOCALAPPDATA "geckochrome-target" }
 $env:CARGO_TARGET_DIR = $targetDir
 
 if (-not $SkipCargoBuild) {

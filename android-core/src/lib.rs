@@ -38,7 +38,7 @@ pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_n
     _class: JClass,
 ) -> jstring {
     let ver = format!(
-        "littlechrome-rust-core/1.1.7 (rules={})",
+        "littlechrome-rust-core/1.1.8 (rules={})",
         filter::blocked_domain_count()
     );
     new_jstring(&mut env, &ver)
@@ -174,6 +174,28 @@ pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_n
             pss_mb.max(0) as u32,
             private_dirty_mb.max(0) as u32,
             active_tabs.max(0) as u32,
+        ),
+        Err(_) => ACTION_NONE,
+    };
+    action as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeGovernorTickEx(
+    _env: JNIEnv,
+    _class: JClass,
+    pss_mb: jint,
+    private_dirty_mb: jint,
+    active_tabs: jint,
+    has_audible_media: jboolean,
+) -> jint {
+    let gov = ANDROID_GOVERNOR.get_or_init(|| Mutex::new(AndroidMemoryGovernor::new()));
+    let action = match gov.lock() {
+        Ok(mut guard) => guard.tick_with_context(
+            pss_mb.max(0) as u32,
+            private_dirty_mb.max(0) as u32,
+            active_tabs.max(0) as u32,
+            has_audible_media != JNI_FALSE,
         ),
         Err(_) => ACTION_NONE,
     };

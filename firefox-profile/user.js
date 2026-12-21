@@ -216,9 +216,9 @@ user_pref("widget.windows.mica", false);
 user_pref("widget.windows.mica.popups", 0);
 user_pref("browser.tabs.closeWindowWithLastTab", true);
 
-// --- 10. Упрощение процессов Gecko (без утечки D3D11 Commit) + плавность 165 Гц ---
+// --- 10. Упрощение процессов Gecko (без утечки D3D11 Commit) + высокая плавность интерфейса ---
 // Выделенный GPU-композитор WebRender (`layers.gpu-process.enabled = true`) предотвращает
-// утечку D3D11-текстур в Parent и держит 165 Гц без рывков, RDD включён для декодирования
+// утечку D3D11-текстур в Parent и обеспечивает плавную прокрутку, RDD включён для декодирования
 // видео (VP8/VP9/AV1/WebM), а WebExtensions / Socket / Utility / PrivilegedMozilla / ML отключены.
 user_pref("layers.gpu-process.enabled", true);
 user_pref("gfx.webrender.compositor", true);
@@ -249,6 +249,8 @@ user_pref("browser.ml.llama.hwInference", false);
 user_pref("fission.webContentIsolationStrategy", 0);
 user_pref("dom.ipc.processCount", 1);
 user_pref("dom.ipc.processCount.webIsolated", 1);
+user_pref("dom.ipc.processCount.webCOOP+COEP", 1);
+user_pref("dom.ipc.processCount.privilegedabout", 1);
 user_pref("dom.ipc.processCount.file", 1);
 user_pref("dom.ipc.processCount.webLargeAllocation", 1);
 user_pref("dom.ipc.processCount.privilegedmozilla", 1);
@@ -262,7 +264,7 @@ user_pref("dom.ipc.keepProcessesAlive.privilegedabout", 0);
 user_pref("browser.tabs.remote.warmup.enabled", false);
 user_pref("browser.tabs.remote.warmup.maxTabs", 0);
 user_pref("dom.serviceWorkers.idle_timeout", 3000);
-user_pref("dom.workers.maxPerDomain", 2);
+user_pref("dom.workers.maxPerDomain", 16);
 user_pref("media.autoplay.default", 5);
 user_pref("media.block-autoplay-until-in-foreground", true);
 user_pref("nglayout.enable_drag_images", false);
@@ -272,42 +274,44 @@ user_pref("browser.sessionhistory.max_total_viewers", 0);
 user_pref("browser.sessionhistory.max_entries", 8);
 user_pref("fission.bfcacheInParent", false);
 
-// Сбалансированные лимиты кэшей (мгновенная прогрузка картинок, низкий Commit и низкий CPU в Spotify)
+// Сбалансированные лимиты кэшей (быстрая прогрузка карт/тайлов WebRender и низкий пик GPU без CPU-пилы)
 user_pref("browser.cache.memory.enable", true);
-user_pref("browser.cache.memory.capacity", 2048);
-user_pref("browser.cache.memory.max_entry_size", 512);
+user_pref("browser.cache.memory.capacity", 4096);
+user_pref("browser.cache.memory.max_entry_size", 1024);
 user_pref("image.mem.discardable", true);
 user_pref("image.mem.animated.discardable", true);
-user_pref("image.mem.surfacecache.max_size_kb", 8192);
-user_pref("image.mem.surfacecache.min_expiration_ms", 30000);
+user_pref("image.mem.surfacecache.max_size_kb", 12288);
+user_pref("image.mem.surfacecache.min_expiration_ms", 6000);
 user_pref("image.mem.surfacecache.discard_factor", 2);
-user_pref("image.mem.max_decoded_image_kb", 8192);
+user_pref("image.mem.max_decoded_image_kb", 12288);
 user_pref("image.mem.decode_bytes_at_a_time", 524288);
-user_pref("image.mem.shared.unmap.min_expiration_ms", 30000);
+user_pref("image.mem.shared.unmap.min_expiration_ms", 5000);
 user_pref("image.mem.shared.unmap.force-enabled", true);
-user_pref("media.memory_cache_max_size", 6144);
-user_pref("media.memory_caches_combined_limit_kb", 12288);
+user_pref("media.memory_cache_max_size", 5120);
+user_pref("media.memory_caches_combined_limit_kb", 10240);
 user_pref("media.cache_size", 8192);
 user_pref("media.mediasource.eviction_threshold.audio", 2097152);
-user_pref("media.mediasource.eviction_threshold.video", 16777216);
+user_pref("media.mediasource.eviction_threshold.video", 12582912);
 user_pref("media.cache_readahead_limit", 8);
 user_pref("media.cache_resume_threshold", 4);
 user_pref("media.suspend-bkgnd-video.enabled", true);
-user_pref("gfx.canvas.accelerated", false);
-user_pref("gfx.canvas.accelerated.cache-items", 64);
-user_pref("gfx.canvas.accelerated.cache-size", 4);
-user_pref("gfx.webrender.low-memory", true);
-user_pref("gfx.webrender.picture-tile-width", 512);
-user_pref("gfx.webrender.picture-tile-height", 256);
-user_pref("gfx.webrender.max-shared-surface-size", 1024);
+user_pref("gfx.canvas.accelerated", true);
+user_pref("gfx.canvas.accelerated.cache-items", 256);
+user_pref("gfx.canvas.accelerated.cache-size", 8);
+user_pref("layers.max-active-gl-contexts", 4);
+user_pref("webgl.msaa-samples", 2);
+user_pref("webgl.max-warnings-per-context", 0);
+user_pref("gfx.webrender.low-memory", false);
+user_pref("gfx.webrender.max-shared-surface-size", 4096);
+user_pref("gfx.webrender.picture-tile-height", 512);
 user_pref("gfx.webrender.program-binary-disk", true);
 user_pref("gfx.webrender.max-partial-present-rects", 4);
 user_pref("gfx.content.skia-font-cache-size", 4);
 user_pref("layout.throttled_frame_rate", 1);
 user_pref("browser.cache.disk.smart_size.enabled", false);
-user_pref("browser.cache.disk.capacity", 65536);
+user_pref("browser.cache.disk.capacity", 32768);
 user_pref("browser.cache.disk.metadata_memory_limit", 256);
-user_pref("browser.cache.disk.max_entry_size", 8192);
+user_pref("browser.cache.disk.max_entry_size", 2048);
 user_pref("browser.cache.offline.enable", false);
 user_pref("network.buffer.cache.size", 32768);
 user_pref("network.buffer.cache.count", 48);
@@ -317,26 +321,28 @@ user_pref("network.http.max-persistent-connections-per-server", 8);
 user_pref("network.ssl_tokens_cache_capacity", 1024);
 user_pref("network.predictor.enabled", false);
 user_pref("network.predictor.enable-prefetch", false);
-user_pref("network.http.rcwn.enabled", false);
+user_pref("network.http.rcwn.enabled", true);
+// Отключаем QUIC/HTTP3 (UDP 443), который часто залипает на TUN/VPN-туннелях (убирает подвисание «Ожидание ответа…» и чёрные полосы на картах!)
+user_pref("network.http.http3.enable", false);
 user_pref("browser.tabs.remote.tabCacheSize", 0);
 
-// Сбалансированный SpiderMonkey GC + отзывчивый JIT (без stop-the-world компактации и срез GC <= 4 мс!)
+// Сбалансированный инкрементальный SpiderMonkey GC (без stop-the-world компактации и <= 1% CPU!)
 user_pref("javascript.options.mem.gc_compacting", false);
 user_pref("javascript.options.mem.gc_per_zone", true);
 user_pref("javascript.options.mem.gc_incremental", true);
 user_pref("javascript.options.mem.gc_balanced_heap_limits", true);
-user_pref("javascript.options.mem.gc_high_frequency_heap_growth_max", 150);
-user_pref("javascript.options.mem.gc_high_frequency_heap_growth_min", 120);
-user_pref("javascript.options.mem.gc_low_frequency_heap_growth", 130);
-user_pref("javascript.options.mem.high_water_mark", 48);
-user_pref("javascript.options.mem.gc_allocation_threshold_mb", 24);
+user_pref("javascript.options.mem.gc_high_frequency_heap_growth_max", 130);
+user_pref("javascript.options.mem.gc_high_frequency_heap_growth_min", 115);
+user_pref("javascript.options.mem.gc_low_frequency_heap_growth", 115);
+user_pref("javascript.options.mem.high_water_mark", 20);
+user_pref("javascript.options.mem.gc_allocation_threshold_mb", 10);
 user_pref("javascript.options.mem.gc_dynamic_heap_growth", true);
-user_pref("javascript.options.mem.gc_malloc_threshold_base_mb", 24);
+user_pref("javascript.options.mem.gc_malloc_threshold_base_mb", 10);
 user_pref("javascript.options.mem.gc_min_empty_chunk_count", 1);
-user_pref("javascript.options.mem.gc_max_empty_chunk_count", 2);
-user_pref("javascript.options.mem.nursery.max_kb", 8192);
+user_pref("javascript.options.mem.gc_max_empty_chunk_count", 1);
+user_pref("javascript.options.mem.nursery.max_kb", 2048);
 user_pref("javascript.options.mem.gc_incremental_slice_ms", 4);
-// Отключаем 60-секундный full-heap compacting GC по простою: на Spotify он поднимал +270 МБ за 1с и давал 6-7% CPU-пик!
+// Не запускаем принудительный compact_on_user_inactive, чтобы исключить 1–3% CPU-пики в простое и при медиа
 user_pref("javascript.options.compact_on_user_inactive", false);
 user_pref("javascript.options.compact_on_user_inactive_delay", 60000);
 user_pref("javascript.options.blinterp.threshold", 10);
@@ -344,9 +350,9 @@ user_pref("javascript.options.baselinejit.threshold", 500);
 user_pref("javascript.options.ion.threshold", 1500);
 user_pref("javascript.options.wasm_optimizingjit", true);
 user_pref("javascript.options.discardSystemSource", true);
-user_pref("memory.ghost_window_timeout_seconds", 30);
+user_pref("memory.ghost_window_timeout_seconds", 15);
 
-// Мягкое замедление фоновых таймеров (сохраняет лёгкие TCP/WebSocket соединения и снижает CPU в Spotify)
+// Мягкое замедление фоновых таймеров (сохраняет лёгкие TCP/WebSocket соединения и снижает фоновый CPU)
 user_pref("dom.min_background_timeout_value", 10000);
 user_pref("dom.min_background_timeout_value_without_budget_throttling", 5000);
 user_pref("dom.timeout.throttling_delay", 5000);
@@ -418,7 +424,7 @@ user_pref("browser.taskbar.lists.enabled", false);
 // Запрещаем Firefox перезаписывать AppUserModelID окна на "Firefox Developer Edition" на панели задач
 user_pref("taskbar.grouping.useprofile", false);
 user_pref("browser.shell.checkDefaultBrowser", false);
-// Гарантируем работу Widevine DRM (музыка Spotify / видео)
+// Гарантируем работу Widevine DRM (защищённое аудио и видео)
 user_pref("media.eme.enabled", true);
 user_pref("media.gmp-widevinecdm.enabled", true);
 user_pref("media.gmp-widevinecdm.visible", true);
@@ -435,7 +441,7 @@ user_pref("network.cookie.cookieBehavior.pbmode", 5);
 user_pref("browser.privatebrowsing.forceMediaMemoryCache", true);
 user_pref("privacy.fingerprintingProtection.pbmode", false);
 user_pref("privacy.trackingprotection.pbmode.enabled", false);
-// Совместимость с локальными помощниками Windows (Intel DSA, драйвер-агенты, локальные службы 127.0.0.1)
+// Совместимость с локальными помощниками и службами (127.0.0.1 / системные корневые сертификаты)
 user_pref("security.enterprise_roots.enabled", true);
 user_pref("dom.security.https_only_mode.upgrade_local", false);
 user_pref("network.lna.blocking", false);

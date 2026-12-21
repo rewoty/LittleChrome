@@ -207,7 +207,7 @@ mod tests {
     fn parses_chrome_csv_with_bom_quotes_and_multiline_notes() {
         let csv = "\u{FEFF}name,url,username,password,note\r\n\
             GitHub,https://github.com/login,alice@example.com,\"p@ss,with\"\"quotes\"\"\",\"Line 1\nLine 2\"\r\n\
-            ,https://open.spotify.com,bob,secret123,\r\n\
+            ,https://example.com,bob,secret123,\r\n\
             \r\n\
             ,,,,\r\n";
 
@@ -223,7 +223,7 @@ mod tests {
         assert_eq!(items[0].updated_at, 1_700_000_000_000);
         assert_eq!(items[0].id.len(), 36);
 
-        assert_eq!(items[1].name, "open.spotify.com");
+        assert_eq!(items[1].name, "example.com");
         assert_eq!(items[1].username, "bob");
         assert_eq!(items[1].password, "secret123");
     }

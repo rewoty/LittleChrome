@@ -40,6 +40,15 @@ pub fn find_firefox_binary(explicit: Option<&str>, project_root: Option<&Path>) 
 
     #[cfg(target_os = "windows")]
     {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(&local_app)
+                    .join("Programs")
+                    .join("LittleChrome")
+                    .join("runtime")
+                    .join(bundled_name),
+            );
+        }
         let roots = [
             std::env::var("ProgramFiles").ok(),
             std::env::var("ProgramFiles(x86)").ok(),
@@ -47,10 +56,10 @@ pub fn find_firefox_binary(explicit: Option<&str>, project_root: Option<&Path>) 
         ];
         let rels = [
             r"Mozilla Firefox\firefox.exe",
-            r"Firefox Developer Edition\firefox.exe",
-            r"Firefox Nightly\firefox.exe",
             r"LibreWolf\librewolf.exe",
             r"Waterfox\waterfox.exe",
+            r"Firefox Developer Edition\firefox.exe",
+            r"Firefox Nightly\firefox.exe",
         ];
         for root in roots.into_iter().flatten() {
             for rel in rels {

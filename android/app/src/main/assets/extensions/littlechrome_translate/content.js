@@ -409,9 +409,31 @@
     }
   }
 
+  const AUTO_TRANSLATE_EXCLUDED_HOSTS = [
+    "spotify.com",
+    "music.youtube.com",
+    "soundcloud.com",
+    "music.apple.com",
+    "deezer.com",
+    "tidal.com",
+    "music.yandex.ru",
+  ];
+
+  function isAutoTranslateExcludedHost() {
+    try {
+      const host = String(location.hostname || "").toLowerCase();
+      return AUTO_TRANSLATE_EXCLUDED_HOSTS.some((d) => host === d || host.endsWith("." + d));
+    } catch (_) {
+      return false;
+    }
+  }
+
   async function runTranslate(targetLang, force) {
     if (isPdfDocument()) {
       injectPdfScrollFix();
+      return "skip";
+    }
+    if (!force && isAutoTranslateExcludedHost()) {
       return "skip";
     }
     activeLang = targetLang || "ru";

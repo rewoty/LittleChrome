@@ -21,14 +21,6 @@ object UrlHelper {
         "google-analytics.com",
         "pagead2.googlesyndication.com",
         "sentry.io",
-        "canvaz.scdn.co",
-        "adeventtracker.spotify.com",
-        "analytics.spotify.com",
-        "log.spotify.com",
-        "log2.spotify.com",
-        "pixel.spotify.com",
-        "crashdump.spotify.com",
-        "bloodhound.spotify.com",
         "mc.yandex.ru",
         "an.yandex.ru",
         "ads.adfox.ru",
@@ -181,9 +173,6 @@ object UrlHelper {
             }
         }
         val path = uri.rawPath ?: ""
-        if (host.endsWith("spotify.com") && (path.contains("/ads/") || path.contains("/ad-logic/"))) {
-            return true
-        }
         for (frag in BLOCKED_PATH_FRAGMENTS) {
             if (path.contains(frag) && !host.endsWith("google.com") && !host.endsWith("googleapis.com")) {
                 return true

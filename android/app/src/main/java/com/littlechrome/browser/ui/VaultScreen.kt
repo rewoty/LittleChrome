@@ -459,7 +459,7 @@ private fun AddPasswordDialog(
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("Название (напр. Spotify)") },
+                    label = { Text("Название (напр. Example)") },
                     singleLine = true,
                 )
                 OutlinedTextField(

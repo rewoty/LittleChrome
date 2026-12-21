@@ -404,7 +404,7 @@ label span.accesskey {
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25) !important;
 }
 
-/* Chrome-style 165 Гц перетаскивание вкладок (полнооконный щит + аппаратный курсор за окном) */
+/* Chrome-style плавное перетаскивание вкладок (полнооконный щит + аппаратный курсор за окном) */
 :root[lc-tab-dragging="true"] #browser,
 :root[lc-tab-dragging="true"] #appcontent,
 :root[lc-tab-dragging="true"] #nav-bar,

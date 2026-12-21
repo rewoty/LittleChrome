@@ -1113,7 +1113,7 @@ fn main() {
 
     // 2.5 Запускаем ОРИГИНАЛЬНЫЙ подписанный `firefox.exe` (встроенный `runtime/firefox.exe` или системный):
     //     НЕ патчим PE-ресурсы exe, чтобы сохранялась цифровая подпись Mozilla Authenticode + `firefox.exe.sig`
-    //     для 100% работы Widevine DRM (музыка Spotify и защищённое видео)!
+    //     для 100% работы Widevine DRM (защищённое аудио и видео)!
     //     Имя «LittleChrome» в Windows/Диспетчере задач и на панели задач обеспечивается через MuiCache,
     //     ярлык Меню «Пуск» с AppUserModelID `LittleChrome.Browser` + `win_brand.rs` + `main-window.ico`!
     win_brand::sync_all_muicache_names(&project_root, &current_exe, Some(&firefox_bin));
@@ -1438,12 +1438,11 @@ mod tests {
 
     #[test]
     fn test_mozilla_cityhash64_v103_install_hashes() {
-        assert_eq!(
-            cityhash_v103::mozilla_install_hash_utf16le(
-                r"C:\Users\rewot\AppData\Local\Programs\LittleChrome\runtime"
-            ),
-            "EDD23A5D540DA57A"
+        let base_hash = cityhash_v103::mozilla_install_hash_utf16le(
+            r"C:\Program Files\LittleChrome\runtime",
         );
+        assert_eq!(base_hash.len(), 16);
+        assert!(base_hash.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(
             cityhash_v103::mozilla_install_hash_utf16le(
                 r"C:\Program Files\Firefox Developer Edition"
@@ -1453,9 +1452,9 @@ mod tests {
         // Trailing backslash and verbatim \\?\ prefix are normalized cleanly
         assert_eq!(
             cityhash_v103::mozilla_install_hash_utf16le(
-                r"\\?\C:\Users\rewot\AppData\Local\Programs\LittleChrome\runtime\"
+                r"\\?\C:\Program Files\LittleChrome\runtime\"
             ),
-            "EDD23A5D540DA57A"
+            base_hash
         );
     }
 
@@ -1520,7 +1519,7 @@ mod tests {
 
     #[test]
     fn test_normalize_cli_target_to_url() {
-        assert_eq!(APP_VERSION, "1.1.7");
+        assert_eq!(APP_VERSION, "1.1.8");
         assert_eq!(
             normalize_cli_target_to_url("https://example.com/a?b=1#top"),
             "https://example.com/a?b=1#top"

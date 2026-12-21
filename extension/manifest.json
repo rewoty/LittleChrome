@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "LittleChrome — Google и Менеджер паролей",
-  "version": "1.1.7",
+  "version": "1.1.8",
   "description": "Авторизация Google и встроенный E2E-менеджер паролей LittleChrome с автозаполнением как в Google Chrome.",
   "browser_specific_settings": {
     "gecko": {
@@ -40,12 +40,6 @@
     "default_popup": "popup.html"
   },
   "content_scripts": [
-    {
-      "matches": ["https://open.spotify.com/*"],
-      "js": ["lib/spotify-eco.js"],
-      "run_at": "document_start",
-      "all_frames": false
-    },
     {
       "matches": ["<all_urls>"],
       "js": ["content.js"],

@@ -385,8 +385,8 @@ mod tests {
             "https://duckduckgo.com/?q=rust+browser"
         );
         assert_eq!(
-            normalize_input_to_url("open.spotify.com", "tor", true),
-            "https://open.spotify.com"
+            normalize_input_to_url("example.com", "tor", true),
+            "https://example.com"
         );
         assert_eq!(
             normalize_input_to_url("192.168.1.10:8765/api", "google", false),

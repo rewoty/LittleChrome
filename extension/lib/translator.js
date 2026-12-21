@@ -14,12 +14,13 @@
     "TEXTAREA", "SVG", "MATH", "CANVAS", "IFRAME", "OBJECT", "EMBED", "TEMPLATE",
   ]);
   const AUTO_TRANSLATE_EXCLUDED_HOSTS = new Set([
-    "open.spotify.com",
     "music.youtube.com",
     "soundcloud.com",
     "music.apple.com",
     "deezer.com",
     "tidal.com",
+    "spotify.com",
+    "music.yandex.ru",
   ]);
   const LETTER_RE = /\p{L}/u;
 

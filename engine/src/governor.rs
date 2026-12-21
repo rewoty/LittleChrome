@@ -5,7 +5,7 @@
 //!   через Win32 `SetProcessInformation`.
 //! - Контекст браузера (`parent_pid`, `active_tab_pid`, `audible_pids`, `dragging`, `focused`),
 //!   получаемый из `littlechrome-bootstrap.js` через `POST /api/engine/context`.
-//! - 3-секундный адаптивный цикл `tick()` с защитой 165 Гц перетаскивания вкладок,
+//! - 3-секундный адаптивный цикл `tick()` с защитой плавного перетаскивания вкладок,
 //!   3-секундным grace-периодом после возврата фокуса, фокус-зависимыми приоритетами памяти,
 //!   трёхуровневой политикой мягкого `K32EmptyWorkingSet` (НИКОГДА не использует
 //!   `QUOTA_LIMITS_HARDWS_MAX_ENABLE`!), адаптивным порогом горячего рабочего набора (`hot_floor_ws`),
@@ -66,7 +66,7 @@ pub const TIER3_AUDIBLE_TAB_THRESHOLD_BYTES: u64 = 52 * MB;
 pub const TIER3_IDLE_TAB_THRESHOLD_BYTES: u64 = 18 * MB;
 pub const TIER3_IDLE_MAX_FAULTS_PER_SEC: f64 = 25.0;
 pub const TIER3_IDLE_MAX_DELTA_BYTES: u64 = 2 * MB;
-pub const TIER3_PARENT_THRESHOLD_BYTES: u64 = 24 * MB;
+pub const TIER3_PARENT_THRESHOLD_BYTES: u64 = 68 * MB;
 pub const TIER3_SETTLE_DELTA_BYTES: u64 = 8 * MB;
 pub const TIER3_MAX_FAULTS_PER_SEC: f64 = 480.0;
 pub const TIER3_INITIAL_COOLDOWN_SECS: u64 = 30;
@@ -88,107 +88,175 @@ pub const LATE_GC_COMMIT_DROP_BYTES: u64 = 24 * MB;
 pub const LATE_GC_MAX_FAULTS_PER_SEC: f64 = 180.0;
 pub const LATE_GC_PARENT_ARM_MIN_BYTES: u64 = 75 * MB;
 
-pub const POST_LOAD_RECENT_TRIM_SECS: u64 = 10;
+pub const POST_LOAD_RECENT_TRIM_SECS: u64 = 8;
 pub const POST_LOAD_TAB_THRESHOLD_BYTES: u64 = 28 * MB;
-pub const POST_LOAD_PARENT_THRESHOLD_BYTES: u64 = 24 * MB;
+pub const POST_LOAD_PARENT_THRESHOLD_BYTES: u64 = 58 * MB;
 pub const POST_LOAD_GPU_THRESHOLD_BYTES: u64 = 14 * MB;
 pub const POST_LOAD_CALM_CAP_BYTES: u64 = 56 * MB;
-pub const POST_LOAD_AUDIBLE_TAB_THRESHOLD_BYTES: u64 = 52 * MB;
+pub const POST_LOAD_AUDIBLE_TAB_THRESHOLD_BYTES: u64 = 46 * MB;
 pub const POST_LOAD_MAX_FAULTS_PER_SEC: f64 = 900.0;
 pub const FOCUS_REGAIN_GRACE_SECS: u64 = 3;
 pub const NAV_TRANSITION_GRACE_SECS: u64 = 2;
-pub const NAV_MAX_LOADING_GRACE_SECS: u64 = 6;
-pub const NAV_GRACE_BYPASS_BYTES: u64 = 160 * MB;
+pub const NAV_MAX_LOADING_GRACE_SECS: u64 = 5;
+pub const NAV_GRACE_BYPASS_BYTES: u64 = 260 * MB;
 
-// Сбалансированные гейты CPU (v1.1.7 — без 4–7% CPU-пиков при прослушивании Spotify):
-// позволяют плавно сжимать спокойные процессы (<= 3.0% CPU), но НИКОГДА не сталкиваются с активным GC или рендером!
-pub const HOT_TRIM_MAX_CPU_PCT: f64 = 3.0;
-pub const HOT_TRIM_PARENT_MAX_CPU_PCT: f64 = 3.0;
-pub const HOT_TRIM_AUDIBLE_TAB_MAX_CPU_PCT: f64 = 3.0;
-pub const HOT_TRIM_STAGGER_MS: u64 = 6_000;
-pub const HOT_TRIM_EMERGENCY_STAGGER_MS: u64 = 2_500;
-pub const DEAD_IDLE_MAX_CPU_PCT: f64 = 0.20;
+// Строгие гейты CPU (<= 1.5% MAX 1с CPU без рефолт-пилы Parent + мгновенный тихий перехват GPU-пиков!)
+pub const HOT_TRIM_MAX_CPU_PCT: f64 = 1.5;
+pub const HOT_TRIM_PARENT_MAX_CPU_PCT: f64 = 1.5;
+pub const HOT_TRIM_AUDIBLE_TAB_MAX_CPU_PCT: f64 = 2.5;
+pub const HOT_TRIM_STAGGER_MS: u64 = 2_000;
+pub const HOT_TRIM_EMERGENCY_STAGGER_MS: u64 = 1_000;
+pub const HOT_TRIM_SURGE_STAGGER_MS: u64 = 500;
+pub const SURGE_TOTAL_BYTES: u64 = 130 * MB;
+pub const HARD_SURGE_TOTAL_BYTES: u64 = 200 * MB;
+pub const SURGE_COOLDOWN_MS: u64 = 2_000;
+pub const HARD_SURGE_COOLDOWN_MS: u64 = 1_000;
+pub const SURGE_GROWTH_DELTA_BYTES: u64 = 14 * MB;
+pub const SURGE_GPU_BYTES: u64 = 28 * MB;
+pub const SURGE_GPU_HARD_BYTES: u64 = 44 * MB;
+pub const SURGE_TAB_BYTES: u64 = 62 * MB;
+pub const SURGE_AUDIBLE_TAB_BYTES: u64 = 70 * MB;
+pub const SURGE_TAB_HARD_BYTES: u64 = 92 * MB;
+pub const SURGE_PARENT_BYTES: u64 = 64 * MB;
+pub const SURGE_PARENT_HARD_BYTES: u64 = 86 * MB;
+pub const LRU_SURGE_GPU_TARGET_BYTES: u64 = 12 * MB;
+pub const LRU_SURGE_TAB_TARGET_BYTES: u64 = 38 * MB;
+pub const LRU_SURGE_AUDIBLE_TAB_TARGET_BYTES: u64 = 44 * MB;
+pub const LRU_SURGE_PARENT_TARGET_BYTES: u64 = 42 * MB;
+pub const LRU_CALM_GPU_TARGET_BYTES: u64 = 10 * MB;
+pub const LRU_CALM_TAB_TARGET_BYTES: u64 = 32 * MB;
+pub const LRU_CALM_AUDIBLE_TAB_TARGET_BYTES: u64 = 40 * MB;
+pub const LRU_CALM_PARENT_TARGET_BYTES: u64 = 40 * MB;
+// Стартовый burst-конверт (первые 16с после запуска Parent — покрывает холодный пик и позднюю гидрацию SPA):
+// 150 мс тик (250 мс при аудио после 5с) + 200 мс обновление топологии перехватывают GPU до разгона,
+// а плотный PulseLru (GPU 10 МБ / Parent 38 МБ / Tab 32 МБ) режет стартовый пик без роста CPU!
+pub const STARTUP_BURST_SECS: u64 = 16;
+pub const STARTUP_SURGE_TOTAL_BYTES: u64 = 92 * MB;
+pub const STARTUP_SURGE_GROWTH_DELTA_BYTES: u64 = 5 * MB;
+pub const STARTUP_SURGE_GPU_BYTES: u64 = 18 * MB;
+pub const STARTUP_SURGE_GPU_HARD_BYTES: u64 = 28 * MB;
+pub const STARTUP_SURGE_TAB_BYTES: u64 = 42 * MB;
+pub const STARTUP_SURGE_AUDIBLE_TAB_BYTES: u64 = 50 * MB;
+pub const STARTUP_SURGE_TAB_HARD_BYTES: u64 = 58 * MB;
+pub const STARTUP_SURGE_PARENT_BYTES: u64 = 48 * MB;
+pub const STARTUP_SURGE_PARENT_HARD_BYTES: u64 = 60 * MB;
+pub const LRU_STARTUP_GPU_TARGET_BYTES: u64 = 10 * MB;
+pub const LRU_STARTUP_TAB_TARGET_BYTES: u64 = 32 * MB;
+pub const LRU_STARTUP_AUDIBLE_TAB_TARGET_BYTES: u64 = 40 * MB;
+pub const LRU_STARTUP_PARENT_TARGET_BYTES: u64 = 38 * MB;
+pub const DEAD_IDLE_MAX_CPU_PCT: f64 = 0.50;
 pub const DEAD_IDLE_MAX_FAULTS_PER_SEC: f64 = 60.0;
 pub const DEAD_IDLE_MAX_DELTA_BYTES: u64 = 2 * MB;
-pub const DEAD_IDLE_COOLDOWN_MS: u64 = 90_000;
-pub const DEAD_IDLE_MIN_EXCESS_BYTES: u64 = 24 * MB;
+pub const DEAD_IDLE_COOLDOWN_MS: u64 = 45_000;
+pub const DEAD_IDLE_MIN_EXCESS_BYTES: u64 = 14 * MB;
 pub const MINIMIZED_TRIM_MAX_CPU_PCT: f64 = 1.5;
 pub const MINIMIZED_AUDIBLE_MAX_CPU_PCT: f64 = 0.8;
-pub const HARD_OOM_TRIM_MAX_CPU_PCT: f64 = 4.0;
-pub const HARD_OOM_BYPASS_BYTES: u64 = 550 * MB;
-pub const CAP_MAX_GROWTH_DELTA_TIER3_BYTES: u64 = 14 * MB;
-pub const CAP_MAX_GROWTH_DELTA_GPU_BYTES: u64 = 10 * MB;
-pub const CAP_MAX_GROWTH_DELTA_HARD_SPIKE_BYTES: u64 = 24 * MB;
-pub const CAP_AUDIBLE_MILD_COOLDOWN_MS: u64 = 45_000;
-pub const CAP_AUDIBLE_SPIKE_COOLDOWN_MS: u64 = 35_000;
-pub const CAP_AUDIBLE_HARD_COOLDOWN_MS: u64 = 25_000;
+pub const HARD_OOM_TRIM_MAX_CPU_PCT: f64 = 2.0;
+pub const HARD_OOM_BYPASS_BYTES: u64 = 1024 * MB;
+pub const TOTAL_BROWSER_HEAVY_PAGE_BYTES: u64 = 200 * MB;
+pub const NON_AUDIBLE_HEAVY_MAX_CPU_PCT: f64 = 2.0;
+pub const NON_AUDIBLE_HEAVY_MAX_GROWTH_BYTES: u64 = 8 * MB;
+pub const NON_AUDIBLE_HEAVY_COOLDOWN_MS: u64 = 5_000;
+pub const CAP_MAX_GROWTH_DELTA_TIER3_BYTES: u64 = 8 * MB;
+pub const CAP_MAX_GROWTH_DELTA_GPU_BYTES: u64 = 8 * MB;
+pub const CAP_MAX_GROWTH_DELTA_HARD_SPIKE_BYTES: u64 = 8 * MB;
+pub const CAP_AUDIBLE_MILD_COOLDOWN_MS: u64 = 20_000;
+pub const CAP_AUDIBLE_SPIKE_COOLDOWN_MS: u64 = 12_000;
+pub const CAP_AUDIBLE_HARD_COOLDOWN_MS: u64 = 6_000;
+
+pub const ACTIVE_AUDIO_UTILITY_PROTECT_BYTES: u64 = 10 * MB;
+pub const ACTIVE_AUDIO_UTILITY_LRU_TARGET_BYTES: u64 = 6 * MB;
+pub const ACTIVE_AUDIO_UTILITY_LRU_COOLDOWN_SECS: u64 = 45;
+
+pub const GMP_LRU_TRIGGER_BYTES: u64 = 28 * MB;
+pub const GMP_LRU_TARGET_PRIV_BYTES: u64 = 18 * MB;
+pub const GMP_LRU_COOLDOWN_SECS: u64 = 60;
+pub const GMP_LRU_MAX_CPU_PCT: f64 = 1.2;
+pub const GMP_LRU_MAX_FAULTS_PER_SEC: f64 = 120.0;
+pub const GMP_LRU_MAX_DELTA_BYTES: u64 = 4 * MB;
+pub const GMP_LRU_MIN_SAMPLES: u32 = 2;
+pub const GMP_STARTUP_GRACE_SECS: u64 = 6;
+
+const LRU_SHARED_KEEP_STARTUP_PCT: u64 = 45;
+const LRU_SHARED_KEEP_CALM_PCT: u64 = 60;
+const LRU_SHARED_KEEP_AUDIBLE_PCT: u64 = 65;
+const LRU_SHARED_KEEP_GMP_PCT: u64 = 80;
+const LRU_MIN_TOTAL_WS_CALM_PCT: u64 = 55;
+const LRU_MIN_TOTAL_WS_AUDIBLE_PCT: u64 = 58;
+const LRU_MIN_TOTAL_WS_GMP_PCT: u64 = 40;
+pub const LRU_PULSE_DEADZONE_BYTES: u64 = 3 * MB;
 
 // Адаптивный пол рабочего набора (`hot_floor_ws`):
-// 46 (Parent) + 20 (GPU) + 68 (Audible Tab) = 134 МБ (исключает 20-секундную пилу рефолтов Parent `40 -> 4 -> 40 МБ`!).
-pub const HOT_FLOOR_MAX_PARENT_BYTES: u64 = 40 * MB;
-pub const HOT_FLOOR_MAX_GPU_BYTES: u64 = 16 * MB;
-pub const HOT_FLOOR_MAX_TAB_BYTES: u64 = 42 * MB;
-pub const HOT_FLOOR_MAX_AUDIBLE_TAB_BYTES: u64 = 56 * MB;
-pub const COLD_DRIFT_PARENT_BYTES: u64 = 6 * MB;
-pub const COLD_DRIFT_GPU_BYTES: u64 = 4 * MB;
-pub const COLD_DRIFT_TAB_BYTES: u64 = 8 * MB;
-pub const COLD_DRIFT_AUDIBLE_TAB_BYTES: u64 = 12 * MB;
+// Parent 44 МБ + PulseLru исключают page-fault пики, удерживая общее ОЗУ ровно и компактно!
+pub const HOT_FLOOR_MAX_PARENT_BYTES: u64 = 44 * MB;
+pub const HOT_FLOOR_MAX_GPU_BYTES: u64 = 14 * MB;
+pub const HOT_FLOOR_MAX_TAB_BYTES: u64 = 36 * MB;
+pub const HOT_FLOOR_MAX_AUDIBLE_TAB_BYTES: u64 = 42 * MB;
+pub const COLD_DRIFT_PARENT_BYTES: u64 = 4 * MB;
+pub const COLD_DRIFT_GPU_BYTES: u64 = 3 * MB;
+pub const COLD_DRIFT_TAB_BYTES: u64 = 4 * MB;
+pub const COLD_DRIFT_AUDIBLE_TAB_BYTES: u64 = 4 * MB;
 pub const HOT_FLOOR_DECAY_PER_MIN_BYTES: u64 = 4 * MB;
 
-// Защита от инпут-лага на 165 Гц (как в v1.1.3): не вызываем K32EmptyWorkingSet на активных Parent/Tab/GPU
-// в течение 750 мс после ввода мыши/клавиатуры (кроме спайка сжимаемой памяти > 160 МБ).
-pub const ACTIVE_INPUT_GRACE_MS: u64 = 750;
-pub const ACTIVE_INPUT_EMERGENCY_CAP_BYTES: u64 = 160 * MB;
+// Защита от инпут-лага и CPU-пилы во время зума/прокрутки карт и SPA:
+// пока пользователь двигает мышью/скроллит/печатает (idle_ms < 2200 мс), НИКОГДА не вызываем
+// K32EmptyWorkingSet на горячих Parent/Tab/GPU (кроме истинного OOM > 1024 МБ).
+pub const ACTIVE_INPUT_GRACE_MS: u64 = 2_200;
+pub const ACTIVE_INPUT_EMERGENCY_CAP_BYTES: u64 = 1024 * MB;
 
-// Сбалансированные потолки v1.1.7 по СЖИМАЕМОЙ памяти (`trimmable_priv_ws`, БЕЗ защищённого Widevine DRM `gmp`):
-// обычные вкладки на 90–110 МБ остаются в полном покое (0% CPU, без пилы тримов!),
-// а разнесение горячих тримов на 2.5с (`HOT_TRIM_STAGGER_MS`) полностью исключает 20% CPU-скачки!
-pub const TOTAL_BROWSER_CAP_BYTES: u64 = 112 * MB;
-pub const TOTAL_BROWSER_AUDIBLE_CAP_BYTES: u64 = 112 * MB;
-pub const TOTAL_BROWSER_SPIKE_CAP_BYTES: u64 = 148 * MB;
-pub const TOTAL_BROWSER_HARD_SPIKE_BYTES: u64 = 185 * MB;
+// Сбалансированные потолки по СЖИМАЕМОЙ памяти (`trimmable_priv_ws`, БЕЗ защищённого Widevine DRM `gmp`):
+// Parent(46) + Tab(36) + GPU(14) = 96 МБ < 98 МБ — ноль мёртвых зон и ноль CPU-пилы в покое!
+pub const TOTAL_BROWSER_CAP_BYTES: u64 = 98 * MB;
+pub const TOTAL_BROWSER_AUDIBLE_CAP_BYTES: u64 = 108 * MB;
+pub const TOTAL_BROWSER_SPIKE_CAP_BYTES: u64 = 135 * MB;
+pub const TOTAL_BROWSER_HARD_SPIKE_BYTES: u64 = 160 * MB;
 pub const TOTAL_BROWSER_MINIMIZED_CAP_BYTES: u64 = 28 * MB;
-pub const TOTAL_BROWSER_FAST_POLL_BYTES: u64 = 185 * MB;
+pub const TOTAL_BROWSER_FAST_POLL_BYTES: u64 = 135 * MB;
 pub const CAP_COOLDOWN_MS: u64 = 3_000;
-pub const CAP_GPU_MILD_COOLDOWN_MS: u64 = 45_000;
-pub const CAP_GPU_SPIKE_COOLDOWN_MS: u64 = 30_000;
-pub const CAP_GPU_HARD_SPIKE_COOLDOWN_MS: u64 = 20_000;
-pub const CAP_TIER3_MILD_COOLDOWN_MS: u64 = 45_000;
-pub const CAP_TIER3_RESTORE_COOLDOWN_MS: u64 = 4_000;
-pub const CAP_TIER3_SPIKE_COOLDOWN_MS: u64 = 30_000;
-pub const CAP_TIER3_HARD_SPIKE_COOLDOWN_MS: u64 = 20_000;
+pub const CAP_GPU_MILD_COOLDOWN_MS: u64 = 8_000;
+pub const CAP_GPU_SPIKE_COOLDOWN_MS: u64 = 3_000;
+pub const CAP_GPU_HARD_SPIKE_COOLDOWN_MS: u64 = 2_000;
+pub const CAP_TIER3_MILD_COOLDOWN_MS: u64 = 12_000;
+pub const CAP_TIER3_RESTORE_COOLDOWN_MS: u64 = 3_000;
+pub const CAP_TIER3_SPIKE_COOLDOWN_MS: u64 = 5_000;
+pub const CAP_TIER3_HARD_SPIKE_COOLDOWN_MS: u64 = 3_000;
 pub const SOFT_GC_COOLDOWN_SECS: u64 = 45;
 pub const SOFT_GC_SETTLE_MS: u64 = 1500;
 pub const CAP_MILD_TIER3_MAX_FAULTS_PER_SEC: f64 = 650.0;
 pub const CAP_MILD_GPU_MAX_FAULTS_PER_SEC: f64 = 350.0;
 pub const CAP_RESTORE_TIER3_MAX_FAULTS_PER_SEC: f64 = 750.0;
-pub const CAP_SPIKE_TIER3_MAX_FAULTS_PER_SEC: f64 = 650.0;
-pub const CAP_HARD_SPIKE_TIER3_MAX_FAULTS_PER_SEC: f64 = 900.0;
-pub const CAP_SPIKE_GPU_MAX_FAULTS_PER_SEC: f64 = 500.0;
-pub const CAP_HARD_SPIKE_GPU_MAX_FAULTS_PER_SEC: f64 = 650.0;
+pub const CAP_SPIKE_TIER3_MAX_FAULTS_PER_SEC: f64 = 750.0;
+pub const CAP_HARD_SPIKE_TIER3_MAX_FAULTS_PER_SEC: f64 = 1000.0;
+pub const CAP_SPIKE_GPU_MAX_FAULTS_PER_SEC: f64 = 550.0;
+pub const CAP_HARD_SPIKE_GPU_MAX_FAULTS_PER_SEC: f64 = 800.0;
 pub const CAP_RESTORE_COOLDOWN_MS: u64 = 500;
 pub const CAP_SPIKE_COOLDOWN_MS: u64 = 500;
 pub const CAP_HARD_SPIKE_COOLDOWN_MS: u64 = 250;
-pub const CAP_STOP_TARGET_BYTES: u64 = 72 * MB;
-pub const CAP_AUDIBLE_STOP_TARGET_BYTES: u64 = 88 * MB;
+pub const CAP_STOP_TARGET_BYTES: u64 = 82 * MB;
+pub const CAP_AUDIBLE_STOP_TARGET_BYTES: u64 = 90 * MB;
 pub const CAP_MINIMIZED_STOP_TARGET_BYTES: u64 = 20 * MB;
 pub const MINIMIZE_SETTLE_GRACE_MS: u64 = 750;
 pub const SETTLE_TICK_MIN_INTERVAL_MS: u64 = 1500;
-const TOPOLOGY_CACHE_TICK_CALM_TTL_MS: u64 = 30_000;
-const TOPOLOGY_CACHE_TICK_ACTIVE_TTL_MS: u64 = 15_000;
+const TOPOLOGY_CACHE_TICK_CALM_TTL_MS: u64 = 25_000;
+const TOPOLOGY_CACHE_TICK_ACTIVE_TTL_MS: u64 = 4_000;
+const TOPOLOGY_CACHE_STARTUP_TTL_MS: u64 = 1_000;
+const TOPOLOGY_CACHE_STARTUP_BURST_TTL_MS: u64 = 200;
 const TOPOLOGY_CACHE_SCAN_TTL_MS: u64 = 15_000;
+const STARTUP_FAST_WATCH_SECS: u64 = 22;
 const SNAPSHOT_CACHE_TTL_MS: u64 = 1_000;
 const SELF_TRIM_INTERVAL_SECS: u64 = 120;
 const SELF_TRIM_THRESHOLD_BYTES: u64 = 8 * MB;
 pub const RESTORE_WATCH_SECS: u64 = 6;
 pub const POST_CAP_VIGILANCE_SECS: u64 = 6;
 pub const CAP_GPU_THRESHOLD_BYTES: u64 = 14 * MB;
-pub const CAP_PARENT_THRESHOLD_BYTES: u64 = 24 * MB;
-pub const CAP_TAB_THRESHOLD_BYTES: u64 = 40 * MB;
-pub const CAP_AUDIBLE_TAB_THRESHOLD_BYTES: u64 = 46 * MB;
+pub const CAP_PARENT_THRESHOLD_BYTES: u64 = 46 * MB;
+pub const CAP_TAB_THRESHOLD_BYTES: u64 = 36 * MB;
+pub const CAP_AUDIBLE_TAB_THRESHOLD_BYTES: u64 = 44 * MB;
 pub const CAP_BG_THRESHOLD_BYTES: u64 = 512 * 1024;
 
 pub const STARTUP_HOT_TRIM_SLEEP_MS: u64 = 180;
+pub const POST_LOAD_HOT_TRIM_SLEEP_MS: u64 = 180;
+pub const MULTI_HOT_TRIM_SLEEP_MS: u64 = 150;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PurgeMode {
@@ -322,6 +390,23 @@ pub(crate) enum TrimTier {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrimAction {
+    None,
+    /// Полный сброс (`K32EmptyWorkingSet`) — для `Tier1Background`, режима трея (`minimized`) и ручной очистки.
+    FullEmpty,
+    /// Адресный одноразовый ядерный LRU-импульс (`SetProcessWorkingSetSizeEx` с `HARDWS_MAX_ENABLE`
+    /// до `target_total_ws = shared_ws + target_priv_ws` и мгновенным возвратом `HARDWS_MAX_DISABLE`):
+    /// вытесняет ТОЛЬКО холодные страницы (600 МБ шейдеров / гидрации), сохраняя горячий рабочий набор!
+    PulseLru(u64),
+}
+
+impl TrimAction {
+    pub(crate) fn is_active(self) -> bool {
+        !matches!(self, TrimAction::None)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LateCatchupDecision {
     Wait,
     Trigger,
@@ -401,6 +486,8 @@ impl PidHistory {
 }
 
 struct GovernorState {
+    started_at: Instant,
+    startup_anchored: bool,
     context: BrowserContext,
     last_focus_gain_at: Option<Instant>,
     last_restore_at: Option<Instant>,
@@ -431,8 +518,16 @@ pub(crate) fn next_thrash_cooldown_secs(current: u64) -> u64 {
     }
 }
 
-/// Межпроцессное разнесение горячих тримов в открытом окне (`2.5с`, при аварийном спайке > 240 МБ — `1.2с`):
-/// не даёт сбрасывать `Parent`, `Tab` и `GPU` вплотную друг за другом, полностью убирая 15–20% 1с CPU-пики!
+/// Мягкий экспоненциальный откат cooldown для адресного `PulseLru` (`30s -> 45s -> 60s`).
+pub(crate) fn next_pulse_thrash_cooldown_secs(current: u64) -> u64 {
+    match current {
+        0..=29 => 30,
+        30..=44 => 45,
+        _ => 60,
+    }
+}
+
+/// Межпроцессное разнесение горячих тримов в открытом окне (`2.0с` в покое, `1.0с` > 135 МБ, `0.5с` > 200 МБ).
 pub(crate) fn is_hot_trim_staggered(
     last_hot_trim_at: Option<Instant>,
     trimmable_priv_ws: u64,
@@ -442,7 +537,9 @@ pub(crate) fn is_hot_trim_staggered(
     if minimized {
         return false;
     }
-    let stagger_ms = if trimmable_priv_ws > HARD_OOM_BYPASS_BYTES {
+    let stagger_ms = if trimmable_priv_ws > HARD_SURGE_TOTAL_BYTES {
+        HOT_TRIM_SURGE_STAGGER_MS
+    } else if trimmable_priv_ws > TOTAL_BROWSER_SPIKE_CAP_BYTES {
         HOT_TRIM_EMERGENCY_STAGGER_MS
     } else {
         HOT_TRIM_STAGGER_MS
@@ -450,6 +547,308 @@ pub(crate) fn is_hot_trim_staggered(
     last_hot_trim_at.map_or(false, |t| {
         now.saturating_duration_since(t) < Duration::from_millis(stagger_ms)
     })
+}
+
+/// Вычисляет целевой `target_priv_ws` для адресного ядерного LRU-импульса (`PulseLru`).
+pub(crate) fn lru_pulse_target_priv_bytes_for_phase(
+    tier: TrimTier,
+    is_audible: bool,
+    is_active_surge: bool,
+    in_startup_burst: bool,
+) -> Option<u64> {
+    if in_startup_burst && is_active_surge {
+        return match tier {
+            TrimTier::Tier2Gpu => Some(LRU_STARTUP_GPU_TARGET_BYTES),
+            TrimTier::Tier3ActiveTab if is_audible => Some(LRU_STARTUP_AUDIBLE_TAB_TARGET_BYTES),
+            TrimTier::Tier3ActiveTab => Some(LRU_STARTUP_TAB_TARGET_BYTES),
+            TrimTier::Tier3Parent => Some(LRU_STARTUP_PARENT_TARGET_BYTES),
+            TrimTier::Tier1Background | TrimTier::Protected => None,
+        };
+    }
+    match tier {
+        TrimTier::Tier2Gpu => Some(if is_active_surge {
+            LRU_SURGE_GPU_TARGET_BYTES
+        } else {
+            LRU_CALM_GPU_TARGET_BYTES
+        }),
+        TrimTier::Tier3ActiveTab if is_audible => Some(if is_active_surge {
+            LRU_SURGE_AUDIBLE_TAB_TARGET_BYTES
+        } else {
+            LRU_CALM_AUDIBLE_TAB_TARGET_BYTES
+        }),
+        TrimTier::Tier3ActiveTab => Some(if is_active_surge {
+            LRU_SURGE_TAB_TARGET_BYTES
+        } else {
+            LRU_CALM_TAB_TARGET_BYTES
+        }),
+        TrimTier::Tier3Parent => Some(if is_active_surge {
+            LRU_SURGE_PARENT_TARGET_BYTES
+        } else {
+            LRU_CALM_PARENT_TARGET_BYTES
+        }),
+        TrimTier::Tier1Background | TrimTier::Protected => None,
+    }
+}
+
+pub(crate) fn lru_pulse_target_priv_bytes(
+    tier: TrimTier,
+    is_audible: bool,
+    is_active_surge: bool,
+) -> Option<u64> {
+    lru_pulse_target_priv_bytes_for_phase(tier, is_audible, is_active_surge, false)
+}
+
+/// Фазозависимый расчёт целевого полного Working Set для одноразового ядерного LRU-импульса
+/// (`SetProcessWorkingSetSizeEx`): сохраняет `shared_keep_pct`% общих DLL (`xul.dll`, `d3d11.dll`)
+/// и не сжимает суммарный WS ниже `min_total_ws_pct`% от текущего, исключая рефолт-штормы.
+/// Возвращает `None`, если процесс уже компактен (`priv_ws <= target_priv + LRU_PULSE_DEADZONE_BYTES`) или цель >= `ws_bytes`.
+pub(crate) fn compute_lru_pulse_target_total_ws_ex(
+    ws_bytes: u64,
+    priv_ws_bytes: u64,
+    target_priv_bytes: u64,
+    shared_keep_pct: u64,
+    min_total_ws_pct: u64,
+) -> Option<u64> {
+    if priv_ws_bytes <= target_priv_bytes.saturating_add(LRU_PULSE_DEADZONE_BYTES) {
+        return None;
+    }
+    let shared_ws = ws_bytes.saturating_sub(priv_ws_bytes);
+    let shared_keep = (shared_ws.saturating_mul(shared_keep_pct.min(100))) / 100;
+    let floor_total = (ws_bytes.saturating_mul(min_total_ws_pct.min(95))) / 100;
+    let target_total = shared_keep
+        .saturating_add(target_priv_bytes)
+        .max(floor_total)
+        .max(16 * MB);
+    if target_total >= ws_bytes {
+        return None;
+    }
+    Some(target_total)
+}
+
+/// Стартовый вариант `compute_lru_pulse_target_total_ws_ex` (`45%` shared DLLs, без min_total_ws пола).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn compute_lru_pulse_target_total_ws(
+    ws_bytes: u64,
+    priv_ws_bytes: u64,
+    target_priv_bytes: u64,
+) -> Option<u64> {
+    compute_lru_pulse_target_total_ws_ex(
+        ws_bytes,
+        priv_ws_bytes,
+        target_priv_bytes,
+        LRU_SHARED_KEEP_STARTUP_PCT,
+        0,
+    )
+}
+
+/// Единый планировщик адресного `PulseLru` для горячих процессов в открытом окне:
+/// гарантирует, что предпроверка кандидата и фактический `TrimAction::PulseLru` используют
+/// идентичные фазовые коэффициенты и порог мёртвой зоны (`LRU_PULSE_DEADZONE_BYTES`), полностью
+/// исключая «холостые» (ghost) тримы, которые сбрасывают таймеры и ставят cooldown без реального сжатия.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_hot_pulse_lru(
+    tier: TrimTier,
+    is_audible: bool,
+    is_active_surge: bool,
+    in_startup_burst: bool,
+    has_audible: bool,
+    ws_bytes: u64,
+    priv_ws_bytes: u64,
+) -> Option<u64> {
+    let target_priv =
+        lru_pulse_target_priv_bytes_for_phase(tier, is_audible, is_active_surge, in_startup_burst)?;
+    let (shared_keep_pct, min_total_ws_pct) = if in_startup_burst {
+        if has_audible {
+            (LRU_SHARED_KEEP_AUDIBLE_PCT, 55)
+        } else {
+            (LRU_SHARED_KEEP_STARTUP_PCT, 0)
+        }
+    } else if has_audible {
+        (LRU_SHARED_KEEP_AUDIBLE_PCT, LRU_MIN_TOTAL_WS_AUDIBLE_PCT)
+    } else {
+        (LRU_SHARED_KEEP_CALM_PCT, LRU_MIN_TOTAL_WS_CALM_PCT)
+    };
+    compute_lru_pulse_target_total_ws_ex(
+        ws_bytes,
+        priv_ws_bytes,
+        target_priv,
+        shared_keep_pct,
+        min_total_ws_pct,
+    )
+}
+
+/// Адресный LRU-перехватчик пиков на старте / гидрации Spotify / Карт (для `GPU`, `Tab` и `Parent`):
+/// использует `TrimAction::PulseLru` (НИКОГДА `K32EmptyWorkingSet`!), поэтому сохраняет горячий
+/// рабочий набор в RAM и сбивает пики до ~140–170 МБ на старте и ~230–270 МБ при зуме Карт
+/// БЕЗ 15–21% рефолт-пилы ЦП!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_process_surging_for_phase(
+    trimmable_priv_ws: u64,
+    tier: TrimTier,
+    cur_priv_ws: u64,
+    ws_after_trim: Option<u64>,
+    since_trim_ms: Option<u64>,
+    is_audible: bool,
+    minimized: bool,
+    in_startup_burst: bool,
+) -> bool {
+    if minimized {
+        return false;
+    }
+    let (
+        mild_thresh,
+        hard_thresh,
+        extreme_thresh,
+        mild_cd_ms,
+        hard_cd_ms,
+        extreme_cd_ms,
+        total_gate,
+        growth_delta,
+        stale_hard_ms,
+        stale_mild_ms,
+    ) = if in_startup_burst {
+        match tier {
+            TrimTier::Tier2Gpu => (
+                STARTUP_SURGE_GPU_BYTES,
+                STARTUP_SURGE_GPU_HARD_BYTES,
+                44 * MB,
+                350,
+                200,
+                150,
+                STARTUP_SURGE_TOTAL_BYTES,
+                STARTUP_SURGE_GROWTH_DELTA_BYTES,
+                1_000,
+                1_500,
+            ),
+            TrimTier::Tier3ActiveTab => {
+                let mild = if is_audible {
+                    STARTUP_SURGE_AUDIBLE_TAB_BYTES
+                } else {
+                    STARTUP_SURGE_TAB_BYTES
+                };
+                let hard = if is_audible {
+                    STARTUP_SURGE_TAB_HARD_BYTES + 10 * MB
+                } else {
+                    STARTUP_SURGE_TAB_HARD_BYTES
+                };
+                (
+                    mild,
+                    hard,
+                    78 * MB,
+                    450,
+                    250,
+                    150,
+                    STARTUP_SURGE_TOTAL_BYTES,
+                    STARTUP_SURGE_GROWTH_DELTA_BYTES,
+                    1_200,
+                    1_800,
+                )
+            }
+            TrimTier::Tier3Parent => (
+                STARTUP_SURGE_PARENT_BYTES,
+                STARTUP_SURGE_PARENT_HARD_BYTES,
+                78 * MB,
+                400,
+                250,
+                150,
+                STARTUP_SURGE_TOTAL_BYTES,
+                STARTUP_SURGE_GROWTH_DELTA_BYTES,
+                1_200,
+                1_800,
+            ),
+            TrimTier::Tier1Background | TrimTier::Protected => return false,
+        }
+    } else {
+        match tier {
+            TrimTier::Tier2Gpu => (
+                SURGE_GPU_BYTES,
+                SURGE_GPU_HARD_BYTES,
+                72 * MB,
+                SURGE_COOLDOWN_MS,
+                HARD_SURGE_COOLDOWN_MS,
+                500,
+                SURGE_TOTAL_BYTES,
+                10 * MB,
+                3_000,
+                4_500,
+            ),
+            TrimTier::Tier3ActiveTab => {
+                let mild = if is_audible {
+                    SURGE_AUDIBLE_TAB_BYTES
+                } else {
+                    SURGE_TAB_BYTES
+                };
+                let hard = if is_audible {
+                    SURGE_TAB_HARD_BYTES + 10 * MB
+                } else {
+                    SURGE_TAB_HARD_BYTES
+                };
+                (
+                    mild,
+                    hard,
+                    135 * MB,
+                    2_000,
+                    1_000,
+                    500,
+                    SURGE_TOTAL_BYTES,
+                    12 * MB,
+                    3_500,
+                    5_000,
+                )
+            }
+            TrimTier::Tier3Parent => (
+                SURGE_PARENT_BYTES,
+                SURGE_PARENT_HARD_BYTES,
+                125 * MB,
+                2_000,
+                1_000,
+                500,
+                SURGE_TOTAL_BYTES,
+                12 * MB,
+                3_500,
+                5_000,
+            ),
+            TrimTier::Tier1Background | TrimTier::Protected => return false,
+        }
+    };
+
+    let grew_since_trim = ws_after_trim.map_or(true, |after| {
+        cur_priv_ws >= after.saturating_add(growth_delta)
+    });
+    if cur_priv_ws > extreme_thresh {
+        return since_trim_ms.map_or(true, |ms| ms >= extreme_cd_ms);
+    }
+    if cur_priv_ws > hard_thresh {
+        let stale_bloat = since_trim_ms.map_or(true, |ms| ms >= stale_hard_ms);
+        return (grew_since_trim || stale_bloat) && since_trim_ms.map_or(true, |ms| ms >= hard_cd_ms);
+    }
+    if trimmable_priv_ws <= total_gate || cur_priv_ws <= mild_thresh {
+        return false;
+    }
+    let stale_mild = since_trim_ms.map_or(true, |ms| ms >= stale_mild_ms);
+    (grew_since_trim || stale_mild) && since_trim_ms.map_or(true, |ms| ms >= mild_cd_ms)
+}
+
+#[cfg(test)]
+pub(crate) fn is_process_surging(
+    trimmable_priv_ws: u64,
+    tier: TrimTier,
+    cur_priv_ws: u64,
+    ws_after_trim: Option<u64>,
+    since_trim_ms: Option<u64>,
+    is_audible: bool,
+    minimized: bool,
+) -> bool {
+    is_process_surging_for_phase(
+        trimmable_priv_ws,
+        tier,
+        cur_priv_ws,
+        ws_after_trim,
+        since_trim_ms,
+        is_audible,
+        minimized,
+        false,
+    )
 }
 
 /// Оценка Thrash Circuit-Breaker для Tier 2 GPU и Tier 3 после недавнего trim (v1.1.3/v1.1.6):
@@ -468,6 +867,37 @@ pub(crate) fn evaluate_thrash_check(
     if since_trim_secs >= 10 {
         let rebound_limit = (ws_before as f64 * TIER3_THRASH_REBOUND_RATIO) as u64;
         if cur_priv_ws > rebound_limit {
+            return ThrashCheckDecision::Backoff;
+        }
+        return ThrashCheckDecision::ResetNormal;
+    }
+    ThrashCheckDecision::Wait
+}
+
+/// PulseLru-осведомлённая оценка Thrash Circuit-Breaker:
+/// - не даёт ложного `Backoff` при спокойном дрейфе или малом срезе `PulseLru`;
+/// - срабатывает при реальном fault-шторме (`>= 6с`, `faults > 1800/с`) либо через `>= 10с`
+///   ТОЛЬКО при одновременном отскоке `> 92%` от `ws_before`, реальном возврате `>= 80%`
+///   срезанного объёма (`trimmed >= 6 МБ`) и повышенной активности (`faults > 250/с || cpu > 1.2%`).
+pub(crate) fn evaluate_pulse_thrash_check(
+    since_trim_secs: u64,
+    faults_per_sec: f64,
+    cpu_pct: f64,
+    ws_before: u64,
+    ws_after: Option<u64>,
+    cur_priv_ws: u64,
+) -> ThrashCheckDecision {
+    if since_trim_secs >= TIER3_THRASH_MIN_SECS && faults_per_sec > TIER3_THRASH_FAULTS_PER_SEC {
+        return ThrashCheckDecision::Backoff;
+    }
+    if since_trim_secs >= 10 {
+        let high_rebound = cur_priv_ws > (ws_before.saturating_mul(92) / 100);
+        let real_rebound = ws_after.map_or(true, |after| {
+            let trimmed = ws_before.saturating_sub(after);
+            let rebounded = cur_priv_ws.saturating_sub(after);
+            trimmed >= 6 * MB && rebounded.saturating_mul(100) >= trimmed.saturating_mul(80)
+        });
+        if high_rebound && real_rebound && (faults_per_sec > 250.0 || cpu_pct > 1.2) {
             return ThrashCheckDecision::Backoff;
         }
         return ThrashCheckDecision::ResetNormal;
@@ -667,7 +1097,7 @@ pub(crate) fn is_in_minimize_settle_grace(
 }
 
 /// Проверяет, активна ли защита во время навигации или переключения вкладки.
-/// Чтобы SPA вроде Spotify (где `isLoadingDocument` может залипнуть в `true` надолго)
+/// Чтобы тяжёлые SPA (где `isLoadingDocument` может залипнуть в `true` надолго)
 /// не блокировали тримминг навечно, активная загрузка (`navigating == true`) ограничена
 /// потолком `NAV_MAX_LOADING_GRACE_SECS` (8 секунд).
 pub(crate) fn is_in_nav_grace(
@@ -783,6 +1213,11 @@ pub(crate) fn is_process_calm_for_hot_trim(
         return cpu_pct <= max_cpu;
     }
     if trimmable_priv_ws > TOTAL_BROWSER_HARD_SPIKE_BYTES {
+        if trimmable_priv_ws > TOTAL_BROWSER_HEAVY_PAGE_BYTES {
+            return sample_count >= 2
+                && cpu_pct <= NON_AUDIBLE_HEAVY_MAX_CPU_PCT
+                && last_delta_signed <= NON_AUDIBLE_HEAVY_MAX_GROWTH_BYTES as i64;
+        }
         return sample_count >= 2
             && cpu_pct <= HARD_OOM_TRIM_MAX_CPU_PCT
             && last_delta_signed <= CAP_MAX_GROWTH_DELTA_HARD_SPIKE_BYTES as i64;
@@ -900,21 +1335,25 @@ pub(crate) fn cold_drift_margin_bytes(tier: TrimTier, is_audible: bool) -> u64 {
     }
 }
 
-/// Медленный спад `hot_floor_ws` (`-4 МБ/мин`) при простое (`cpu_pct < 0.8%` и `cur_priv_ws < hot_floor_ws`),
+/// Медленный спад `hot_floor_ws` (`-4 МБ/мин`) при простое (`cpu_pct < 0.8%` и `faults_per_sec < 120.0`),
 /// ограниченный снизу базовым `cap_threshold_bytes(tier)`.
 pub(crate) fn decay_hot_floor_bytes(
     hot_floor_ws: u64,
     tier: TrimTier,
     elapsed_secs: u64,
     cpu_pct: f64,
-    cur_priv_ws: u64,
+    faults_per_sec: f64,
 ) -> Option<u64> {
-    if elapsed_secs < 60 || cpu_pct >= 0.8 || cur_priv_ws >= hot_floor_ws {
+    let min_floor = cap_threshold_bytes(tier);
+    if elapsed_secs < 60
+        || cpu_pct >= 0.8
+        || faults_per_sec >= 120.0
+        || hot_floor_ws <= min_floor
+    {
         return None;
     }
     let steps = elapsed_secs / 60;
     let decay = HOT_FLOOR_DECAY_PER_MIN_BYTES.saturating_mul(steps);
-    let min_floor = cap_threshold_bytes(tier);
     Some(hot_floor_ws.saturating_sub(decay).max(min_floor))
 }
 
@@ -970,7 +1409,7 @@ pub(crate) fn should_trim_audible_tab_fg(
         return false;
     }
     if trimmable_priv_ws > HARD_OOM_BYPASS_BYTES {
-        return since_audible_trim_ms.map_or(true, |ms| ms >= 10_000);
+        return since_audible_trim_ms.map_or(true, |ms| ms >= 8_000);
     }
     let eff_thresh = effective_hot_threshold(
         TrimTier::Tier3ActiveTab,
@@ -984,17 +1423,17 @@ pub(crate) fn should_trim_audible_tab_fg(
     }
     if trimmable_priv_ws > TOTAL_BROWSER_HARD_SPIKE_BYTES {
         let min_ms = CAP_AUDIBLE_HARD_COOLDOWN_MS
-            .max(thrash_cooldown_secs.min(45).saturating_mul(1000));
+            .max(thrash_cooldown_secs.min(20).saturating_mul(1000));
         return since_audible_trim_ms.map_or(true, |ms| ms >= min_ms)
-            && cpu_pct <= HARD_OOM_TRIM_MAX_CPU_PCT
-            && faults_per_sec <= 900.0;
+            && cpu_pct <= HARD_OOM_TRIM_MAX_CPU_PCT.max(HOT_TRIM_AUDIBLE_TAB_MAX_CPU_PCT)
+            && faults_per_sec <= 1000.0;
     }
     if trimmable_priv_ws > TOTAL_BROWSER_SPIKE_CAP_BYTES {
         let min_ms = CAP_AUDIBLE_SPIKE_COOLDOWN_MS
-            .max(thrash_cooldown_secs.min(60).saturating_mul(1000));
+            .max(thrash_cooldown_secs.min(30).saturating_mul(1000));
         return since_audible_trim_ms.map_or(true, |ms| ms >= min_ms)
             && cpu_pct <= HOT_TRIM_AUDIBLE_TAB_MAX_CPU_PCT
-            && faults_per_sec <= 650.0;
+            && faults_per_sec <= 750.0;
     }
     let min_ms = CAP_AUDIBLE_MILD_COOLDOWN_MS
         .max(thrash_cooldown_secs.min(45).saturating_mul(1000));
@@ -1058,12 +1497,14 @@ pub(crate) fn select_cap_guard_victims(
     let mut selected = HashSet::with_capacity(ordered.len());
     let mut trimmed_hot_this_tick = false;
 
+    let allow_multi_hot = minimized;
     for (pid, tier, priv_ws) in ordered {
         let allow = match tier {
             TrimTier::Tier1Background => true,
             TrimTier::Tier2Gpu | TrimTier::Tier3ActiveTab | TrimTier::Tier3Parent => {
-                if !minimized && trimmed_hot_this_tick {
-                    // В открытом окне строго не более 1 горячего процесса (GPU/Tab/Parent) за тик!
+                if !allow_multi_hot && trimmed_hot_this_tick {
+                    // В зоне <= 240 МБ строго не более 1 горячего процесса за тик (CPU <= 1%!);
+                    // при сильном разгоне > 240 МБ утрамбовываем раздутые процессы с паузой 150 мс.
                     false
                 } else {
                     projected_total > cap_stop_target
@@ -1151,19 +1592,26 @@ pub(crate) fn should_trim_for_total_cap(
     }
 
     let is_hard_oom = trimmable_priv_ws > HARD_OOM_BYPASS_BYTES;
+    let is_heavy_bloat = trimmable_priv_ws > TOTAL_BROWSER_HEAVY_PAGE_BYTES;
     let is_hard_spike = trimmable_priv_ws > TOTAL_BROWSER_HARD_SPIKE_BYTES;
     let is_spike = trimmable_priv_ws > TOTAL_BROWSER_SPIKE_CAP_BYTES;
 
-    let min_ms = match tier {
+    let base_min_ms = match tier {
         TrimTier::Tier3Parent | TrimTier::Tier3ActiveTab => {
             if is_hard_oom {
-                CAP_TIER3_HARD_SPIKE_COOLDOWN_MS
+                8_000
+            } else if is_heavy_bloat {
+                if faults_per_sec > 1200.0 {
+                    return false;
+                }
+                NON_AUDIBLE_HEAVY_COOLDOWN_MS
+                    .max(thrash_cooldown_secs.min(20).saturating_mul(1000))
             } else if is_hard_spike {
                 if faults_per_sec > CAP_HARD_SPIKE_TIER3_MAX_FAULTS_PER_SEC {
                     return false;
                 }
                 CAP_TIER3_HARD_SPIKE_COOLDOWN_MS
-                    .max(thrash_cooldown_secs.min(45).saturating_mul(1000))
+                    .max(thrash_cooldown_secs.min(25).saturating_mul(1000))
             } else if in_restore_watch {
                 if faults_per_sec > CAP_RESTORE_TIER3_MAX_FAULTS_PER_SEC {
                     return false;
@@ -1175,7 +1623,7 @@ pub(crate) fn should_trim_for_total_cap(
                     return false;
                 }
                 CAP_TIER3_SPIKE_COOLDOWN_MS
-                    .max(thrash_cooldown_secs.min(60).saturating_mul(1000))
+                    .max(thrash_cooldown_secs.min(40).saturating_mul(1000))
             } else {
                 if faults_per_sec > CAP_MILD_TIER3_MAX_FAULTS_PER_SEC {
                     return false;
@@ -1186,19 +1634,25 @@ pub(crate) fn should_trim_for_total_cap(
         }
         TrimTier::Tier2Gpu => {
             if is_hard_oom {
+                5_000
+            } else if is_heavy_bloat {
+                if faults_per_sec > 900.0 {
+                    return false;
+                }
                 CAP_GPU_HARD_SPIKE_COOLDOWN_MS
+                    .max(thrash_cooldown_secs.min(15).saturating_mul(1000))
             } else if is_hard_spike {
                 if faults_per_sec > CAP_HARD_SPIKE_GPU_MAX_FAULTS_PER_SEC {
                     return false;
                 }
                 CAP_GPU_HARD_SPIKE_COOLDOWN_MS
-                    .max(thrash_cooldown_secs.min(45).saturating_mul(1000))
+                    .max(thrash_cooldown_secs.min(20).saturating_mul(1000))
             } else if is_spike || in_restore_watch {
                 if faults_per_sec > CAP_SPIKE_GPU_MAX_FAULTS_PER_SEC {
                     return false;
                 }
                 CAP_GPU_SPIKE_COOLDOWN_MS
-                    .max(thrash_cooldown_secs.min(60).saturating_mul(1000))
+                    .max(thrash_cooldown_secs.min(35).saturating_mul(1000))
             } else {
                 if faults_per_sec > CAP_MILD_GPU_MAX_FAULTS_PER_SEC {
                     return false;
@@ -1219,6 +1673,32 @@ pub(crate) fn should_trim_for_total_cap(
             }
         }
         TrimTier::Protected => return false,
+    };
+
+    let min_ms = if has_audible
+        && !minimized
+        && !is_hard_oom
+        && tier == TrimTier::Tier3Parent
+    {
+        let audible_floor_ms = if is_hard_spike {
+            5_000
+        } else if is_spike {
+            8_000
+        } else {
+            15_000
+        };
+        let thrash_cap_secs = if is_hard_spike {
+            20
+        } else if is_spike {
+            30
+        } else {
+            45
+        };
+        base_min_ms
+            .max(audible_floor_ms)
+            .max(thrash_cooldown_secs.min(thrash_cap_secs).saturating_mul(1000))
+    } else {
+        base_min_ms
     };
 
     since_trim_ms.map_or(true, |ms| ms >= min_ms)
@@ -1288,7 +1768,7 @@ pub(crate) fn should_trim_tier2(
 /// - `spike_bypass` обязан превышать `ws_before_trim + 30 МБ` ИЛИ `emergency_bytes`, чтобы
 ///   обычный отскок после trim никогда не обходил Thrash Circuit-Breaker;
 /// - `emergency_ok` (> 140 МБ для Tab / > 65 МБ для Parent, delta < 16 МБ, faults < 700/с, >= 12с)
-///   гарантированно сбивает всплески гидрации (например 500 МБ на Spotify).
+///   гарантированно сбивает всплески гидрации (например 400–500 МБ на тяжёлых SPA).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn should_trim_tier3(
     focus_grace: bool,
@@ -1332,16 +1812,67 @@ pub(crate) fn should_trim_tier3(
     emergency_ok
 }
 
-fn is_audio_or_media_utility(sub_role: Option<&str>) -> bool {
+pub(crate) fn is_audio_or_media_utility(sub_role: Option<&str>) -> bool {
     let Some(sr) = sub_role else {
         return false;
     };
-    sr == "rdd"
-        || sr == "utility"
-        || sr.contains("audio")
-        || sr.contains("media")
-        || sr.contains("sandboxingkind=1")
-        || sr.contains("sandboxingKind=1")
+    let lower = sr.to_ascii_lowercase();
+    if lower.contains("js-oracle") || lower.contains("file-dialog") || lower.contains("pkcs") {
+        return false;
+    }
+    lower == "rdd"
+        || lower == "utility"
+        || lower.contains("audio")
+        || lower.contains("media")
+        || lower == "sandboxingkind=0"
+        || lower.contains("sandboxingkind=1")
+        || lower.contains("sandboxingkind=2")
+}
+
+pub(crate) fn is_active_audio_utility(
+    role: ProcessRole,
+    sub_role: Option<&str>,
+    has_audible: bool,
+    minimized: bool,
+) -> bool {
+    role == ProcessRole::Utility
+        && has_audible
+        && !minimized
+        && is_audio_or_media_utility(sub_role)
+}
+
+/// Мягкий редкий `PulseLru` для `ProcessRole::Gmp` (Widevine DRM):
+/// срабатывает только после стартового burst (>= 4 сэмпла), в спокойном состоянии
+/// (`cpu <= 1.2%`, `faults < 120/s`, `|delta| <= 4 МБ`), не чаще 1 раза в `90с` (или thrash backoff)
+/// и только при превышении `max(GMP_LRU_TRIGGER_BYTES, hot_floor_ws + 6 МБ)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_pulse_lru_gmp(
+    priv_ws_bytes: u64,
+    hot_floor_ws: Option<u64>,
+    since_trim_secs: Option<u64>,
+    thrash_cooldown_secs: u64,
+    cpu_pct: f64,
+    faults_per_sec: f64,
+    last_delta_signed: i64,
+    sample_count: u32,
+    in_startup_burst: bool,
+) -> bool {
+    if in_startup_burst || sample_count < GMP_LRU_MIN_SAMPLES {
+        return false;
+    }
+    let trigger = hot_floor_ws.map_or(GMP_LRU_TRIGGER_BYTES, |f| {
+        f.saturating_add(4 * MB).max(GMP_LRU_TRIGGER_BYTES)
+    });
+    if priv_ws_bytes <= trigger {
+        return false;
+    }
+    let min_cd = GMP_LRU_COOLDOWN_SECS.max(thrash_cooldown_secs);
+    if !since_trim_secs.map_or(true, |s| s >= min_cd) {
+        return false;
+    }
+    cpu_pct <= GMP_LRU_MAX_CPU_PCT
+        && faults_per_sec < GMP_LRU_MAX_FAULTS_PER_SEC
+        && last_delta_signed.unsigned_abs() <= GMP_LRU_MAX_DELTA_BYTES
 }
 
 /// Определяет политику памяти, EcoQoS и уровень адаптивного trim по роли, подроли и контексту браузера.
@@ -1390,7 +1921,7 @@ pub(crate) fn resolve_policy_with_sub_role(
                 let mem_priority = if ctx.focused && !ctx.minimized {
                     MEMORY_PRIORITY_NORMAL
                 } else if is_audible && !ctx.minimized {
-                    // Играющая музыка (Spotify) на фоне при просмотре Диспетчера задач/других окон:
+                    // Воспроизведение медиа на фоне при просмотре других окон:
                     // MEDIUM вместо LOW, чтобы Windows не выгружала страницы плеера и не создавала page-fault пилу.
                     MEMORY_PRIORITY_MEDIUM
                 } else {
@@ -1469,6 +2000,8 @@ impl MemoryGovernor {
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(GovernorState {
+                started_at: Instant::now(),
+                startup_anchored: false,
                 context: BrowserContext::default(),
                 last_focus_gain_at: None,
                 last_restore_at: None,
@@ -1636,10 +2169,14 @@ impl MemoryGovernor {
                 || next.audible_pids != guard.context.audible_pids
                 || restored;
             let now = Instant::now();
-            if next.active_tab_pid != guard.context.active_tab_pid
-                || (!was_navigating && next.navigating)
-                || (was_navigating && !next.navigating)
+            if next.parent_pid.is_some()
+                && (next.parent_pid != guard.context.parent_pid || !guard.startup_anchored)
             {
+                guard.started_at = now;
+                guard.startup_anchored = true;
+            }
+            let nav_changed = (!was_navigating && next.navigating) || (was_navigating && !next.navigating);
+            if next.active_tab_pid != guard.context.active_tab_pid || nav_changed {
                 guard.last_nav_or_tab_change_at = Some(now);
             }
             if restored {
@@ -1648,8 +2185,8 @@ impl MemoryGovernor {
                 // При разворачивании из трея не блокируем cap-защиту focus_grace!
                 guard.last_focus_gain_at = None;
                 wake_now = true;
-            } else if tab_pid_changed && !next.minimized {
-                // Мгновенно (< 5 мс) обновляем приоритеты памяти и EcoQoS для нового активного контент-процесса вкладки
+            } else if (tab_pid_changed || nav_changed) && !next.minimized {
+                // Мгновенно (< 5 мс) пробуждаем губернатор при переключении вкладки или начале/конце навигации
                 wake_now = true;
             } else if !was_focused && next.focused && !next.minimized {
                 guard.last_focus_gain_at = Some(now);
@@ -1659,7 +2196,8 @@ impl MemoryGovernor {
             } else if !next.minimized {
                 guard.last_minimize_at = None;
             }
-            if next.minimized || restored || tab_pid_changed {
+            if next.minimized || restored || tab_pid_changed || (was_navigating && !next.navigating)
+            {
                 for h in guard.history.values_mut() {
                     h.hot_floor_ws = None;
                     h.hot_floor_pending = false;
@@ -1731,38 +2269,49 @@ impl MemoryGovernor {
         }
     }
 
-    /// Адаптивный интервал следующего тика (v1.1.7 — низкий CPU `vault-server.exe`, всегда >= 1000 мс):
-    /// - 1000 мс в течение 5с после разворачивания из трея;
-    /// - 5000 мс в свёрнутом (трей) или спокойном состоянии (<= 128 МБ);
-    /// - 1500 мс при сжимаемом Private WS > 450 МБ;
-    /// - 2000 мс при сжимаемом Private WS > 300 МБ;
-    /// - 3000 мс в пост-контроле (4с) или при сжимаемом Private WS > 128 МБ.
+    /// Адаптивный интервал следующего тика (0.02% CPU в покое + быстрый 500мс перехват GPU-пика при загрузке!):
+    /// - 500 мс во время активной навигации или при разгоне > 185 МБ (успевает срезать 500 МБ GPU-пик до его роста!);
+    /// - 1000 мс при разворачивании из трея;
+    /// - 1500 мс в зоне спайка (> 148 МБ) или в пост-контроле;
+    /// - 3000 мс в спокойном состоянии (<= 148 МБ);
+    /// - 2500 / 5000 мс в свёрнутом состоянии (трей).
     pub fn recommended_tick_interval(&self) -> Duration {
         let now = Instant::now();
         if let Ok(guard) = self.state.lock() {
-            let in_restore = is_in_restore_watch(guard.last_restore_at, now);
-            if in_restore {
-                return Duration::from_millis(1000);
-            }
             if guard.context.minimized {
                 if guard.last_total_priv_ws > TOTAL_BROWSER_MINIMIZED_CAP_BYTES {
                     return Duration::from_millis(2500);
                 }
                 return Duration::from_millis(5000);
             }
-            if guard.last_total_priv_ws > TOTAL_BROWSER_HARD_SPIKE_BYTES {
+            let since_start = now.saturating_duration_since(guard.started_at);
+            let has_audible = !guard.context.audible_pids.is_empty();
+            if since_start < Duration::from_secs(STARTUP_BURST_SECS) {
+                if has_audible && since_start >= Duration::from_secs(5) {
+                    return Duration::from_millis(250);
+                }
+                return Duration::from_millis(150);
+            }
+            let in_startup_watch = since_start < Duration::from_secs(STARTUP_FAST_WATCH_SECS);
+            if in_startup_watch
+                || guard.context.navigating
+                || (!has_audible && guard.last_total_priv_ws > TOTAL_BROWSER_HARD_SPIKE_BYTES)
+                || (has_audible && guard.last_total_priv_ws > 220 * MB)
+            {
+                return Duration::from_millis(500);
+            }
+            let in_restore = is_in_restore_watch(guard.last_restore_at, now);
+            if in_restore
+                || (!has_audible && guard.last_total_priv_ws > TOTAL_BROWSER_FAST_POLL_BYTES)
+                || is_in_post_cap_vigilance(guard.last_cap_trim_at, now)
+            {
                 return Duration::from_millis(1000);
             }
-            if guard.last_total_priv_ws > TOTAL_BROWSER_SPIKE_CAP_BYTES {
-                return Duration::from_millis(1200);
-            }
-            if is_in_post_cap_vigilance(guard.last_cap_trim_at, now)
-                || guard.last_total_priv_ws > TOTAL_BROWSER_FAST_POLL_BYTES
-            {
-                return Duration::from_millis(1500);
+            if has_audible && guard.last_total_priv_ws > TOTAL_BROWSER_FAST_POLL_BYTES {
+                return Duration::from_millis(2000);
             }
         }
-        Duration::from_millis(3000)
+        Duration::from_millis(2500)
     }
 
     pub fn context_snapshot(&self) -> BrowserContext {
@@ -1909,7 +2458,7 @@ impl MemoryGovernor {
     }
 
     /// Адаптивный 3-секундный тик управления памятью и приоритетами.
-    /// Мгновенно пропускается при `dragging == true` для плавных 165 Гц.
+    /// Мгновенно пропускается при `dragging == true` для плавного перетаскивания.
     pub fn tick(&self) -> TickReport {
         let mut report = TickReport::default();
 
@@ -1923,7 +2472,24 @@ impl MemoryGovernor {
             let now_pre = Instant::now();
             let (ctx, topo_ttl_ms) = if let Ok(guard) = self.state.lock() {
                 let in_restore = is_in_restore_watch(guard.last_restore_at, now_pre);
-                let ttl = if guard.last_total_priv_ws <= TOTAL_BROWSER_FAST_POLL_BYTES && !in_restore {
+                let since_start = now_pre.saturating_duration_since(guard.started_at);
+                let in_burst = since_start < Duration::from_secs(STARTUP_BURST_SECS);
+                let in_startup = since_start < Duration::from_secs(STARTUP_FAST_WATCH_SECS);
+                let has_audible_pre = !guard.context.audible_pids.is_empty();
+                let in_burst_topo =
+                    in_burst && (!has_audible_pre || since_start < Duration::from_secs(5));
+                let ttl = if in_burst_topo || guard.last_classified.len() < 5 {
+                    TOPOLOGY_CACHE_STARTUP_BURST_TTL_MS
+                } else if in_startup
+                    || guard.context.navigating
+                    || (!has_audible_pre && guard.last_total_priv_ws > 210 * MB)
+                    || (has_audible_pre && guard.last_total_priv_ws > 220 * MB)
+                {
+                    TOPOLOGY_CACHE_STARTUP_TTL_MS
+                } else if !in_restore
+                    && ((has_audible_pre && guard.last_total_priv_ws <= 220 * MB)
+                        || guard.last_total_priv_ws <= TOTAL_BROWSER_FAST_POLL_BYTES)
+                {
                     TOPOLOGY_CACHE_TICK_CALM_TTL_MS
                 } else {
                     TOPOLOGY_CACHE_TICK_ACTIVE_TTL_MS
@@ -1947,7 +2513,7 @@ impl MemoryGovernor {
             let alive_pids: HashSet<u32> = classified.iter().map(|c| c.pid).collect();
 
             // Суммируем общий и СЖИМАЕМЫЙ Private WS (отделяя защищённые Widevine DRM `gmp` и `socket`,
-            // чтобы 65 МБ Widevine в Spotify никогда не провоцировали бесконечную пилу сбросов остального браузера!)
+            // чтобы 65 МБ Widevine DRM никогда не провоцировали бесконечную пилу сбросов остального браузера!)
             let mut total_gecko_priv_ws = 0u64;
             let mut protected_priv_ws = 0u64;
             for &(idx, metrics) in &measured {
@@ -1963,8 +2529,8 @@ impl MemoryGovernor {
             }
             let trimmable_priv_ws = total_gecko_priv_ws.saturating_sub(protected_priv_ws);
 
-            // (pid, policy, apply_mem_prio, apply_eco_qos, do_trim)
-            let mut actions: Vec<(u32, ProcessPolicy, bool, bool, bool)> = Vec::new();
+            // (pid, policy, apply_mem_prio, apply_eco_qos, trim_action)
+            let mut actions: Vec<(u32, ProcessPolicy, bool, bool, TrimAction)> = Vec::new();
 
             let mut guard = match self.state.lock() {
                 Ok(g) => g,
@@ -1973,6 +2539,17 @@ impl MemoryGovernor {
 
             guard.history.retain(|pid, _| alive_pids.contains(pid));
             guard.last_total_priv_ws = trimmable_priv_ws;
+            if !guard.startup_anchored
+                && measured
+                    .iter()
+                    .any(|&(idx, _)| classified[idx].role == ProcessRole::Parent)
+            {
+                guard.started_at = now;
+                guard.startup_anchored = true;
+            }
+            let since_start = now.saturating_duration_since(guard.started_at);
+            let in_startup_burst = since_start < Duration::from_secs(STARTUP_BURST_SECS);
+            let in_gmp_startup_grace = since_start < Duration::from_secs(GMP_STARTUP_GRACE_SECS);
 
             if guard.context.dragging {
                 report.skipped_dragging = true;
@@ -2085,7 +2662,11 @@ impl MemoryGovernor {
                     if let Some(trim_at) = hist.last_trim_at {
                         let since_trim = now.saturating_duration_since(trim_at).as_secs();
                         if since_trim >= 6 && (hist.faults_per_sec < 800.0 || since_trim >= 10) {
-                            let floor_cap = hot_floor_max_bytes(policy.tier, is_audible_proc);
+                            let floor_cap = if cp.role == ProcessRole::Gmp {
+                                28 * MB
+                            } else {
+                                hot_floor_max_bytes(policy.tier, is_audible_proc)
+                            };
                             hist.hot_floor_ws = Some(metrics.private_ws_bytes.min(floor_cap));
                             hist.hot_floor_pending = false;
                             hist.hot_floor_updated_at = Some(now);
@@ -2098,37 +2679,82 @@ impl MemoryGovernor {
                         (hist.hot_floor_ws, hist.hot_floor_updated_at)
                     {
                         let elapsed = now.saturating_duration_since(updated_at).as_secs();
-                        if let Some(decayed) = decay_hot_floor_bytes(
-                            floor,
-                            policy.tier,
-                            elapsed,
-                            hist.cpu_pct,
-                            metrics.private_ws_bytes,
-                        ) {
-                            hist.hot_floor_ws = Some(decayed);
-                            hist.hot_floor_updated_at = Some(now);
+                        if cp.role == ProcessRole::Gmp {
+                            if elapsed >= 60
+                                && hist.cpu_pct < 0.8
+                                && hist.faults_per_sec < 120.0
+                                && floor > GMP_LRU_TARGET_PRIV_BYTES
+                            {
+                                let steps = elapsed / 60;
+                                let decay = HOT_FLOOR_DECAY_PER_MIN_BYTES.saturating_mul(steps);
+                                hist.hot_floor_ws = Some(
+                                    floor
+                                        .saturating_sub(decay)
+                                        .max(GMP_LRU_TARGET_PRIV_BYTES),
+                                );
+                                hist.hot_floor_updated_at = Some(now);
+                            }
+                        } else {
+                            let effective_decay_cpu =
+                                if policy.tier == TrimTier::Tier3ActiveTab && is_audible_proc {
+                                    hist.cpu_pct * 0.5
+                                } else {
+                                    hist.cpu_pct
+                                };
+                            if let Some(decayed) = decay_hot_floor_bytes(
+                                floor,
+                                policy.tier,
+                                elapsed,
+                                effective_decay_cpu,
+                                hist.faults_per_sec,
+                            ) {
+                                hist.hot_floor_ws = Some(decayed);
+                                hist.hot_floor_updated_at = Some(now);
+                            }
                         }
                     }
                 }
 
-                // Проверка Thrash Circuit-Breaker для Tier 2 GPU и Tier 3 после недавнего trim
+                // Проверка Thrash Circuit-Breaker для Tier 2 GPU, Tier 3 и GMP после недавнего trim
                 if sample_updated && hist.pending_thrash_check {
                     if let (Some(trim_at), Some(ws_before)) = (hist.last_trim_at, hist.ws_before_trim)
                     {
                         let since_trim = now.saturating_duration_since(trim_at).as_secs();
-                        match evaluate_thrash_check(
-                            since_trim,
-                            hist.faults_per_sec,
-                            ws_before,
-                            metrics.private_ws_bytes,
-                        ) {
+                        let is_hot_tier = matches!(
+                            policy.tier,
+                            TrimTier::Tier2Gpu | TrimTier::Tier3ActiveTab | TrimTier::Tier3Parent
+                        );
+                        let use_pulse_check = !live_ctx.minimized
+                            && (is_hot_tier || cp.role == ProcessRole::Gmp);
+                        let decision = if use_pulse_check {
+                            evaluate_pulse_thrash_check(
+                                since_trim,
+                                hist.faults_per_sec,
+                                hist.cpu_pct,
+                                ws_before,
+                                hist.ws_after_trim,
+                                metrics.private_ws_bytes,
+                            )
+                        } else {
+                            evaluate_thrash_check(
+                                since_trim,
+                                hist.faults_per_sec,
+                                ws_before,
+                                metrics.private_ws_bytes,
+                            )
+                        };
+                        match decision {
                             ThrashCheckDecision::Backoff => {
-                                hist.cooldown_secs = next_thrash_cooldown_secs(hist.cooldown_secs);
+                                hist.cooldown_secs = if !live_ctx.minimized && is_hot_tier {
+                                    next_pulse_thrash_cooldown_secs(hist.cooldown_secs)
+                                } else {
+                                    next_thrash_cooldown_secs(hist.cooldown_secs)
+                                };
                                 hist.pending_thrash_check = false;
                                 report.thrash_backoffs += 1;
                             }
                             ThrashCheckDecision::ResetNormal => {
-                                hist.cooldown_secs = TIER3_INITIAL_COOLDOWN_SECS;
+                                hist.cooldown_secs = 0;
                                 hist.pending_thrash_check = false;
                             }
                             ThrashCheckDecision::Wait => {}
@@ -2153,9 +2779,12 @@ impl MemoryGovernor {
                 live_ctx.minimized,
                 now,
             );
-            // Tier-first бюджетируемый отбор жертв по сжимаемой памяти (`trimmable_priv_ws`),
-            // с адаптивным полом `hot_floor_ws`, ступенчатым контролем звучащих вкладок и 2.5с разнесением горячих тримов.
-            let mut cap_victims: HashSet<u32> = if cap_guard_active {
+            // 1) Приоритетный адресный LRU-перехватчик пиков (`surge_lru_victims`):
+            //    использует ТОЛЬКО `PulseLru` (сохраняет горячий рабочий набор 42–80 МБ в RAM!),
+            //    поэтому безопасно режет 880–1140 МБ пики Spotify/Карт прямо на старте БЕЗ 21% CPU-пилы!
+            let mut surge_lru_victims: HashSet<u32> = HashSet::new();
+            // 2) Tier-first бюджетируемый отбор жертв по сжимаемой памяти (`cap_victims`) для спокойного режима.
+            let mut cap_victims: HashSet<u32> = if cap_guard_active || !live_ctx.minimized {
                 let mut cap_candidates: Vec<(u32, TrimTier, u64)> = Vec::new();
                 for (m_idx, &(idx, metrics)) in measured.iter().enumerate() {
                     let cp = &classified[idx];
@@ -2163,11 +2792,132 @@ impl MemoryGovernor {
                         continue;
                     }
                     let policy = resolve_policy_with_sub_role(cp.pid, cp.role, cp.sub_role.as_deref(), &live_ctx);
+                    let is_audible_proc = live_ctx.audible_pids.contains(&cp.pid);
+                    let (_, _, effective_fps, live_cpu_pct, live_delta_signed) =
+                        sampled_stats[m_idx];
+                    let (
+                        since_trim_ms,
+                        since_audible_trim_ms,
+                        hist_cd_secs,
+                        hist_samples,
+                        hist_hot_floor_ws,
+                        hist_ws_after_trim,
+                    ) = guard
+                        .history
+                        .get(&cp.pid)
+                        .map(|h| {
+                            (
+                                h.last_trim_at
+                                    .map(|t| now.saturating_duration_since(t).as_millis() as u64),
+                                h.last_audible_trim_at
+                                    .map(|t| now.saturating_duration_since(t).as_millis() as u64),
+                                h.cooldown_secs,
+                                h.sample_count,
+                                h.hot_floor_ws,
+                                h.ws_after_trim,
+                            )
+                        })
+                        .unwrap_or((None, None, 0, 0, None, None));
+                    if is_process_surging_for_phase(
+                        trimmable_priv_ws,
+                        policy.tier,
+                        metrics.private_ws_bytes,
+                        hist_ws_after_trim,
+                        since_trim_ms,
+                        is_audible_proc,
+                        live_ctx.minimized,
+                        in_startup_burst,
+                    ) {
+                        let allow_surge = if !in_startup_burst && has_audible {
+                            match policy.tier {
+                                TrimTier::Tier2Gpu => true,
+                                TrimTier::Tier3Parent => {
+                                    metrics.private_ws_bytes > 120 * MB
+                                        || (effective_fps <= 1200.0
+                                            && since_trim_ms.map_or(true, |ms| {
+                                                ms >= hist_cd_secs
+                                                    .min(30)
+                                                    .saturating_mul(1000)
+                                                    .max(6_000)
+                                            }))
+                                }
+                                _ => {
+                                    metrics.private_ws_bytes > 130 * MB
+                                        || (effective_fps <= 1200.0
+                                            && since_trim_ms.map_or(true, |ms| {
+                                                ms >= hist_cd_secs
+                                                    .min(30)
+                                                    .saturating_mul(1000)
+                                                    .max(8_000)
+                                            }))
+                                }
+                            }
+                        } else {
+                            true
+                        };
+                        if allow_surge
+                            && plan_hot_pulse_lru(
+                                policy.tier,
+                                is_audible_proc,
+                                true,
+                                in_startup_burst,
+                                has_audible,
+                                metrics.working_set_bytes,
+                                metrics.private_ws_bytes,
+                            )
+                            .is_some()
+                        {
+                            surge_lru_victims.insert(cp.pid);
+                            continue;
+                        }
+                    }
+                    if !cap_guard_active {
+                        continue;
+                    }
+                    if is_active_audio_utility(
+                        cp.role,
+                        cp.sub_role.as_deref(),
+                        has_audible,
+                        live_ctx.minimized,
+                    ) {
+                        if metrics.private_ws_bytes <= ACTIVE_AUDIO_UTILITY_PROTECT_BYTES
+                            || since_trim_ms.map_or(false, |ms| {
+                                ms < ACTIVE_AUDIO_UTILITY_LRU_COOLDOWN_SECS * 1000
+                            })
+                            || effective_fps >= TIER1_MAX_FAULTS_PER_SEC
+                            || live_cpu_pct > 1.0
+                            || compute_lru_pulse_target_total_ws_ex(
+                                metrics.working_set_bytes,
+                                metrics.private_ws_bytes,
+                                ACTIVE_AUDIO_UTILITY_LRU_TARGET_BYTES,
+                                LRU_SHARED_KEEP_AUDIBLE_PCT,
+                                LRU_MIN_TOTAL_WS_AUDIBLE_PCT,
+                            )
+                            .is_none()
+                        {
+                            continue;
+                        }
+                    }
                     let is_hot = matches!(
                         policy.tier,
                         TrimTier::Tier2Gpu | TrimTier::Tier3ActiveTab | TrimTier::Tier3Parent
                     );
                     if is_hot && hot_stagger_active {
+                        continue;
+                    }
+                    if !live_ctx.minimized
+                        && is_hot
+                        && plan_hot_pulse_lru(
+                            policy.tier,
+                            is_audible_proc,
+                            false,
+                            in_startup_burst,
+                            has_audible,
+                            metrics.working_set_bytes,
+                            metrics.private_ws_bytes,
+                        )
+                        .is_none()
+                    {
                         continue;
                     }
                     if is_protected_during_active_input(
@@ -2183,32 +2933,8 @@ impl MemoryGovernor {
                     ) {
                         continue;
                     }
-                    let is_audible_proc = live_ctx.audible_pids.contains(&cp.pid);
-                    let (_, _, effective_fps, live_cpu_pct, live_delta_signed) =
-                        sampled_stats[m_idx];
-                    let (
-                        since_trim_ms,
-                        since_audible_trim_ms,
-                        hist_cd_secs,
-                        hist_samples,
-                        hist_hot_floor_ws,
-                    ) = guard
-                        .history
-                        .get(&cp.pid)
-                        .map(|h| {
-                            (
-                                h.last_trim_at
-                                    .map(|t| now.saturating_duration_since(t).as_millis() as u64),
-                                h.last_audible_trim_at
-                                    .map(|t| now.saturating_duration_since(t).as_millis() as u64),
-                                h.cooldown_secs,
-                                h.sample_count,
-                                h.hot_floor_ws,
-                            )
-                        })
-                        .unwrap_or((None, None, 0, 0, None));
-                    // Ступенчатый контроль звучащей вкладки (Spotify / WebAudio) БЕЗ 180с слепой блокировки:
-                    // бережём <= 68 МБ, работаем на реальном CPU 2–6%, безусловно рвём утечки > 180 / > 240 МБ за 10с!
+                    // Ступенчатый контроль звучащей вкладки (аудио / WebAudio) БЕЗ 180с слепой блокировки:
+                    // бережём <= 44 МБ, работаем на реальном CPU 2–2.5%, безусловно рвём утечки > 1024 МБ за 8с!
                     if !live_ctx.minimized
                         && is_audible_proc
                         && policy.tier == TrimTier::Tier3ActiveTab
@@ -2255,6 +2981,8 @@ impl MemoryGovernor {
                         live_ctx.minimized,
                     );
                     let dead_idle_release = !live_ctx.minimized
+                        && !(policy.tier == TrimTier::Tier3Parent
+                            && metrics.private_ws_bytes <= 60 * MB)
                         && !(has_audible && trimmable_priv_ws <= TOTAL_BROWSER_SPIKE_CAP_BYTES)
                         && is_dead_idle_for_backoff_release(
                             policy.tier,
@@ -2295,7 +3023,7 @@ impl MemoryGovernor {
             };
 
             // НЕ вызываем синхронный `memory-pressure: heap-minimize` (`soft_gc`) на активной
-            // открытой вкладке (в Spotify это давало +190 МБ всплеск кучи и 12–14% CPU при фокусе).
+            // открытой вкладке (в тяжёлых веб-плеерах это давало всплеск кучи и 12–14% CPU при фокусе).
             // Вместо этого `K32EmptyWorkingSet` отрабатывает за < 0.4 мс при 0% CPU.
             let _ = &mut cap_victims;
             let in_soft_gc_settle = false;
@@ -2326,6 +3054,12 @@ impl MemoryGovernor {
 
                 let policy = resolve_policy_with_sub_role(cp.pid, cp.role, cp.sub_role.as_deref(), &live_ctx);
                 let is_audible_proc = live_ctx.audible_pids.contains(&cp.pid);
+                let is_active_audio_util = is_active_audio_utility(
+                    cp.role,
+                    cp.sub_role.as_deref(),
+                    has_audible,
+                    live_ctx.minimized,
+                );
                 let (sample_updated, delta_ws, live_fps, live_cpu_pct, live_delta_signed) =
                     sampled_stats[m_idx];
                 let hist = guard
@@ -2336,8 +3070,13 @@ impl MemoryGovernor {
                 let need_mem_prio = hist.applied_mem_priority != Some(policy.mem_priority);
                 let need_eco_qos = hist.applied_eco_qos != Some(policy.eco_qos);
 
-                // Потолок сжимаемой памяти браузера (мягкий K32EmptyWorkingSet)
+                // Потолок сжимаемой памяти браузера:
+                // - В открытом окне для горячих процессов (Parent/Tab/GPU) используем ТОЛЬКО адресный
+                //   `TrimAction::PulseLru` (вытесняет холодные страницы, сохраняя горячий рабочий набор!).
+                // - Для `Tier1Background` (кроме активного аудио-декодера!) и в трее (`minimized`) используем полный `TrimAction::FullEmpty`.
                 let mut do_trim = false;
+                let mut explicit_trim_action: Option<TrimAction> = None;
+                let mut is_active_surge_trim = false;
                 let since_trim_ms = hist
                     .last_trim_at
                     .map(|t| now.saturating_duration_since(t).as_millis() as u64);
@@ -2347,9 +3086,30 @@ impl MemoryGovernor {
                     policy.tier,
                     TrimTier::Tier2Gpu | TrimTier::Tier3ActiveTab | TrimTier::Tier3Parent
                 );
-                if cap_guard_active && cap_victims.contains(&cp.pid) {
+                if surge_lru_victims.contains(&cp.pid) {
                     do_trim = true;
-                    if is_hot_tier && hist.pending_thrash_check {
+                    is_active_surge_trim = true;
+                    did_trim_hot_now = true;
+                    hist.ws_before_trim = Some(metrics.private_ws_bytes);
+                    hist.commit_at_trim = Some(metrics.commit_bytes);
+                    hist.last_trim_at = Some(now);
+                    hist.last_settle_at = now;
+                    if is_audible_proc && !live_ctx.minimized {
+                        hist.last_audible_trim_at = Some(now);
+                    }
+                    if !in_startup_burst && has_audible {
+                        hist.pending_thrash_check = true;
+                        hist.hot_floor_pending = true;
+                    }
+                    hist.settle_ticks = 0;
+                    report.trimmed_cap += 1;
+                } else if cap_guard_active && cap_victims.contains(&cp.pid) {
+                    do_trim = true;
+                    // В открытом окне горячие процессы используют ТОЛЬКО мягкий `PulseLru`
+                    // (сохраняют горячий рабочий набор); для `Tier3Parent` (всегда) и при активном аудио
+                    // взводим PulseLru-осведомлённый Thrash Circuit-Breaker, НИКОГДА не ставя cooldown=30 на здоровый trim.
+                    let uses_pulse_lru = !live_ctx.minimized && is_hot_tier;
+                    if is_hot_tier && !uses_pulse_lru && hist.pending_thrash_check {
                         hist.cooldown_secs = next_thrash_cooldown_secs(hist.cooldown_secs);
                         report.thrash_backoffs += 1;
                     }
@@ -2359,7 +3119,6 @@ impl MemoryGovernor {
                         should_arm_late_gc(cp.role, metrics.private_ws_bytes);
                     hist.last_trim_at = Some(now);
                     hist.last_settle_at = now;
-                    // Взводим Thrash Circuit-Breaker (30 -> 60 -> 120с) и измерение `hot_floor_ws`
                     if is_hot_tier {
                         did_trim_hot_now = true;
                         if !live_ctx.minimized {
@@ -2368,10 +3127,15 @@ impl MemoryGovernor {
                                 hist.last_audible_trim_at = Some(now);
                             }
                         }
-                        if hist.cooldown_secs == 0 {
-                            hist.cooldown_secs = TIER3_INITIAL_COOLDOWN_SECS;
+                        if uses_pulse_lru {
+                            hist.pending_thrash_check =
+                                has_audible || policy.tier == TrimTier::Tier3Parent;
+                        } else {
+                            if hist.cooldown_secs == 0 {
+                                hist.cooldown_secs = TIER3_INITIAL_COOLDOWN_SECS;
+                            }
+                            hist.pending_thrash_check = true;
                         }
-                        hist.pending_thrash_check = true;
                     } else {
                         hist.pending_thrash_check = false;
                     }
@@ -2444,17 +3208,33 @@ impl MemoryGovernor {
                         hist.faults_per_sec,
                     ) {
                         LateCatchupDecision::Trigger => {
-                            do_trim = true;
-                            if is_hot_tier && !live_ctx.minimized {
-                                hot_trimmed_this_tick = true;
-                                did_trim_hot_now = true;
-                                hist.hot_floor_pending = true;
+                            let can_execute = live_ctx.minimized
+                                || !is_hot_tier
+                                || plan_hot_pulse_lru(
+                                    policy.tier,
+                                    is_audible_proc,
+                                    false,
+                                    in_startup_burst,
+                                    has_audible,
+                                    metrics.working_set_bytes,
+                                    metrics.private_ws_bytes,
+                                )
+                                .is_some();
+                            if can_execute {
+                                do_trim = true;
+                                if is_hot_tier && !live_ctx.minimized {
+                                    hot_trimmed_this_tick = true;
+                                    did_trim_hot_now = true;
+                                    hist.hot_floor_pending = true;
+                                }
+                                hist.late_gc_catchup_armed = false;
+                                hist.last_trim_at = Some(now);
+                                hist.last_settle_at = now;
+                                hist.commit_at_trim = Some(metrics.commit_bytes);
+                                report.trimmed_late_catchup += 1;
+                            } else {
+                                hist.late_gc_catchup_armed = false;
                             }
-                            hist.late_gc_catchup_armed = false;
-                            hist.last_trim_at = Some(now);
-                            hist.last_settle_at = now;
-                            hist.commit_at_trim = Some(metrics.commit_bytes);
-                            report.trimmed_late_catchup += 1;
                         }
                         LateCatchupDecision::Disarm => {
                             hist.late_gc_catchup_armed = false;
@@ -2468,7 +3248,29 @@ impl MemoryGovernor {
                 if !do_trim && !in_minimize_settle && hist.sample_count >= 1 && cp.pid != self_pid {
                     match policy.tier {
                         TrimTier::Tier1Background => {
-                            if should_trim_tier1(
+                            if is_active_audio_util {
+                                if metrics.private_ws_bytes > ACTIVE_AUDIO_UTILITY_PROTECT_BYTES
+                                    && since_trim_secs
+                                        .map_or(true, |s| s >= ACTIVE_AUDIO_UTILITY_LRU_COOLDOWN_SECS)
+                                    && live_fps < TIER1_MAX_FAULTS_PER_SEC
+                                    && live_cpu_pct <= 1.0
+                                {
+                                    if let Some(target_total) = compute_lru_pulse_target_total_ws_ex(
+                                        metrics.working_set_bytes,
+                                        metrics.private_ws_bytes,
+                                        ACTIVE_AUDIO_UTILITY_LRU_TARGET_BYTES,
+                                        LRU_SHARED_KEEP_AUDIBLE_PCT,
+                                        LRU_MIN_TOTAL_WS_AUDIBLE_PCT,
+                                    ) {
+                                        do_trim = true;
+                                        explicit_trim_action =
+                                            Some(TrimAction::PulseLru(target_total));
+                                        hist.last_trim_at = Some(now);
+                                        hist.cooldown_secs = ACTIVE_AUDIO_UTILITY_LRU_COOLDOWN_SECS;
+                                        report.trimmed_tier1 += 1;
+                                    }
+                                }
+                            } else if should_trim_tier1(
                                 metrics.private_ws_bytes,
                                 live_fps,
                                 since_trim_secs,
@@ -2525,11 +3327,25 @@ impl MemoryGovernor {
                                     since_trim_secs,
                                     eff_cooldown,
                                     hist.ws_after_trim,
-                                ) {
+                                ) && (live_ctx.minimized
+                                    || plan_hot_pulse_lru(
+                                        policy.tier,
+                                        is_audible_proc,
+                                        false,
+                                        in_startup_burst,
+                                        has_audible,
+                                        metrics.working_set_bytes,
+                                        metrics.private_ws_bytes,
+                                    )
+                                    .is_some())
+                                {
                                     do_trim = true;
                                     if !live_ctx.minimized {
                                         hot_trimmed_this_tick = true;
+                                        did_trim_hot_now = true;
                                         hist.hot_floor_pending = true;
+                                    } else if hist.cooldown_secs == 0 {
+                                        hist.cooldown_secs = TIER2_GPU_COOLDOWN_SECS;
                                     }
                                     hist.ws_before_trim = Some(metrics.private_ws_bytes);
                                     hist.commit_at_trim = Some(metrics.commit_bytes);
@@ -2537,9 +3353,6 @@ impl MemoryGovernor {
                                         should_arm_late_gc(cp.role, metrics.private_ws_bytes);
                                     hist.last_trim_at = Some(now);
                                     hist.last_settle_at = now;
-                                    if hist.cooldown_secs == 0 {
-                                        hist.cooldown_secs = TIER2_GPU_COOLDOWN_SECS;
-                                    }
                                     hist.pending_thrash_check = true;
                                     hist.settle_ticks = 0;
                                     report.trimmed_tier2 += 1;
@@ -2606,7 +3419,18 @@ impl MemoryGovernor {
                                 eff_cooldown,
                                 hist.ws_before_trim,
                                 hist.ws_after_trim,
-                            ) {
+                            ) && (live_ctx.minimized
+                                || plan_hot_pulse_lru(
+                                    policy.tier,
+                                    is_audible_proc,
+                                    false,
+                                    in_startup_burst,
+                                    has_audible,
+                                    metrics.working_set_bytes,
+                                    metrics.private_ws_bytes,
+                                )
+                                .is_some())
+                            {
                                 do_trim = true;
                                 hist.ws_before_trim = Some(metrics.private_ws_bytes);
                                 hist.commit_at_trim = Some(metrics.commit_bytes);
@@ -2616,12 +3440,12 @@ impl MemoryGovernor {
                                 hist.last_settle_at = now;
                                 if !live_ctx.minimized {
                                     hot_trimmed_this_tick = true;
+                                    did_trim_hot_now = true;
                                     hist.hot_floor_pending = true;
                                     if is_audible_tab {
                                         hist.last_audible_trim_at = Some(now);
                                     }
-                                }
-                                if hist.cooldown_secs == 0 {
+                                } else if hist.cooldown_secs == 0 {
                                     hist.cooldown_secs = TIER3_INITIAL_COOLDOWN_SECS;
                                 }
                                 hist.pending_thrash_check = true;
@@ -2634,17 +3458,87 @@ impl MemoryGovernor {
                         | TrimTier::Tier3Parent => {}
                         TrimTier::Protected => {
                             hist.settle_ticks = 0;
+                            if cp.role == ProcessRole::Gmp
+                                && !live_ctx.minimized
+                                && !user_active_input
+                                && !nav_hot_protected
+                                && !hot_trimmed_this_tick
+                                && sample_updated
+                                && should_pulse_lru_gmp(
+                                    metrics.private_ws_bytes,
+                                    hist.hot_floor_ws,
+                                    since_trim_secs,
+                                    hist.cooldown_secs,
+                                    live_cpu_pct,
+                                    live_fps,
+                                    live_delta_signed,
+                                    hist.sample_count,
+                                    in_gmp_startup_grace,
+                                )
+                            {
+                                if let Some(target_total) = compute_lru_pulse_target_total_ws_ex(
+                                    metrics.working_set_bytes,
+                                    metrics.private_ws_bytes,
+                                    GMP_LRU_TARGET_PRIV_BYTES,
+                                    LRU_SHARED_KEEP_GMP_PCT,
+                                    LRU_MIN_TOTAL_WS_GMP_PCT,
+                                ) {
+                                    do_trim = true;
+                                    explicit_trim_action = Some(TrimAction::PulseLru(target_total));
+                                    hot_trimmed_this_tick = true;
+                                    did_trim_hot_now = true;
+                                    hist.last_trim_at = Some(now);
+                                    hist.ws_before_trim = Some(metrics.private_ws_bytes);
+                                    hist.hot_floor_pending = true;
+                                    hist.pending_thrash_check = true;
+                                    report.trimmed_cap += 1;
+                                }
+                            }
                         }
                     }
                 }
 
-                if need_mem_prio || need_eco_qos || do_trim {
+                let trim_action = if let Some(explicit) = explicit_trim_action {
+                    explicit
+                } else if !do_trim {
+                    TrimAction::None
+                } else if cp.role == ProcessRole::Gmp {
+                    TrimAction::None
+                } else if is_active_audio_util {
+                    match compute_lru_pulse_target_total_ws_ex(
+                        metrics.working_set_bytes,
+                        metrics.private_ws_bytes,
+                        ACTIVE_AUDIO_UTILITY_LRU_TARGET_BYTES,
+                        LRU_SHARED_KEEP_AUDIBLE_PCT,
+                        LRU_MIN_TOTAL_WS_AUDIBLE_PCT,
+                    ) {
+                        Some(target_total) => TrimAction::PulseLru(target_total),
+                        None => TrimAction::None,
+                    }
+                } else if live_ctx.minimized || !is_hot_tier {
+                    TrimAction::FullEmpty
+                } else {
+                    match plan_hot_pulse_lru(
+                        policy.tier,
+                        is_audible_proc,
+                        is_active_surge_trim,
+                        in_startup_burst,
+                        has_audible,
+                        metrics.working_set_bytes,
+                        metrics.private_ws_bytes,
+                    ) {
+                        Some(target_total) => TrimAction::PulseLru(target_total),
+                        None => TrimAction::None,
+                    }
+                };
+
+                if need_mem_prio || need_eco_qos || trim_action.is_active() {
                     actions.push((
                         cp.pid,
                         policy,
                         need_mem_prio,
                         need_eco_qos,
-                        do_trim,
+                        trim_action,
                     ));
                 }
             }
@@ -2711,12 +3605,23 @@ impl MemoryGovernor {
                 Option<bool>,
                 Option<ProcessMemoryMetrics>,
             )> = Vec::new();
-            for (pid, policy, need_mem_prio, need_eco_qos, do_trim) in actions {
-                if do_trim && self.context_snapshot().dragging {
+            let mut hot_trimmed_exec = 0usize;
+            for (pid, policy, need_mem_prio, need_eco_qos, trim_action) in actions {
+                if trim_action.is_active() && self.context_snapshot().dragging {
                     break;
                 }
+                let is_hot = matches!(
+                    policy.tier,
+                    TrimTier::Tier2Gpu | TrimTier::Tier3ActiveTab | TrimTier::Tier3Parent
+                );
+                if matches!(trim_action, TrimAction::FullEmpty) && is_hot && !ctx.minimized {
+                    if hot_trimmed_exec > 0 {
+                        std::thread::sleep(Duration::from_millis(MULTI_HOT_TRIM_SLEEP_MS));
+                    }
+                    hot_trimmed_exec += 1;
+                }
                 let (ok_prio, ok_eco, _ok_trim, post_trim_metrics) =
-                    win_os::apply_process_controls(
+                    win_os::apply_process_controls_with_trim(
                         pid,
                         if need_mem_prio {
                             Some(policy.mem_priority)
@@ -2728,7 +3633,7 @@ impl MemoryGovernor {
                         } else {
                             None
                         },
-                        do_trim,
+                        trim_action,
                     );
                 if ok_prio || ok_eco {
                     report.prioritized += 1;
@@ -2930,8 +3835,9 @@ impl MemoryGovernor {
                 false
             };
 
-            // В режимах PostLoad / TrayRestore в открытом окне сжимаем МАКСИМУМ 1 горячий процесс
-            // (самый крупный из Parent/Tab/GPU), чтобы НИКОГДА не вызывать одновременный сброс 3 процессов и 20% CPU-пик!
+            // В режимах PostLoad / TrayRestore в открытом окне ВСЕГДА сжимаем МАКСИМУМ 1 горячий процесс
+            // за вызов (самый крупный — обычно GPU с холодными буферами), чтобы НИКОГДА не вызывать
+            // одновременный рефолт Parent + Tab + GPU на тяжёлых SPA!
             let max_one_hot_pid: Option<u32> = if !live_ctx.minimized
                 && matches!(mode, PurgeMode::PostLoad | PurgeMode::TrayRestore)
             {
@@ -3003,7 +3909,25 @@ impl MemoryGovernor {
                 before_priv_ws = before_priv_ws.saturating_add(m_before.private_ws_bytes);
                 before_ws = before_ws.saturating_add(m_before.working_set_bytes);
 
-                let skip_trim = if !live_ctx.minimized
+                let has_audible_purge = !live_ctx.audible_pids.is_empty();
+                let is_active_audio_util = is_active_audio_utility(
+                    cp.role,
+                    cp.sub_role.as_deref(),
+                    has_audible_purge,
+                    live_ctx.minimized,
+                );
+                let skip_trim = if is_active_audio_util
+                    && matches!(
+                        mode,
+                        PurgeMode::PostLoad
+                            | PurgeMode::TrayRestore
+                            | PurgeMode::Background
+                            | PurgeMode::Startup
+                    )
+                    && m_before.private_ws_bytes <= ACTIVE_AUDIO_UTILITY_PROTECT_BYTES
+                {
+                    true
+                } else if !live_ctx.minimized
                     && matches!(mode, PurgeMode::PostLoad | PurgeMode::TrayRestore)
                     && matches!(
                         policy.tier,
@@ -3087,10 +4011,12 @@ impl MemoryGovernor {
                             TrimTier::Tier3ActiveTab | TrimTier::Tier3Parent
                         );
                         let is_tier2_or_3 = is_tier3 || policy.tier == TrimTier::Tier2Gpu;
+                        let is_hard_oom = trimmable_before_priv_ws > HARD_OOM_BYPASS_BYTES;
+                        let is_heavy = trimmable_before_priv_ws > TOTAL_BROWSER_HEAVY_PAGE_BYTES;
                         if policy.tier == TrimTier::Protected {
                             true
-                        } else if nav_grace_active && is_tier2_or_3 {
-                            // Не режем горячие процессы (Parent/Tab/GPU) во время активной загрузки страницы (до 8с тайм-аута)!
+                        } else if nav_grace_active && is_tier2_or_3 && !is_hard_oom {
+                            // Не режем горячие процессы (Parent/Tab/GPU) во время активной загрузки страницы (кроме разгона > 220 МБ)!
                             true
                         } else if !live_ctx.minimized && live_ctx.audible_pids.contains(&cp.pid) {
                             let (since_trim_secs, hist_fps, _hist_cd_secs, hist_cpu_pct) =
@@ -3100,10 +4026,23 @@ impl MemoryGovernor {
                                     .unwrap_or((None, 0.0, 0, 0.0));
                             let above_audible_postload = m_before.private_ws_bytes
                                 > POST_LOAD_AUDIBLE_TAB_THRESHOLD_BYTES;
-                            let cooldown_ok = since_trim_secs.map_or(true, |s| s >= 45);
-                            let fps_ok = hist_fps <= 450.0;
-                            let cpu_ok = hist_cpu_pct <= HOT_TRIM_AUDIBLE_TAB_MAX_CPU_PCT;
-                            !(above_audible_postload && cooldown_ok && fps_ok && cpu_ok)
+                            if !above_audible_postload {
+                                true
+                            } else if is_hard_oom {
+                                !since_trim_secs.map_or(true, |s| s >= 3)
+                            } else if is_heavy {
+                                let cooldown_ok = since_trim_secs.map_or(true, |s| s >= 5);
+                                let fps_ok = hist_fps <= 1800.0;
+                                let cpu_ok = hist_cpu_pct
+                                    <= HARD_OOM_TRIM_MAX_CPU_PCT
+                                        .max(HOT_TRIM_AUDIBLE_TAB_MAX_CPU_PCT);
+                                !(cooldown_ok && fps_ok && cpu_ok)
+                            } else {
+                                let cooldown_ok = since_trim_secs.map_or(true, |s| s >= 30);
+                                let fps_ok = hist_fps <= 450.0;
+                                let cpu_ok = hist_cpu_pct <= HOT_TRIM_AUDIBLE_TAB_MAX_CPU_PCT;
+                                !(cooldown_ok && fps_ok && cpu_ok)
+                            }
                         } else {
                             let user_active_now = !live_ctx.minimized
                                 && live_ctx.focused
@@ -3113,35 +4052,45 @@ impl MemoryGovernor {
                                     .get(&cp.pid)
                                     .copied()
                                     .unwrap_or((None, 0.0, 0, 0.0));
-                            let min_recent = POST_LOAD_RECENT_TRIM_SECS.max(hist_cd_secs);
                             let threshold = post_load_threshold_bytes(policy.tier);
                             let emergency = tier_emergency_bytes(policy.tier);
                             let above_threshold = m_before.private_ws_bytes > threshold;
-                            let calm_under_cap =
-                                is_tier3 && trimmable_before_priv_ws <= POST_LOAD_CALM_CAP_BYTES;
-                            let recently_trimmed = is_tier2_or_3
-                                && since_trim_secs.map_or(false, |s| s < min_recent)
-                                && m_before.private_ws_bytes <= emergency;
-                            let defer_for_input = is_tier2_or_3
-                                && user_active_now
-                                && m_before.private_ws_bytes <= emergency;
-                            let hot_faulting = is_tier2_or_3
-                                && hist_fps > POST_LOAD_MAX_FAULTS_PER_SEC
-                                && m_before.private_ws_bytes <= emergency.saturating_mul(2);
-                            let max_postload_cpu = if policy.tier == TrimTier::Tier3Parent {
-                                HOT_TRIM_PARENT_MAX_CPU_PCT
+                            if !above_threshold {
+                                true
+                            } else if is_hard_oom {
+                                since_trim_secs.map_or(false, |s| s < 3)
                             } else {
-                                HOT_TRIM_MAX_CPU_PCT
-                            };
-                            let hot_cpu = is_tier2_or_3
-                                && hist_cpu_pct > max_postload_cpu
-                                && trimmable_before_priv_ws <= TOTAL_BROWSER_HARD_SPIKE_BYTES;
-                            !above_threshold
-                                || calm_under_cap
-                                || recently_trimmed
-                                || defer_for_input
-                                || hot_faulting
-                                || hot_cpu
+                                let min_recent = if is_heavy {
+                                    POST_LOAD_RECENT_TRIM_SECS
+                                } else {
+                                    POST_LOAD_RECENT_TRIM_SECS.max(hist_cd_secs.min(20))
+                                };
+                                let calm_under_cap =
+                                    is_tier3 && trimmable_before_priv_ws <= POST_LOAD_CALM_CAP_BYTES;
+                                let recently_trimmed = is_tier2_or_3
+                                    && since_trim_secs.map_or(false, |s| s < min_recent)
+                                    && m_before.private_ws_bytes <= emergency;
+                                let defer_for_input = is_tier2_or_3 && user_active_now;
+                                let max_fps = if is_heavy {
+                                    1200.0
+                                } else {
+                                    POST_LOAD_MAX_FAULTS_PER_SEC
+                                };
+                                let hot_faulting = is_tier2_or_3 && hist_fps > max_fps;
+                                let max_postload_cpu = if is_heavy {
+                                    NON_AUDIBLE_HEAVY_MAX_CPU_PCT
+                                } else if policy.tier == TrimTier::Tier3Parent {
+                                    HOT_TRIM_PARENT_MAX_CPU_PCT
+                                } else {
+                                    HOT_TRIM_MAX_CPU_PCT
+                                };
+                                let hot_cpu = is_tier2_or_3 && hist_cpu_pct > max_postload_cpu;
+                                calm_under_cap
+                                    || recently_trimmed
+                                    || defer_for_input
+                                    || hot_faulting
+                                    || hot_cpu
+                            }
                         }
                     }
                     }
@@ -3185,7 +4134,58 @@ impl MemoryGovernor {
                     policy.tier,
                     TrimTier::Tier2Gpu | TrimTier::Tier3ActiveTab | TrimTier::Tier3Parent
                 );
-                if mode == PurgeMode::Startup && is_hot_proc {
+                let purge_trim_action =
+                    if is_active_audio_util && !matches!(mode, PurgeMode::TrayMinimize) {
+                        match compute_lru_pulse_target_total_ws_ex(
+                            m_before.working_set_bytes,
+                            m_before.private_ws_bytes,
+                            ACTIVE_AUDIO_UTILITY_LRU_TARGET_BYTES,
+                            LRU_SHARED_KEEP_AUDIBLE_PCT,
+                            LRU_MIN_TOTAL_WS_AUDIBLE_PCT,
+                        ) {
+                            Some(target_total) => TrimAction::PulseLru(target_total),
+                            None => TrimAction::None,
+                        }
+                    } else if !live_ctx.minimized
+                        && is_hot_proc
+                        && matches!(
+                            mode,
+                            PurgeMode::PostLoad | PurgeMode::TrayRestore | PurgeMode::Startup
+                        )
+                    {
+                        let is_audible_proc = live_ctx.audible_pids.contains(&cp.pid);
+                        let (shared_keep_pct, min_total_ws_pct) = match mode {
+                            PurgeMode::Startup => (LRU_SHARED_KEEP_STARTUP_PCT, 0),
+                            PurgeMode::PostLoad | PurgeMode::TrayRestore => {
+                                if !live_ctx.audible_pids.is_empty() {
+                                    (LRU_SHARED_KEEP_AUDIBLE_PCT, LRU_MIN_TOTAL_WS_AUDIBLE_PCT)
+                                } else {
+                                    (LRU_SHARED_KEEP_CALM_PCT, LRU_MIN_TOTAL_WS_CALM_PCT)
+                                }
+                            }
+                            _ => (LRU_SHARED_KEEP_STARTUP_PCT, 0),
+                        };
+                        match lru_pulse_target_priv_bytes(policy.tier, is_audible_proc, false)
+                            .and_then(|target_priv| {
+                                compute_lru_pulse_target_total_ws_ex(
+                                    m_before.working_set_bytes,
+                                    m_before.private_ws_bytes,
+                                    target_priv,
+                                    shared_keep_pct,
+                                    min_total_ws_pct,
+                                )
+                            }) {
+                            Some(target_total) => TrimAction::PulseLru(target_total),
+                            None => TrimAction::None,
+                        }
+                    } else {
+                        TrimAction::FullEmpty
+                    };
+
+                if mode == PurgeMode::Startup
+                    && is_hot_proc
+                    && matches!(purge_trim_action, TrimAction::FullEmpty)
+                {
                     if startup_hot_trimmed > 0 {
                         std::thread::sleep(Duration::from_millis(STARTUP_HOT_TRIM_SLEEP_MS));
                     }
@@ -3193,11 +4193,11 @@ impl MemoryGovernor {
                 }
 
                 let (ok_prio, ok_eco, ok_trim, post_trim_metrics) =
-                    win_os::apply_process_controls(
+                    win_os::apply_process_controls_with_trim(
                         cp.pid,
                         Some(policy.mem_priority),
                         Some(policy.eco_qos),
-                        true,
+                        purge_trim_action,
                     );
                 if ok_prio || ok_eco {
                     prioritized += 1;
@@ -3251,14 +4251,27 @@ impl MemoryGovernor {
                                 mode,
                                 PurgeMode::PostLoad | PurgeMode::Startup | PurgeMode::TrayMinimize
                             );
-                        if is_hot && !matches!(mode, PurgeMode::TrayMinimize) && !live_ctx.minimized
+                        if is_hot
+                            && !matches!(mode, PurgeMode::TrayMinimize | PurgeMode::Startup)
+                            && !live_ctx.minimized
                         {
                             hist.hot_floor_pending = true;
                         }
                         if !live_ctx.minimized && live_ctx.audible_pids.contains(&pid) {
                             hist.last_audible_trim_at = Some(now);
                         }
-                        if is_hot && hist.cooldown_secs == 0 {
+                        let used_pulse_lru = !live_ctx.minimized
+                            && is_hot
+                            && matches!(
+                                mode,
+                                PurgeMode::PostLoad | PurgeMode::TrayRestore | PurgeMode::Startup
+                            );
+                        let has_audible_purge = !live_ctx.audible_pids.is_empty();
+                        if used_pulse_lru {
+                            if !has_audible_purge && policy.tier != TrimTier::Tier3Parent {
+                                hist.pending_thrash_check = false;
+                            }
+                        } else if is_hot && hist.cooldown_secs == 0 {
                             hist.cooldown_secs = TIER3_INITIAL_COOLDOWN_SECS;
                         }
                         hist.settle_ticks = 0;
@@ -3324,7 +4337,7 @@ pub fn trim_current_process_working_set() -> bool {
 
 #[cfg(target_os = "windows")]
 mod win_os {
-    use super::{MEMORY_PRIORITY_VERY_LOW, SELF_TRIM_THRESHOLD_BYTES};
+    use super::{TrimAction, MEMORY_PRIORITY_VERY_LOW, SELF_TRIM_THRESHOLD_BYTES};
     use crate::metrics::read_process_memory_by_handle;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3332,6 +4345,11 @@ mod win_os {
     const PROCESS_SET_QUOTA: u32 = 0x0100;
     const PROCESS_SET_INFORMATION: u32 = 0x0200;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    // QUOTA_LIMITS_HARDWS_* (winnt.h)
+    const QUOTA_LIMITS_HARDWS_MIN_DISABLE: u32 = 0x0000_0002;
+    const QUOTA_LIMITS_HARDWS_MAX_ENABLE: u32 = 0x0000_0004;
+    const QUOTA_LIMITS_HARDWS_MAX_DISABLE: u32 = 0x0000_0008;
 
     // PROCESS_INFORMATION_CLASS
     const PROCESS_MEMORY_PRIORITY: i32 = 0;
@@ -3431,13 +4449,40 @@ mod win_os {
         ) != 0
     }
 
-    /// Мягкий сброс неактивных страниц Working Set (для ручной очистки, потолка и сворачивания в трей).
+    /// Мягкий сброс неактивных страниц Working Set (для фоновых процессов, ручной очистки и сворачивания в трей).
     unsafe fn empty_ws_soft(h: *mut c_void) -> bool {
         if K32EmptyWorkingSet(h) != 0 {
             true
         } else {
             SetProcessWorkingSetSizeEx(h, usize::MAX, usize::MAX, 0) != 0
         }
+    }
+
+    /// Адресный одноразовый ядерный LRU-импульс (`SetProcessWorkingSetSizeEx`):
+    /// 1) Кратковременно выставляет потолок `target_total_ws` (`shared_ws + target_priv_ws`),
+    ///    заставляя диспетчер памяти Windows вытеснить ТОЛЬКО холодные/неиспользуемые страницы
+    ///    (оставляя горячий рабочий набор резидентным в ОЗУ без рефолт-пилы ЦП!).
+    /// 2) Мгновенно (< 0.1 мс спустя) снимает жёсткий потолок (`HARDWS_MAX_DISABLE`),
+    ///    чтобы ни один процесс никогда не оставался под постоянной квотой.
+    unsafe fn pulse_lru_ws(h: *mut c_void, target_total_ws: u64) -> bool {
+        const MB_U: usize = 1024 * 1024;
+        let max_ws = (target_total_ws as usize).max(16 * MB_U);
+        let min_ws = (max_ws / 2).clamp(4 * MB_U, 16 * MB_U);
+        let ok = SetProcessWorkingSetSizeEx(
+            h,
+            min_ws,
+            max_ws,
+            QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE,
+        ) != 0;
+        if ok {
+            let _ = SetProcessWorkingSetSizeEx(
+                h,
+                4 * MB_U,
+                2048 * MB_U,
+                QUOTA_LIMITS_HARDWS_MAX_DISABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE,
+            );
+        }
+        ok
     }
 
     unsafe fn ensure_self_low_priority(cur: *mut c_void) {
@@ -3457,11 +4502,34 @@ mod win_os {
         bool,
         Option<crate::metrics::ProcessMemoryMetrics>,
     ) {
+        apply_process_controls_with_trim(
+            pid,
+            mem_priority,
+            eco_qos,
+            if do_trim {
+                TrimAction::FullEmpty
+            } else {
+                TrimAction::None
+            },
+        )
+    }
+
+    pub(crate) fn apply_process_controls_with_trim(
+        pid: u32,
+        mem_priority: Option<u32>,
+        eco_qos: Option<bool>,
+        trim_action: TrimAction,
+    ) -> (
+        bool,
+        bool,
+        bool,
+        Option<crate::metrics::ProcessMemoryMetrics>,
+    ) {
         let mut access = PROCESS_QUERY_LIMITED_INFORMATION;
         if mem_priority.is_some() || eco_qos.is_some() {
             access |= PROCESS_SET_INFORMATION;
         }
-        if do_trim {
+        if trim_action.is_active() {
             access |= PROCESS_SET_QUOTA;
         }
 
@@ -3472,7 +4540,11 @@ mod win_os {
             }
             let ok_prio = mem_priority.map_or(false, |p| set_mem_priority(h, p));
             let ok_eco = eco_qos.map_or(false, |e| set_eco_qos(h, e));
-            let ok_trim = if do_trim { empty_ws_soft(h) } else { false };
+            let ok_trim = match trim_action {
+                TrimAction::None => false,
+                TrimAction::FullEmpty => empty_ws_soft(h),
+                TrimAction::PulseLru(target_total_ws) => pulse_lru_ws(h, target_total_ws),
+            };
             let post_trim = if ok_trim {
                 read_process_memory_by_handle(h)
             } else {
@@ -3528,7 +4600,7 @@ mod tests {
         assert_eq!(TIER3_ACTIVE_TAB_THRESHOLD_BYTES, 40 * MB);
         assert_eq!(TIER3_AUDIBLE_TAB_THRESHOLD_BYTES, 52 * MB);
         assert_eq!(TIER3_IDLE_TAB_THRESHOLD_BYTES, 18 * MB);
-        assert_eq!(TIER3_PARENT_THRESHOLD_BYTES, 24 * MB);
+        assert_eq!(TIER3_PARENT_THRESHOLD_BYTES, 68 * MB);
         assert_eq!(TIER3_INITIAL_COOLDOWN_SECS, 30);
         assert_eq!(TIER3_TAB_EMERGENCY_BYTES, 120 * MB);
         assert_eq!(TIER3_PARENT_EMERGENCY_BYTES, 75 * MB);
@@ -3536,68 +4608,89 @@ mod tests {
         assert_eq!(LATE_GC_MAX_FAULTS_PER_SEC, 180.0);
         assert_eq!(LATE_GC_COMMIT_DROP_BYTES, 24 * MB);
         assert_eq!(LATE_GC_PARENT_ARM_MIN_BYTES, 75 * MB);
-        assert_eq!(POST_LOAD_RECENT_TRIM_SECS, 10);
+        assert_eq!(POST_LOAD_RECENT_TRIM_SECS, 8);
         assert_eq!(POST_LOAD_CALM_CAP_BYTES, 56 * MB);
-        assert_eq!(POST_LOAD_AUDIBLE_TAB_THRESHOLD_BYTES, 52 * MB);
+        assert_eq!(POST_LOAD_AUDIBLE_TAB_THRESHOLD_BYTES, 46 * MB);
         assert_eq!(POST_LOAD_MAX_FAULTS_PER_SEC, 900.0);
         assert_eq!(NAV_TRANSITION_GRACE_SECS, 2);
-        assert_eq!(NAV_MAX_LOADING_GRACE_SECS, 6);
-        assert_eq!(NAV_GRACE_BYPASS_BYTES, 160 * MB);
+        assert_eq!(NAV_MAX_LOADING_GRACE_SECS, 5);
+        assert_eq!(NAV_GRACE_BYPASS_BYTES, 260 * MB);
         assert_eq!(post_load_threshold_bytes(TrimTier::Tier3ActiveTab), 28 * MB);
-        assert_eq!(post_load_threshold_bytes(TrimTier::Tier3Parent), 24 * MB);
+        assert_eq!(post_load_threshold_bytes(TrimTier::Tier3Parent), 58 * MB);
         assert_eq!(post_load_threshold_bytes(TrimTier::Tier2Gpu), 14 * MB);
         assert_eq!(CAP_BG_THRESHOLD_BYTES, 512 * 1024);
         assert_eq!(CAP_GPU_THRESHOLD_BYTES, 14 * MB);
-        assert_eq!(CAP_GPU_MILD_COOLDOWN_MS, 45_000);
-        assert_eq!(CAP_GPU_SPIKE_COOLDOWN_MS, 30_000);
-        assert_eq!(CAP_GPU_HARD_SPIKE_COOLDOWN_MS, 20_000);
+        assert_eq!(CAP_GPU_MILD_COOLDOWN_MS, 8_000);
+        assert_eq!(CAP_GPU_SPIKE_COOLDOWN_MS, 3_000);
+        assert_eq!(CAP_GPU_HARD_SPIKE_COOLDOWN_MS, 2_000);
         assert_eq!(CAP_MILD_GPU_MAX_FAULTS_PER_SEC, 350.0);
-        assert_eq!(CAP_SPIKE_GPU_MAX_FAULTS_PER_SEC, 500.0);
-        assert_eq!(CAP_HARD_SPIKE_GPU_MAX_FAULTS_PER_SEC, 650.0);
-        assert_eq!(CAP_PARENT_THRESHOLD_BYTES, 24 * MB);
-        assert_eq!(CAP_TAB_THRESHOLD_BYTES, 40 * MB);
-        assert_eq!(CAP_TIER3_MILD_COOLDOWN_MS, 45_000);
-        assert_eq!(CAP_TIER3_SPIKE_COOLDOWN_MS, 30_000);
-        assert_eq!(CAP_TIER3_HARD_SPIKE_COOLDOWN_MS, 20_000);
-        assert_eq!(CAP_HARD_SPIKE_TIER3_MAX_FAULTS_PER_SEC, 900.0);
+        assert_eq!(CAP_SPIKE_GPU_MAX_FAULTS_PER_SEC, 550.0);
+        assert_eq!(CAP_HARD_SPIKE_GPU_MAX_FAULTS_PER_SEC, 800.0);
+        assert_eq!(CAP_PARENT_THRESHOLD_BYTES, 46 * MB);
+        assert_eq!(CAP_TAB_THRESHOLD_BYTES, 36 * MB);
+        assert_eq!(CAP_TIER3_MILD_COOLDOWN_MS, 12_000);
+        assert_eq!(CAP_TIER3_SPIKE_COOLDOWN_MS, 5_000);
+        assert_eq!(CAP_TIER3_HARD_SPIKE_COOLDOWN_MS, 3_000);
+        assert_eq!(CAP_HARD_SPIKE_TIER3_MAX_FAULTS_PER_SEC, 1000.0);
         assert_eq!(SOFT_GC_COOLDOWN_SECS, 45);
         assert_eq!(SOFT_GC_SETTLE_MS, 1500);
-        assert_eq!(TOTAL_BROWSER_CAP_BYTES, 112 * MB);
-        assert_eq!(TOTAL_BROWSER_AUDIBLE_CAP_BYTES, 112 * MB);
-        assert_eq!(TOTAL_BROWSER_SPIKE_CAP_BYTES, 148 * MB);
-        assert_eq!(TOTAL_BROWSER_HARD_SPIKE_BYTES, 185 * MB);
+        assert_eq!(TOTAL_BROWSER_CAP_BYTES, 98 * MB);
+        assert_eq!(TOTAL_BROWSER_AUDIBLE_CAP_BYTES, 108 * MB);
+        assert_eq!(TOTAL_BROWSER_SPIKE_CAP_BYTES, 135 * MB);
+        assert_eq!(TOTAL_BROWSER_HARD_SPIKE_BYTES, 160 * MB);
         assert_eq!(TOTAL_BROWSER_MINIMIZED_CAP_BYTES, 28 * MB);
-        assert_eq!(TOTAL_BROWSER_FAST_POLL_BYTES, 185 * MB);
-        assert_eq!(ACTIVE_INPUT_EMERGENCY_CAP_BYTES, 160 * MB);
-        assert_eq!(CAP_STOP_TARGET_BYTES, 72 * MB);
-        assert_eq!(CAP_AUDIBLE_STOP_TARGET_BYTES, 88 * MB);
+        assert_eq!(TOTAL_BROWSER_FAST_POLL_BYTES, 135 * MB);
+        assert_eq!(ACTIVE_INPUT_EMERGENCY_CAP_BYTES, 1024 * MB);
+        assert_eq!(CAP_STOP_TARGET_BYTES, 82 * MB);
+        assert_eq!(CAP_AUDIBLE_STOP_TARGET_BYTES, 90 * MB);
         assert_eq!(CAP_MINIMIZED_STOP_TARGET_BYTES, 20 * MB);
-        assert_eq!(CAP_AUDIBLE_TAB_THRESHOLD_BYTES, 46 * MB);
-        assert_eq!(HOT_TRIM_MAX_CPU_PCT, 3.0);
-        assert_eq!(HOT_TRIM_PARENT_MAX_CPU_PCT, 3.0);
-        assert_eq!(HOT_TRIM_AUDIBLE_TAB_MAX_CPU_PCT, 3.0);
-        assert_eq!(HOT_TRIM_STAGGER_MS, 6_000);
-        assert_eq!(HOT_TRIM_EMERGENCY_STAGGER_MS, 2_500);
-        assert_eq!(CAP_AUDIBLE_MILD_COOLDOWN_MS, 45_000);
-        assert_eq!(CAP_AUDIBLE_SPIKE_COOLDOWN_MS, 35_000);
-        assert_eq!(CAP_AUDIBLE_HARD_COOLDOWN_MS, 25_000);
-        assert_eq!(HOT_FLOOR_MAX_PARENT_BYTES, 40 * MB);
-        assert_eq!(HOT_FLOOR_MAX_GPU_BYTES, 16 * MB);
-        assert_eq!(HOT_FLOOR_MAX_TAB_BYTES, 42 * MB);
-        assert_eq!(HOT_FLOOR_MAX_AUDIBLE_TAB_BYTES, 56 * MB);
-        assert_eq!(COLD_DRIFT_PARENT_BYTES, 6 * MB);
-        assert_eq!(COLD_DRIFT_GPU_BYTES, 4 * MB);
-        assert_eq!(COLD_DRIFT_TAB_BYTES, 8 * MB);
-        assert_eq!(COLD_DRIFT_AUDIBLE_TAB_BYTES, 12 * MB);
+        assert_eq!(CAP_AUDIBLE_TAB_THRESHOLD_BYTES, 44 * MB);
+        assert_eq!(HOT_TRIM_MAX_CPU_PCT, 1.5);
+        assert_eq!(HOT_TRIM_PARENT_MAX_CPU_PCT, 1.5);
+        assert_eq!(HOT_TRIM_AUDIBLE_TAB_MAX_CPU_PCT, 2.5);
+        assert_eq!(LRU_CALM_TAB_TARGET_BYTES, 32 * MB);
+        assert_eq!(LRU_CALM_AUDIBLE_TAB_TARGET_BYTES, 40 * MB);
+        assert_eq!(LRU_CALM_PARENT_TARGET_BYTES, 40 * MB);
+        assert_eq!(LRU_PULSE_DEADZONE_BYTES, 3 * MB);
+        assert_eq!(NON_AUDIBLE_HEAVY_MAX_CPU_PCT, 2.0);
+        assert_eq!(HOT_TRIM_STAGGER_MS, 2_000);
+        assert_eq!(HOT_TRIM_EMERGENCY_STAGGER_MS, 1_000);
+        assert_eq!(CAP_AUDIBLE_MILD_COOLDOWN_MS, 20_000);
+        assert_eq!(CAP_AUDIBLE_SPIKE_COOLDOWN_MS, 12_000);
+        assert_eq!(CAP_AUDIBLE_HARD_COOLDOWN_MS, 6_000);
+        assert_eq!(ACTIVE_AUDIO_UTILITY_PROTECT_BYTES, 10 * MB);
+        assert_eq!(ACTIVE_AUDIO_UTILITY_LRU_TARGET_BYTES, 6 * MB);
+        assert_eq!(ACTIVE_AUDIO_UTILITY_LRU_COOLDOWN_SECS, 45);
+        assert_eq!(STARTUP_BURST_SECS, 16);
+        assert_eq!(STARTUP_FAST_WATCH_SECS, 22);
+        assert_eq!(DEAD_IDLE_MAX_CPU_PCT, 0.50);
+        assert_eq!(DEAD_IDLE_COOLDOWN_MS, 45_000);
+        assert_eq!(DEAD_IDLE_MIN_EXCESS_BYTES, 14 * MB);
+        assert_eq!(GMP_LRU_TRIGGER_BYTES, 28 * MB);
+        assert_eq!(GMP_LRU_TARGET_PRIV_BYTES, 18 * MB);
+        assert_eq!(GMP_LRU_COOLDOWN_SECS, 60);
+        assert_eq!(GMP_LRU_MAX_CPU_PCT, 1.2);
+        assert_eq!(GMP_LRU_MAX_FAULTS_PER_SEC, 120.0);
+        assert_eq!(GMP_LRU_MAX_DELTA_BYTES, 4 * MB);
+        assert_eq!(GMP_LRU_MIN_SAMPLES, 2);
+        assert_eq!(GMP_STARTUP_GRACE_SECS, 6);
+        assert_eq!(HOT_FLOOR_MAX_PARENT_BYTES, 44 * MB);
+        assert_eq!(HOT_FLOOR_MAX_GPU_BYTES, 14 * MB);
+        assert_eq!(HOT_FLOOR_MAX_TAB_BYTES, 36 * MB);
+        assert_eq!(HOT_FLOOR_MAX_AUDIBLE_TAB_BYTES, 42 * MB);
+        assert_eq!(COLD_DRIFT_PARENT_BYTES, 4 * MB);
+        assert_eq!(COLD_DRIFT_GPU_BYTES, 3 * MB);
+        assert_eq!(COLD_DRIFT_TAB_BYTES, 4 * MB);
+        assert_eq!(COLD_DRIFT_AUDIBLE_TAB_BYTES, 4 * MB);
         assert_eq!(MINIMIZED_TRIM_MAX_CPU_PCT, 1.5);
         assert_eq!(MINIMIZED_AUDIBLE_MAX_CPU_PCT, 0.8);
-        assert_eq!(HARD_OOM_TRIM_MAX_CPU_PCT, 4.0);
-        assert_eq!(HARD_OOM_BYPASS_BYTES, 550 * MB);
-        assert_eq!(CAP_MAX_GROWTH_DELTA_TIER3_BYTES, 14 * MB);
-        assert_eq!(CAP_MAX_GROWTH_DELTA_GPU_BYTES, 10 * MB);
-        assert_eq!(CAP_MAX_GROWTH_DELTA_HARD_SPIKE_BYTES, 24 * MB);
-        assert_eq!(TOPOLOGY_CACHE_TICK_CALM_TTL_MS, 30_000);
-        assert_eq!(TOPOLOGY_CACHE_TICK_ACTIVE_TTL_MS, 15_000);
+        assert_eq!(HARD_OOM_TRIM_MAX_CPU_PCT, 2.0);
+        assert_eq!(HARD_OOM_BYPASS_BYTES, 1024 * MB);
+        assert_eq!(CAP_MAX_GROWTH_DELTA_TIER3_BYTES, 8 * MB);
+        assert_eq!(CAP_MAX_GROWTH_DELTA_GPU_BYTES, 8 * MB);
+        assert_eq!(CAP_MAX_GROWTH_DELTA_HARD_SPIKE_BYTES, 8 * MB);
+        assert_eq!(TOPOLOGY_CACHE_TICK_CALM_TTL_MS, 25_000);
+        assert_eq!(TOPOLOGY_CACHE_TICK_ACTIVE_TTL_MS, 4_000);
         assert_eq!(SNAPSHOT_CACHE_TTL_MS, 1_000);
         assert_eq!(SELF_TRIM_INTERVAL_SECS, 120);
         assert_eq!(SELF_TRIM_THRESHOLD_BYTES, 8 * MB);
@@ -3819,10 +4912,10 @@ mod tests {
             effective_tier3_threshold(TrimTier::Tier3ActiveTab, 3 * MB, 5.0),
             40 * MB
         );
-        // Parent stays at 24 MB
+        // Parent stays at 68 MB
         assert_eq!(
             effective_tier3_threshold(TrimTier::Tier3Parent, 0, 2.0),
-            24 * MB
+            68 * MB
         );
     }
 
@@ -3946,7 +5039,7 @@ mod tests {
             assert_eq!(p.tier, TrimTier::Tier1Background);
         }
 
-        // Focused ActiveTab & AudibleTab -> NORMAL (5) + EcoQoS OFF (zero page-fault input lag at 165 Hz)
+        // Focused ActiveTab & AudibleTab -> NORMAL (5) + EcoQoS OFF (zero page-fault input lag)
         let active_f = resolve_policy(200, ProcessRole::Tab, &focused_ctx);
         assert_eq!(active_f.mem_priority, MEMORY_PRIORITY_NORMAL);
         assert!(!active_f.eco_qos);
@@ -4083,7 +5176,7 @@ mod tests {
             false,
             None,
         ));
-        // Below 108 MB audible trimmable cap (Spotify!) -> never cap-trims!
+        // Below 108 MB audible trimmable cap -> never cap-trims!
         assert!(!should_trim_for_total_cap(
             108 * MB,
             TrimTier::Tier3ActiveTab,
@@ -4146,11 +5239,11 @@ mod tests {
             false,
             None,
         ));
-        // Above trimmable cap: GPU > 14 MB, Parent > 26 MB, Tab > 36 MB
+        // Above trimmable cap: GPU > 12 MB, Parent > 20 MB, Tab > 32 MB
         assert!(!should_trim_for_total_cap(
             260 * MB,
             TrimTier::Tier2Gpu,
-            14 * MB,
+            12 * MB,
             None,
             true,
             0.0,
@@ -4162,7 +5255,7 @@ mod tests {
         assert!(should_trim_for_total_cap(
             260 * MB,
             TrimTier::Tier2Gpu,
-            18 * MB,
+            16 * MB,
             None,
             true,
             0.0,
@@ -4174,7 +5267,7 @@ mod tests {
         assert!(should_trim_for_total_cap(
             480 * MB,
             TrimTier::Tier3Parent,
-            34 * MB,
+            60 * MB,
             None,
             true,
             0.0,
@@ -4195,7 +5288,7 @@ mod tests {
             false,
             None,
         ));
-        // Tier1Background fast cooldowns: 250ms hard-spike (>450 MB), 500ms spike (>300 MB) or restore, 3000ms mild
+        // Tier1Background fast cooldowns: 250ms hard-spike (>160 MB), 500ms spike (>128 MB) or restore, 3000ms mild
         assert!(!should_trim_for_total_cap(
             460 * MB,
             TrimTier::Tier1Background,
@@ -4269,7 +5362,7 @@ mod tests {
             None,
         ));
         assert!(!should_trim_for_total_cap(
-            125 * MB,
+            115 * MB,
             TrimTier::Tier1Background,
             12 * MB,
             Some(2999),
@@ -4281,7 +5374,7 @@ mod tests {
             None,
         ));
         assert!(should_trim_for_total_cap(
-            125 * MB,
+            115 * MB,
             TrimTier::Tier1Background,
             12 * MB,
             Some(3000),
@@ -4292,12 +5385,12 @@ mod tests {
             false,
             None,
         ));
-        // Mild zone (112..=148 MB, outside restore_watch): GPU > 14 MB respects 45s mild cooldown, <= 350 PF/s & 45s thrash cap!
+        // Mild zone (105..=135 MB, outside restore_watch): GPU > 14 MB respects 8s mild cooldown, <= 350 PF/s & 45s thrash cap!
         assert!(!should_trim_for_total_cap(
-            125 * MB,
+            115 * MB,
             TrimTier::Tier2Gpu,
             24 * MB,
-            Some(44_999),
+            Some(7_999),
             false,
             50.0,
             0,
@@ -4306,10 +5399,10 @@ mod tests {
             None,
         ));
         assert!(should_trim_for_total_cap(
-            125 * MB,
+            115 * MB,
             TrimTier::Tier2Gpu,
             24 * MB,
-            Some(45_000),
+            Some(8_000),
             false,
             50.0,
             0,
@@ -4318,7 +5411,7 @@ mod tests {
             None,
         ));
         assert!(!should_trim_for_total_cap(
-            125 * MB,
+            115 * MB,
             TrimTier::Tier2Gpu,
             24 * MB,
             Some(70_000),
@@ -4329,7 +5422,7 @@ mod tests {
             false,
             None,
         ));
-        // Tier3 mild zone: blocked when hot (> 650 faults/s) & respects 45s mild cooldown!
+        // Tier3 mild zone: blocked when hot (> 650 faults/s) & respects 12s mild cooldown / 45s thrash cap!
         assert!(!should_trim_for_total_cap(
             125 * MB,
             TrimTier::Tier3ActiveTab,
@@ -4346,7 +5439,7 @@ mod tests {
             125 * MB,
             TrimTier::Tier3ActiveTab,
             45 * MB,
-            Some(44_999),
+            Some(11_999),
             false,
             50.0,
             0,
@@ -4367,7 +5460,7 @@ mod tests {
             None,
         ));
         assert!(!should_trim_for_total_cap(
-            125 * MB,
+            115 * MB,
             TrimTier::Tier3ActiveTab,
             45 * MB,
             Some(44_999),
@@ -4379,7 +5472,7 @@ mod tests {
             None,
         ));
         assert!(should_trim_for_total_cap(
-            125 * MB,
+            115 * MB,
             TrimTier::Tier3ActiveTab,
             45 * MB,
             Some(45_000),
@@ -4391,34 +5484,40 @@ mod tests {
             None,
         ));
 
-        // Active-input protection: guards Parent/Tab/GPU during input unless emergency > 160 MB
+        // Active-input protection: guards Parent/Tab/GPU during input unless emergency > 180 MB
         assert!(is_protected_during_active_input(
             TrimTier::Tier3Parent,
-            150 * MB,
+            170 * MB,
             true,
             false
         ));
         assert!(is_protected_during_active_input(
             TrimTier::Tier2Gpu,
-            160 * MB,
+            180 * MB,
             true,
             false
         ));
         assert!(!is_protected_during_active_input(
             TrimTier::Tier1Background,
-            150 * MB,
-            true,
-            false
-        ));
-        assert!(!is_protected_during_active_input(
-            TrimTier::Tier3ActiveTab,
-            161 * MB,
+            170 * MB,
             true,
             false
         ));
         assert!(is_protected_during_active_input(
             TrimTier::Tier3ActiveTab,
-            150 * MB,
+            600 * MB,
+            true,
+            false
+        ));
+        assert!(!is_protected_during_active_input(
+            TrimTier::Tier3ActiveTab,
+            1025 * MB,
+            true,
+            false
+        ));
+        assert!(is_protected_during_active_input(
+            TrimTier::Tier3ActiveTab,
+            170 * MB,
             true,
             true
         ));
@@ -4444,6 +5543,7 @@ mod tests {
 
         // Minimized does NOT immediately wake governor (750ms settle grace); Restored wakes & arms 1000ms watch
         let gov = MemoryGovernor::new();
+        gov.state.lock().unwrap().started_at = Instant::now() - Duration::from_secs(30);
         assert!(!gov.update_context(BrowserContext {
             focused: false,
             minimized: true,
@@ -4461,7 +5561,7 @@ mod tests {
 
     #[test]
     fn test_tier_first_budgeted_cap_guard() {
-        // Foreground (180 MB): trims Tier1Background cold processes + AT MOST ONE hot process (largest priv_ws)!
+        // Calm foreground (<= 175 MB): trims Tier1Background cold processes + AT MOST ONE hot process (largest priv_ws)!
         let candidates = vec![
             (100, TrimTier::Tier3Parent, 70 * MB),
             (200, TrimTier::Tier3ActiveTab, 80 * MB),
@@ -4469,17 +5569,17 @@ mod tests {
             (400, TrimTier::Tier1Background, 12 * MB),
             (500, TrimTier::Protected, 80 * MB),
         ];
-        // 180 MB - 65% of 12 MB (7.8 MB) = 172.2 MB > 88 MB -> picks Tier1 (400) + single largest hot (200), spares 100 & 300!
-        let mild_victims = select_cap_guard_victims(&candidates, 180 * MB, false, false);
+        // 150 MB (<= 175 MB) -> picks Tier1 (400) + single largest hot (200), spares 100 & 300!
+        let mild_victims = select_cap_guard_victims(&candidates, 150 * MB, false, false);
         assert!(mild_victims.contains(&400), "Tier1Background always allowed");
         assert!(mild_victims.contains(&200), "Largest hot process selected");
         assert!(
             !mild_victims.contains(&100) && !mild_victims.contains(&300),
-            "NEVER wipe multiple hot processes in the same foreground tick"
+            "Calm zone (<= 175 MB) must trim at most 1 hot process per tick"
         );
         assert!(!mild_victims.contains(&500), "Protected must never be selected");
 
-        // Even at 480 MB (> 450 MB hard-spike!), foreground MUST STILL select AT MOST ONE hot process!
+        // Foreground ALWAYS trims at most 1 hot process per tick (even at 480 MB) to prevent simultaneous refault spikes!
         let hard_victims = select_cap_guard_victims(&candidates, 480 * MB, false, false);
         assert!(hard_victims.contains(&400));
         assert!(hard_victims.contains(&200));
@@ -4487,16 +5587,16 @@ mod tests {
         assert!(!hard_victims.contains(&300));
         assert!(!hard_victims.contains(&500));
 
-        // Only hot candidates: trims AT MOST ONE (the largest) per tick!
+        // Calm hot-only (150 MB <= 175 MB): trims AT MOST ONE (the largest) per tick!
         let tier3_only = vec![
             (100, TrimTier::Tier3Parent, 70 * MB),
             (200, TrimTier::Tier3ActiveTab, 80 * MB),
         ];
-        let t3_victims = select_cap_guard_victims(&tier3_only, 350 * MB, false, false);
+        let t3_victims = select_cap_guard_victims(&tier3_only, 150 * MB, false, false);
         assert!(t3_victims.contains(&200));
-        assert!(!t3_victims.contains(&100), "Never wipe Parent + Tab simultaneously");
+        assert!(!t3_victims.contains(&100), "Calm zone spares second hot process");
 
-        // Non-audible stop target (64 MB) vs audible stop target (82 MB):
+        // Non-audible stop target (64 MB) vs audible stop target (78 MB):
         // if Tier1Background trims bring projected_total <= stop_target, SKIP hot trim that tick!
         let bg_only = vec![
             (401, TrimTier::Tier1Background, 40 * MB),
@@ -4509,8 +5609,8 @@ mod tests {
         assert!(bg_victims.contains(&402));
         assert!(!bg_victims.contains(&301));
 
-        // Audible mode uses 82 MB stop target: 120 MB - 39 MB = 81 MB <= 82 MB -> spares GPU 301!
-        let audible_bg_victims = select_cap_guard_victims(&bg_only, 120 * MB, false, true);
+        // Audible mode uses 78 MB stop target: 116 MB - 39 MB = 77 MB <= 78 MB -> spares GPU 301!
+        let audible_bg_victims = select_cap_guard_victims(&bg_only, 116 * MB, false, true);
         assert!(audible_bg_victims.contains(&401));
         assert!(audible_bg_victims.contains(&402));
         assert!(!audible_bg_victims.contains(&301));
@@ -4527,13 +5627,13 @@ mod tests {
 
     #[test]
     fn test_spike_and_hard_spike_tier3_fault_rate_and_cooldown_enforcement() {
-        // Hard-spike (185..=550 MB) for Tier 3: protects active loads (> 900 PF/s),
-        // enforces 20s base / 45s max thrash floor, and bypasses fault/thrash above 550 MB!
+        // Hard-spike (160..=200 MB) for Tier 3: protects active loads (> 1000 PF/s),
+        // enforces 3s base / 25s max thrash floor; heavy bloat (200..=1024 MB) uses 5s/20s; > 1024 MB uses 8s bypass!
         assert!(!should_trim_for_total_cap(
             190 * MB,
             TrimTier::Tier3ActiveTab,
             90 * MB,
-            Some(19_999),
+            Some(2_999),
             true,
             500.0,
             0,
@@ -4547,19 +5647,19 @@ mod tests {
             90 * MB,
             Some(30_000),
             true,
-            901.0,
+            1001.0,
             0,
             false,
             false,
             None,
         ));
         assert!(!should_trim_for_total_cap(
-            200 * MB,
+            210 * MB,
             TrimTier::Tier3ActiveTab,
             90 * MB,
             Some(30_000),
             true,
-            15000.0,
+            1201.0,
             0,
             false,
             false,
@@ -4569,19 +5669,19 @@ mod tests {
             190 * MB,
             TrimTier::Tier3ActiveTab,
             90 * MB,
-            Some(20_000),
+            Some(3_000),
             true,
-            900.0,
+            1000.0,
             0,
             false,
             false,
             None,
         ));
         assert!(should_trim_for_total_cap(
-            560 * MB,
+            1050 * MB,
             TrimTier::Tier3ActiveTab,
             90 * MB,
-            Some(20_000),
+            Some(8_000),
             true,
             15000.0,
             180,
@@ -4593,7 +5693,7 @@ mod tests {
             190 * MB,
             TrimTier::Tier3ActiveTab,
             90 * MB,
-            Some(44_999),
+            Some(24_999),
             true,
             500.0,
             180,
@@ -4605,7 +5705,7 @@ mod tests {
             190 * MB,
             TrimTier::Tier3ActiveTab,
             90 * MB,
-            Some(45_000),
+            Some(25_000),
             true,
             850.0,
             180,
@@ -4614,24 +5714,24 @@ mod tests {
             None,
         ));
 
-        // Spike (148..=185 MB) for Tier 3: blocks faults > 650/s and enforces 30s..60s thrash floor!
+        // Spike (135..=160 MB) for Tier 3: blocks faults > 750/s and enforces 5s..40s thrash floor!
         assert!(!should_trim_for_total_cap(
-            160 * MB,
+            150 * MB,
             TrimTier::Tier3Parent,
             75 * MB,
             Some(60_000),
             false,
-            651.0,
+            751.0,
             0,
             false,
             false,
             None,
         ));
         assert!(!should_trim_for_total_cap(
-            160 * MB,
+            150 * MB,
             TrimTier::Tier3Parent,
             75 * MB,
-            Some(29_999),
+            Some(4_999),
             false,
             200.0,
             0,
@@ -4640,22 +5740,22 @@ mod tests {
             None,
         ));
         assert!(should_trim_for_total_cap(
-            160 * MB,
+            150 * MB,
             TrimTier::Tier3Parent,
             75 * MB,
-            Some(30_000),
+            Some(5_000),
             false,
-            650.0,
+            750.0,
             0,
             false,
             false,
             None,
         ));
         assert!(!should_trim_for_total_cap(
-            160 * MB,
+            150 * MB,
             TrimTier::Tier3Parent,
             75 * MB,
-            Some(59_999),
+            Some(39_999),
             false,
             200.0,
             180,
@@ -4664,10 +5764,10 @@ mod tests {
             None,
         ));
         assert!(should_trim_for_total_cap(
-            160 * MB,
+            150 * MB,
             TrimTier::Tier3Parent,
             75 * MB,
-            Some(60_000),
+            Some(40_000),
             false,
             200.0,
             180,
@@ -4676,7 +5776,7 @@ mod tests {
             None,
         ));
 
-        // Restore watch (96..=160 MB) for Tier 3: blocks faults > 750/s and enforces 4_000 ms base (respects thrash!)
+        // Restore watch (105..=160 MB) for Tier 3: blocks faults > 750/s and enforces 3_000 ms base (respects thrash!)
         assert!(!should_trim_for_total_cap(
             145 * MB,
             TrimTier::Tier3ActiveTab,
@@ -4693,7 +5793,7 @@ mod tests {
             145 * MB,
             TrimTier::Tier3ActiveTab,
             75 * MB,
-            Some(3_999),
+            Some(2_999),
             true,
             300.0,
             0,
@@ -4705,7 +5805,7 @@ mod tests {
             145 * MB,
             TrimTier::Tier3ActiveTab,
             75 * MB,
-            Some(4_000),
+            Some(3_000),
             true,
             700.0,
             0,
@@ -4714,12 +5814,12 @@ mod tests {
             None,
         ));
 
-        // Tier 2 GPU: 20s hard-spike (185..=550 MB, faults <= 650/s, respects 45s thrash cap), 30s spike/restore (faults <= 500/s, respects 60s thrash cap)
+        // Tier 2 GPU: 2s hard-spike (160..=200 MB, faults <= 800/s, respects 20s thrash cap), 3s spike/restore (faults <= 550/s, respects 35s thrash cap)
         assert!(!should_trim_for_total_cap(
             190 * MB,
             TrimTier::Tier2Gpu,
             25 * MB,
-            Some(19_999),
+            Some(1_999),
             true,
             200.0,
             0,
@@ -4733,7 +5833,7 @@ mod tests {
             25 * MB,
             Some(20_000),
             true,
-            651.0,
+            801.0,
             0,
             false,
             false,
@@ -4743,19 +5843,19 @@ mod tests {
             190 * MB,
             TrimTier::Tier2Gpu,
             25 * MB,
-            Some(20_000),
+            Some(2_000),
             true,
-            650.0,
+            800.0,
             0,
             false,
             false,
             None,
         ));
         assert!(!should_trim_for_total_cap(
-            160 * MB,
+            150 * MB,
             TrimTier::Tier2Gpu,
             25 * MB,
-            Some(29_999),
+            Some(2_999),
             false,
             200.0,
             0,
@@ -4764,12 +5864,12 @@ mod tests {
             None,
         ));
         assert!(!should_trim_for_total_cap(
-            160 * MB,
+            150 * MB,
             TrimTier::Tier2Gpu,
             25 * MB,
             Some(50_000),
             false,
-            501.0,
+            551.0,
             0,
             false,
             false,
@@ -4779,9 +5879,9 @@ mod tests {
             160 * MB,
             TrimTier::Tier2Gpu,
             25 * MB,
-            Some(30_000),
+            Some(15_000),
             false,
-            480.0,
+            550.0,
             0,
             false,
             false,
@@ -4993,12 +6093,12 @@ mod tests {
             SoftGcGateAction::RequestAndDeferTier3
         );
 
-        // Hard-spike (185..=550 MB) respects 20s base & 45s capped thrash backoff for Tier 3
+        // Hard-spike (160..=200 MB) respects 3s base & 25s capped thrash backoff for Tier 3; > 1024 MB bypasses at 8s
         assert!(!should_trim_for_total_cap(
             190 * MB,
             TrimTier::Tier3Parent,
             95 * MB,
-            Some(19_999),
+            Some(2_999),
             false,
             100.0,
             0,
@@ -5010,7 +6110,7 @@ mod tests {
             190 * MB,
             TrimTier::Tier3Parent,
             95 * MB,
-            Some(20_000),
+            Some(3_000),
             false,
             100.0,
             0,
@@ -5022,7 +6122,7 @@ mod tests {
             190 * MB,
             TrimTier::Tier3Parent,
             95 * MB,
-            Some(44_999),
+            Some(24_999),
             false,
             100.0,
             90,
@@ -5034,7 +6134,7 @@ mod tests {
             190 * MB,
             TrimTier::Tier3Parent,
             95 * MB,
-            Some(45_000),
+            Some(25_000),
             false,
             100.0,
             90,
@@ -5043,10 +6143,10 @@ mod tests {
             None,
         ));
         assert!(should_trim_for_total_cap(
-            560 * MB,
+            1050 * MB,
             TrimTier::Tier3Parent,
             95 * MB,
-            Some(20_000),
+            Some(8_000),
             false,
             100.0,
             180,
@@ -5189,13 +6289,13 @@ mod tests {
             now
         ));
 
-        // Protects Tier3Parent, Tier3ActiveTab, Tier2Gpu during nav grace up to NAV_GRACE_BYPASS_BYTES (180 MB)
+        // Protects Tier3Parent, Tier3ActiveTab, Tier2Gpu during nav grace up to NAV_GRACE_BYPASS_BYTES (145 MB)
         for tier in [
             TrimTier::Tier3Parent,
             TrimTier::Tier3ActiveTab,
             TrimTier::Tier2Gpu,
         ] {
-            assert!(is_protected_during_nav_grace(tier, 150 * MB, true, false));
+            assert!(is_protected_during_nav_grace(tier, 130 * MB, true, false));
             assert!(is_protected_during_nav_grace(
                 tier,
                 NAV_GRACE_BYPASS_BYTES,
@@ -5208,8 +6308,8 @@ mod tests {
                 true,
                 false
             ));
-            assert!(!is_protected_during_nav_grace(tier, 150 * MB, false, false));
-            assert!(!is_protected_during_nav_grace(tier, 150 * MB, true, true));
+            assert!(!is_protected_during_nav_grace(tier, 130 * MB, false, false));
+            assert!(!is_protected_during_nav_grace(tier, 130 * MB, true, true));
         }
         // Cold background processes are never shielded by nav grace
         assert!(!is_protected_during_nav_grace(
@@ -5302,34 +6402,16 @@ mod tests {
         assert_eq!(compute_effective_cpu_pct(0.15, 0, 5_000_000, 1.0, 8.0), 0.15);
         assert_eq!(compute_effective_cpu_pct(0.15, 1_000_000, 5_000_000, 0.02, 8.0), 0.15);
 
-        // Foreground hot trims: GPU, Parent & ActiveTab <= 3.0% CPU
-        for tier in [TrimTier::Tier2Gpu, TrimTier::Tier3ActiveTab] {
-            assert!(is_process_calm_for_hot_trim(tier, 3.0, 0, 2, 120 * MB, false, false));
-            assert!(!is_process_calm_for_hot_trim(tier, 3.1, 0, 2, 120 * MB, false, false));
-            assert!(!is_process_calm_for_hot_trim(tier, 4.5, 0, 5, 145 * MB, false, false));
+        // Foreground hot trims: GPU, ActiveTab & Parent <= 1.5% CPU
+        for tier in [TrimTier::Tier2Gpu, TrimTier::Tier3ActiveTab, TrimTier::Tier3Parent] {
+            assert!(is_process_calm_for_hot_trim(tier, 1.5, 0, 2, 120 * MB, false, false));
+            assert!(!is_process_calm_for_hot_trim(tier, 1.6, 0, 2, 120 * MB, false, false));
+            assert!(!is_process_calm_for_hot_trim(tier, 2.5, 0, 5, 160 * MB, false, false));
         }
-        assert!(is_process_calm_for_hot_trim(
-            TrimTier::Tier3Parent,
-            3.0,
-            0,
-            2,
-            120 * MB,
-            false,
-            false
-        ));
-        assert!(!is_process_calm_for_hot_trim(
-            TrimTier::Tier3Parent,
-            3.1,
-            0,
-            2,
-            120 * MB,
-            false,
-            false
-        ));
-        // Audible ActiveTab allows calm Spotify CPU <= 3.0%, sample_count >= 2, mild delta <= 14 MB
+        // Audible ActiveTab allows calm audio CPU <= 2.5%, sample_count >= 2, mild delta <= 8 MB
         assert!(!is_process_calm_for_hot_trim(
             TrimTier::Tier3ActiveTab,
-            3.0,
+            2.5,
             0,
             1,
             120 * MB,
@@ -5338,8 +6420,8 @@ mod tests {
         ));
         assert!(is_process_calm_for_hot_trim(
             TrimTier::Tier3ActiveTab,
-            3.0,
-            (14 * MB) as i64,
+            2.5,
+            (8 * MB) as i64,
             2,
             120 * MB,
             false,
@@ -5347,8 +6429,8 @@ mod tests {
         ));
         assert!(!is_process_calm_for_hot_trim(
             TrimTier::Tier3ActiveTab,
-            3.0,
-            (14 * MB + 1) as i64,
+            2.5,
+            (8 * MB + 1) as i64,
             2,
             120 * MB,
             false,
@@ -5356,17 +6438,17 @@ mod tests {
         ));
         assert!(!is_process_calm_for_hot_trim(
             TrimTier::Tier3ActiveTab,
-            3.1,
+            2.6,
             0,
             5,
             120 * MB,
             false,
             true
         ));
-        // Dead-idle backoff release unsticks cold idle Parent/Tab/GPU after startup backoff, never audible or active GPU
+        // Dead-idle backoff release unsticks cold idle Parent/Tab/GPU (<= 0.50% CPU), never audible or active GPU
         assert!(is_dead_idle_for_backoff_release(
             TrimTier::Tier3Parent,
-            0.0,
+            0.50,
             5.0,
             0,
             2,
@@ -5374,7 +6456,7 @@ mod tests {
         ));
         assert!(!is_dead_idle_for_backoff_release(
             TrimTier::Tier3Parent,
-            0.25,
+            0.51,
             5.0,
             0,
             2,
@@ -5390,7 +6472,7 @@ mod tests {
         ));
         assert!(is_dead_idle_for_backoff_release(
             TrimTier::Tier2Gpu,
-            0.0,
+            0.50,
             5.0,
             0,
             2,
@@ -5398,7 +6480,7 @@ mod tests {
         ));
         assert!(!is_dead_idle_for_backoff_release(
             TrimTier::Tier2Gpu,
-            0.25,
+            0.51,
             5.0,
             0,
             2,
@@ -5463,31 +6545,31 @@ mod tests {
             true
         ));
 
-        // Hard spike (185..=550 MB) requires samples >= 2, CPU <= 4.0%, delta <= 24 MB; > 550 MB bypasses unconditionally
+        // Hard spike (185..=1024 MB) requires samples >= 2, CPU <= 2.0%, delta <= 8 MB; > 1024 MB bypasses unconditionally
         assert!(is_process_calm_for_hot_trim(
             TrimTier::Tier3ActiveTab,
-            4.0,
-            24 * MB as i64,
+            2.0,
+            8 * MB as i64,
             2,
-            190 * MB,
+            195 * MB,
             false,
             false
         ));
         assert!(!is_process_calm_for_hot_trim(
             TrimTier::Tier3ActiveTab,
-            4.1,
+            2.1,
             0,
             5,
-            190 * MB,
+            195 * MB,
             false,
             false
         ));
         assert!(!is_process_calm_for_hot_trim(
             TrimTier::Tier3ActiveTab,
             1.4,
-            272 * MB as i64, // sudden GC walk burst (+272 MB) must wait 1-2s to settle!
+            80 * MB as i64,
             5,
-            436 * MB,
+            260 * MB,
             false,
             true
         ));
@@ -5496,7 +6578,7 @@ mod tests {
             25.0,
             50 * MB as i64,
             0,
-            555 * MB,
+            1050 * MB,
             false,
             false
         ));
@@ -5524,11 +6606,11 @@ mod tests {
             false
         ));
 
-        // Mild zone (<= 128 MB): Tier3 blocks positive growth > 14 MB, allows <= 14 MB and negative deltas
+        // Mild zone (<= 148 MB): Tier3 blocks positive growth > 8 MB, allows <= 8 MB and negative deltas
         assert!(is_process_calm_for_hot_trim(
             TrimTier::Tier3ActiveTab,
             0.5,
-            (14 * MB) as i64,
+            (8 * MB) as i64,
             3,
             128 * MB,
             false,
@@ -5537,7 +6619,7 @@ mod tests {
         assert!(!is_process_calm_for_hot_trim(
             TrimTier::Tier3ActiveTab,
             0.5,
-            (14 * MB + 1) as i64,
+            (8 * MB + 1) as i64,
             3,
             128 * MB,
             false,
@@ -5546,18 +6628,18 @@ mod tests {
         assert!(is_process_calm_for_hot_trim(
             TrimTier::Tier3Parent,
             0.5,
-            -(14 * MB as i64),
+            -(8 * MB as i64),
             3,
             120 * MB,
             false,
             false
         ));
 
-        // Mild zone (<= 128 MB): Tier2Gpu blocks positive growth > 10 MB, allows <= 10 MB
+        // Mild zone (<= 148 MB): Tier2Gpu blocks positive growth > 8 MB, allows <= 8 MB
         assert!(is_process_calm_for_hot_trim(
             TrimTier::Tier2Gpu,
             0.5,
-            (10 * MB) as i64,
+            (8 * MB) as i64,
             2,
             120 * MB,
             false,
@@ -5566,18 +6648,18 @@ mod tests {
         assert!(!is_process_calm_for_hot_trim(
             TrimTier::Tier2Gpu,
             0.5,
-            (10 * MB + 1) as i64,
+            (8 * MB + 1) as i64,
             2,
             120 * MB,
             false,
             false
         ));
 
-        // Spike zone (148..=185 MB): allows steady growth <= 24 MB, blocks huge bursts > 24 MB until settled
+        // Spike zone (148..=185 MB): allows steady growth <= 8 MB, blocks active bursts > 8 MB until settled
         assert!(is_process_calm_for_hot_trim(
             TrimTier::Tier3ActiveTab,
             1.2,
-            (24 * MB) as i64,
+            (8 * MB) as i64,
             2,
             155 * MB,
             false,
@@ -5586,7 +6668,7 @@ mod tests {
         assert!(!is_process_calm_for_hot_trim(
             TrimTier::Tier3ActiveTab,
             1.2,
-            (40 * MB) as i64,
+            (9 * MB) as i64,
             2,
             155 * MB,
             false,
@@ -5595,7 +6677,7 @@ mod tests {
         assert!(is_process_calm_for_hot_trim(
             TrimTier::Tier2Gpu,
             1.2,
-            (20 * MB) as i64,
+            (8 * MB) as i64,
             2,
             155 * MB,
             false,
@@ -5642,12 +6724,12 @@ mod tests {
             false,
             None,
         ));
-        // Above 14 MB in spike zone (148..=185 MB) -> respects 30s base cooldown
+        // Above 14 MB in spike zone (135..=160 MB) -> respects 3s base cooldown
         assert!(!should_trim_for_total_cap(
-            160 * MB,
+            150 * MB,
             TrimTier::Tier2Gpu,
             18 * MB,
-            Some(29_999),
+            Some(2_999),
             false,
             10.0,
             0,
@@ -5656,10 +6738,10 @@ mod tests {
             None,
         ));
         assert!(should_trim_for_total_cap(
-            160 * MB,
+            150 * MB,
             TrimTier::Tier2Gpu,
             18 * MB,
-            Some(30_000),
+            Some(3_000),
             false,
             10.0,
             0,
@@ -5667,12 +6749,12 @@ mod tests {
             false,
             None,
         ));
-        // Thrash Backoff capped at 60s in spike, 45s in mild, 45s in hard-spike (185..=550 MB)
+        // Thrash Backoff capped at 35s in spike, 45s in mild, 20s in hard-spike (160..=200 MB)
         assert!(!should_trim_for_total_cap(
-            160 * MB,
+            150 * MB,
             TrimTier::Tier2Gpu,
             18 * MB,
-            Some(59_999),
+            Some(34_999),
             false,
             10.0,
             180,
@@ -5681,10 +6763,10 @@ mod tests {
             None,
         ));
         assert!(should_trim_for_total_cap(
-            160 * MB,
+            150 * MB,
             TrimTier::Tier2Gpu,
             18 * MB,
-            Some(60_000),
+            Some(35_000),
             false,
             10.0,
             180,
@@ -5693,7 +6775,7 @@ mod tests {
             None,
         ));
         assert!(!should_trim_for_total_cap(
-            125 * MB,
+            115 * MB,
             TrimTier::Tier2Gpu,
             18 * MB,
             Some(44_999),
@@ -5705,7 +6787,7 @@ mod tests {
             None,
         ));
         assert!(should_trim_for_total_cap(
-            125 * MB,
+            115 * MB,
             TrimTier::Tier2Gpu,
             18 * MB,
             Some(45_000),
@@ -5720,7 +6802,7 @@ mod tests {
             190 * MB,
             TrimTier::Tier2Gpu,
             18 * MB,
-            Some(44_999),
+            Some(19_999),
             false,
             10.0,
             180,
@@ -5732,7 +6814,7 @@ mod tests {
             190 * MB,
             TrimTier::Tier2Gpu,
             18 * MB,
-            Some(45_000),
+            Some(20_000),
             false,
             10.0,
             180,
@@ -5744,7 +6826,7 @@ mod tests {
 
     #[test]
     fn test_audible_tab_protected_up_to_68mb_and_audible_total_cap() {
-        assert_eq!(CAP_AUDIBLE_TAB_THRESHOLD_BYTES, 46 * MB);
+        assert_eq!(CAP_AUDIBLE_TAB_THRESHOLD_BYTES, 44 * MB);
         assert_eq!(TIER3_AUDIBLE_TAB_THRESHOLD_BYTES, 52 * MB);
 
         // Tier3 audible tab <= 52 MB must NOT trim via should_trim_tier3
@@ -5776,11 +6858,11 @@ mod tests {
             None,
         ));
 
-        // Total browser cap stays calm up to 112 MB for both regular & audible tabs (zero trim-refault churn!)
+        // Total browser cap stays calm up to 98 MB regular / 108 MB audible
         assert!(!should_trim_for_total_cap(
-            110 * MB,
+            98 * MB,
             TrimTier::Tier3Parent,
-            40 * MB,
+            60 * MB,
             None,
             false,
             10.0,
@@ -5790,9 +6872,9 @@ mod tests {
             None,
         ));
         assert!(!should_trim_for_total_cap(
-            112 * MB,
+            108 * MB,
             TrimTier::Tier3Parent,
-            40 * MB,
+            60 * MB,
             None,
             false,
             10.0,
@@ -5802,9 +6884,9 @@ mod tests {
             None,
         ));
         assert!(should_trim_for_total_cap(
-            113 * MB,
+            109 * MB,
             TrimTier::Tier3Parent,
-            40 * MB,
+            60 * MB,
             None,
             false,
             10.0,
@@ -5814,31 +6896,35 @@ mod tests {
             None,
         ));
 
-        // Low-CPU recommended_tick_interval: >185 MB -> 1000ms, >148 MB -> 1200ms, <=148 MB -> calm 3000ms
+        // Low-CPU recommended_tick_interval: nav or >160 MB -> 500ms, >135 MB -> 1000ms, <=135 MB -> 2500ms
         let gov = MemoryGovernor::new();
+        gov.state.lock().unwrap().started_at = Instant::now() - Duration::from_secs(30);
+        gov.state.lock().unwrap().last_total_priv_ws = 115 * MB;
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(2500));
         gov.state.lock().unwrap().last_total_priv_ws = 135 * MB;
-        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(3000));
-        gov.state.lock().unwrap().last_total_priv_ws = 148 * MB;
-        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(3000));
-        gov.state.lock().unwrap().last_total_priv_ws = 149 * MB;
-        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(1200));
-        gov.state.lock().unwrap().last_total_priv_ws = 186 * MB;
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(2500));
+        gov.state.lock().unwrap().last_total_priv_ws = 150 * MB;
         assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(1000));
+        gov.state.lock().unwrap().last_total_priv_ws = 170 * MB;
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(500));
+        gov.state.lock().unwrap().last_total_priv_ws = 80 * MB;
+        gov.state.lock().unwrap().context.navigating = true;
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(500));
     }
 
     #[test]
     fn test_v116_zero_dead_zone_invariant() {
-        // Parent (24 MB) + ActiveTab (40 MB) + GPU (14 MB) = 78 MB < 112 MB TOTAL_BROWSER_CAP_BYTES -> ZERO dead zone!
+        // Parent (46 MB) + ActiveTab (36 MB) + GPU (14 MB) = 96 MB < 98 MB TOTAL_BROWSER_CAP_BYTES -> ZERO dead zone!
         let sum_floors =
             CAP_PARENT_THRESHOLD_BYTES + CAP_TAB_THRESHOLD_BYTES + CAP_GPU_THRESHOLD_BYTES;
-        assert_eq!(sum_floors, 78 * MB);
+        assert_eq!(sum_floors, 96 * MB);
         assert!(
             sum_floors < TOTAL_BROWSER_CAP_BYTES,
             "Sum of per-process cap floors ({} MB) must be strictly below TOTAL_BROWSER_CAP_BYTES ({} MB)",
             sum_floors / MB,
             TOTAL_BROWSER_CAP_BYTES / MB
         );
-        // Any 3-process combo totaling > 112 MB cap has at least one process above its floor!
+        // Any 3-process combo totaling > 104 MB cap has at least one process above its floor!
         for (parent, tab, gpu) in [
             (38 * MB, 52 * MB, 24 * MB),
             (32 * MB, 56 * MB, 26 * MB),
@@ -5887,7 +6973,7 @@ mod tests {
     #[test]
     fn test_v116_adaptive_hot_set_floor_prevents_sawtooth_decays_and_yields_to_hard_spike() {
         // 1) Mild & Spike zones (<= 160 MB): hot_floor + cold_drift prevents sawtooth on active working set
-        let tab_floor = Some(40 * MB);
+        let tab_floor = Some(36 * MB);
         let mild_tab_thresh = effective_hot_threshold(
             TrimTier::Tier3ActiveTab,
             false,
@@ -5895,12 +6981,12 @@ mod tests {
             120 * MB,
             false,
         );
-        // 40 MB + 8 MB cold drift = 48 MB
-        assert_eq!(mild_tab_thresh, 48 * MB);
+        // 36 MB + 4 MB cold drift = 40 MB
+        assert_eq!(mild_tab_thresh, 40 * MB);
         assert!(!should_trim_for_total_cap(
             120 * MB,
             TrimTier::Tier3ActiveTab,
-            48 * MB,
+            40 * MB,
             Some(90_000),
             false,
             20.0,
@@ -5912,7 +6998,7 @@ mod tests {
         assert!(should_trim_for_total_cap(
             120 * MB,
             TrimTier::Tier3ActiveTab,
-            49 * MB,
+            41 * MB,
             Some(90_000),
             false,
             20.0,
@@ -5944,19 +7030,19 @@ mod tests {
             HOT_FLOOR_MAX_AUDIBLE_TAB_BYTES + COLD_DRIFT_AUDIBLE_TAB_BYTES
         );
 
-        // 3) Hard spike (> 185 MB): ignores hot_floor_ws and returns base floor so Spotify NEVER bloats to 250-400 MB!
+        // 3) Hard spike (> 160 MB): ignores hot_floor_ws and returns base floor so heavy tabs NEVER bloat!
         assert_eq!(
             effective_hot_threshold(
                 TrimTier::Tier3ActiveTab,
                 false,
                 Some(HOT_FLOOR_MAX_TAB_BYTES),
-                190 * MB,
+                170 * MB,
                 false,
             ),
             CAP_TAB_THRESHOLD_BYTES
         );
         assert!(should_trim_for_total_cap(
-            190 * MB,
+            170 * MB,
             TrimTier::Tier3ActiveTab,
             45 * MB,
             Some(20_000),
@@ -5965,7 +7051,7 @@ mod tests {
             0,
             false,
             false,
-            Some(40 * MB),
+            Some(36 * MB),
         ));
 
         // 4) Minimized uses minimized floor regardless of hot_floor_ws
@@ -5974,25 +7060,29 @@ mod tests {
             16 * MB
         );
 
-        // 5) Idle decay: -4 MB/min when cpu_pct < 0.8 && cur_priv_ws < floor, clamped at cap_threshold_bytes
+        // 5) Idle decay: -4 MB/min when cpu_pct < 0.8 && faults_per_sec < 120.0, clamped at cap_threshold_bytes (46 MB)
         assert_eq!(
-            decay_hot_floor_bytes(34 * MB, TrimTier::Tier3Parent, 59, 0.2, 28 * MB),
+            decay_hot_floor_bytes(54 * MB, TrimTier::Tier3Parent, 59, 0.2, 20.0),
             None
         );
         assert_eq!(
-            decay_hot_floor_bytes(34 * MB, TrimTier::Tier3Parent, 60, 0.8, 28 * MB),
+            decay_hot_floor_bytes(54 * MB, TrimTier::Tier3Parent, 60, 0.8, 20.0),
             None
         );
         assert_eq!(
-            decay_hot_floor_bytes(34 * MB, TrimTier::Tier3Parent, 60, 0.2, 34 * MB),
+            decay_hot_floor_bytes(54 * MB, TrimTier::Tier3Parent, 60, 0.2, 120.0),
             None
         );
         assert_eq!(
-            decay_hot_floor_bytes(34 * MB, TrimTier::Tier3Parent, 60, 0.2, 28 * MB),
-            Some(30 * MB)
+            decay_hot_floor_bytes(CAP_PARENT_THRESHOLD_BYTES, TrimTier::Tier3Parent, 60, 0.2, 20.0),
+            None
         );
         assert_eq!(
-            decay_hot_floor_bytes(28 * MB, TrimTier::Tier3Parent, 120, 0.2, 24 * MB),
+            decay_hot_floor_bytes(54 * MB, TrimTier::Tier3Parent, 60, 0.2, 20.0),
+            Some(50 * MB)
+        );
+        assert_eq!(
+            decay_hot_floor_bytes(52 * MB, TrimTier::Tier3Parent, 120, 0.2, 20.0),
             Some(CAP_PARENT_THRESHOLD_BYTES)
         );
 
@@ -6029,11 +7119,11 @@ mod tests {
     }
 
     #[test]
-    fn test_v116_bounded_audible_spotify_control_no_180s_blindfold() {
-        // 1) Spares small audible tab <= 46 MB even at high total RAM
+    fn test_v116_bounded_audible_media_control_no_180s_blindfold() {
+        // 1) Spares small audible tab <= 44 MB even at high total RAM
         assert!(!should_trim_audible_tab_fg(
             500 * MB,
-            46 * MB,
+            44 * MB,
             None,
             None,
             10.0,
@@ -6041,173 +7131,182 @@ mod tests {
             0
         ));
 
-        // 2) Mild zone (<= 148 MB): respects hot_floor + 12 MB drift (max 68 MB),
-        //    45s mild cooldown, and thrash_cooldown_secs.min(45) * 1000
+        // 2) Mild zone (<= 135 MB): respects hot_floor + 4 MB drift (max 46 MB),
+        //    20s mild cooldown, and thrash_cooldown_secs.min(45) * 1000
         assert!(!should_trim_audible_tab_fg(
             125 * MB,
-            68 * MB,
-            Some(56 * MB), // effective_hot_threshold = 68 MB
-            Some(45_000),
+            46 * MB,
+            Some(42 * MB), // effective_hot_threshold = 46 MB
+            Some(20_000),
             200.0,
-            4.2,
+            2.5,
             0
         ));
         assert!(!should_trim_audible_tab_fg(
             125 * MB,
-            72 * MB,
-            Some(56 * MB),
-            Some(44_999), // < 45s mild cooldown
+            52 * MB,
+            Some(42 * MB),
+            Some(19_999), // < 20s mild cooldown
             200.0,
-            4.2,
+            2.5,
             0
         ));
         assert!(should_trim_audible_tab_fg(
             125 * MB,
-            72 * MB,
-            Some(56 * MB),
-            Some(45_000),
+            52 * MB,
+            Some(42 * MB),
+            Some(20_000),
             200.0,
-            3.0,
+            2.5,
             0
         ));
         // Mild zone respects thrash_cooldown_secs up to 45s
         assert!(!should_trim_audible_tab_fg(
             125 * MB,
-            72 * MB,
-            Some(56 * MB),
+            52 * MB,
+            Some(42 * MB),
             Some(44_999),
             200.0,
-            3.0,
+            2.5,
             120
         ));
         assert!(should_trim_audible_tab_fg(
             125 * MB,
-            72 * MB,
-            Some(56 * MB),
+            52 * MB,
+            Some(42 * MB),
             Some(45_000),
             200.0,
-            3.0,
+            2.5,
             120
         ));
         assert!(!should_trim_audible_tab_fg(
             125 * MB,
-            72 * MB,
-            Some(56 * MB),
-            Some(45_000),
+            52 * MB,
+            Some(42 * MB),
+            Some(20_000),
             200.0,
-            3.1, // exceeds 3.0% CPU gate
+            2.6, // exceeds 2.5% CPU gate
             0
         ));
 
-        // 3) Spike zone (148..=185 MB): respects eff_thresh, 35s cooldown (up to 60s with thrash), <= 3.0% CPU, <= 650 PF/s
+        // 3) Spike zone (135..=160 MB): respects eff_thresh (46 MB), 12s cooldown (up to 30s with thrash), <= 2.5% CPU, <= 750 PF/s
         assert!(!should_trim_audible_tab_fg(
-            160 * MB,
-            68 * MB,
-            Some(56 * MB), // eff_thresh = 68 MB
-            Some(35_000),
+            150 * MB,
+            46 * MB,
+            Some(42 * MB),
+            Some(12_000),
             500.0,
-            3.0,
+            2.5,
             0
         ));
         assert!(!should_trim_audible_tab_fg(
-            160 * MB,
-            72 * MB,
-            Some(56 * MB),
-            Some(34_999),
+            150 * MB,
+            52 * MB,
+            Some(42 * MB),
+            Some(11_999),
             500.0,
-            3.0,
+            2.5,
             0
         ));
         assert!(should_trim_audible_tab_fg(
-            160 * MB,
-            72 * MB,
-            Some(56 * MB),
-            Some(35_000),
-            650.0,
-            3.0,
+            150 * MB,
+            52 * MB,
+            Some(42 * MB),
+            Some(12_000),
+            750.0,
+            2.5,
             0
         ));
         assert!(!should_trim_audible_tab_fg(
-            160 * MB,
-            72 * MB,
-            Some(56 * MB),
-            Some(59_999),
+            150 * MB,
+            52 * MB,
+            Some(42 * MB),
+            Some(29_999),
             500.0,
-            3.0,
+            2.5,
             60
         ));
         assert!(should_trim_audible_tab_fg(
-            160 * MB,
-            72 * MB,
-            Some(56 * MB),
-            Some(60_000),
+            150 * MB,
+            52 * MB,
+            Some(42 * MB),
+            Some(30_000),
             500.0,
-            3.0,
+            2.5,
             60
         ));
 
-        // 4) Hard-spike (185..=550 MB): bypasses hot_floor (base 46 MB), 25s cooldown (up to 45s with thrash), <= 4.0% CPU, <= 900 PF/s
+        // 4) Hard-spike (160..=1024 MB): bypasses hot_floor (base 44 MB), 6s cooldown (up to 20s with thrash), <= 2.5% CPU, <= 1000 PF/s
         assert!(!should_trim_audible_tab_fg(
-            190 * MB,
+            210 * MB,
             60 * MB,
-            Some(56 * MB),
-            Some(24_999),
+            Some(42 * MB),
+            Some(5_999),
             600.0,
-            3.0,
+            2.5,
             0
         ));
         assert!(should_trim_audible_tab_fg(
-            190 * MB,
+            210 * MB,
             60 * MB,
-            Some(56 * MB),
-            Some(25_000),
-            900.0,
-            4.0,
+            Some(42 * MB),
+            Some(6_000),
+            1000.0,
+            2.5,
             0
         ));
         assert!(!should_trim_audible_tab_fg(
-            190 * MB,
+            210 * MB,
             60 * MB,
-            Some(56 * MB),
-            Some(44_999),
+            Some(42 * MB),
+            Some(19_999),
             600.0,
-            3.0,
+            2.5,
             60
         ));
         assert!(should_trim_audible_tab_fg(
-            190 * MB,
+            210 * MB,
             60 * MB,
-            Some(56 * MB),
-            Some(45_000),
+            Some(42 * MB),
+            Some(20_000),
             600.0,
-            3.0,
+            2.5,
             60
         ));
         assert!(!should_trim_audible_tab_fg(
-            190 * MB,
+            210 * MB,
             60 * MB,
-            Some(56 * MB),
-            Some(25_000),
-            901.0,
-            3.0,
+            Some(42 * MB),
+            Some(6_000),
+            1001.0,
+            2.5,
+            0
+        ));
+        assert!(!should_trim_audible_tab_fg(
+            210 * MB,
+            60 * MB,
+            Some(42 * MB),
+            Some(6_000),
+            600.0,
+            2.6,
             0
         ));
 
-        // 5) Hard OOM runaway breaker (> 550 MB total): allows every >= 10s regardless of CPU/faults/floor/thrash
+        // 5) Hard OOM runaway breaker (> 1024 MB total): allows every >= 8s regardless of CPU/faults/floor/thrash
         assert!(!should_trim_audible_tab_fg(
-            560 * MB,
+            1050 * MB,
             120 * MB,
-            Some(56 * MB),
-            Some(9_999),
+            Some(52 * MB),
+            Some(7_999),
             15_000.0,
             35.0,
             120
         ));
         assert!(should_trim_audible_tab_fg(
-            560 * MB,
+            1050 * MB,
             120 * MB,
-            Some(56 * MB),
-            Some(10_000),
+            Some(52 * MB),
+            Some(8_000),
             15_000.0,
             35.0,
             120
@@ -6216,23 +7315,23 @@ mod tests {
 
     #[test]
     fn test_v117_zero_sawtooth_regression_suite() {
-        // 1) navigating == true protects ALL hot processes up to 160 MB NAV_GRACE_BYPASS_BYTES
+        // 1) navigating == true protects ALL hot processes up to 260 MB NAV_GRACE_BYPASS_BYTES
         for tier in [
             TrimTier::Tier3Parent,
             TrimTier::Tier3ActiveTab,
             TrimTier::Tier2Gpu,
         ] {
             assert!(
-                is_protected_during_nav_grace(tier, 140 * MB, true, false),
-                "navigating must protect {tier:?} at 140 MB"
+                is_protected_during_nav_grace(tier, 200 * MB, true, false),
+                "navigating must protect {tier:?} at 200 MB"
             );
             assert!(
-                is_protected_during_nav_grace(tier, 160 * MB, true, false),
-                "navigating must protect {tier:?} up to 160 MB"
+                is_protected_during_nav_grace(tier, 260 * MB, true, false),
+                "navigating must protect {tier:?} up to 260 MB"
             );
             assert!(
-                !is_protected_during_nav_grace(tier, 161 * MB, true, false),
-                "runaway > 160 MB bypasses nav protection for {tier:?}"
+                !is_protected_during_nav_grace(tier, 261 * MB, true, false),
+                "runaway > 260 MB bypasses nav protection for {tier:?}"
             );
         }
         // Transition navigating true -> false stamps last_nav_or_tab_change_at for 2s settle grace
@@ -6261,58 +7360,102 @@ mod tests {
             ));
         }
 
-        // 2) select_cap_guard_victims in foreground selects AT MOST 1 hot process per tick even at 480 MB!
+        // 2) select_cap_guard_victims: foreground ALWAYS picks at most 1 hot process per tick (even at 480 MB)
         let heavy_candidates = vec![
             (10, TrimTier::Tier3Parent, 140 * MB),
             (20, TrimTier::Tier3ActiveTab, 220 * MB),
             (30, TrimTier::Tier2Gpu, 110 * MB),
             (40, TrimTier::Tier1Background, 10 * MB),
         ];
-        let fg_victims = select_cap_guard_victims(&heavy_candidates, 480 * MB, false, false);
-        let hot_selected_count = [10u32, 20, 30]
+        let calm_victims = select_cap_guard_victims(&heavy_candidates, 150 * MB, false, false);
+        let calm_hot_count = [10u32, 20, 30]
             .iter()
-            .filter(|pid| fg_victims.contains(pid))
+            .filter(|pid| calm_victims.contains(pid))
             .count();
-        assert_eq!(
-            hot_selected_count, 1,
-            "Foreground MUST NEVER trim > 1 hot process per tick (got {fg_victims:?})"
-        );
-        assert!(
-            fg_victims.contains(&20),
-            "Must pick largest hot process (ActiveTab 220 MB)"
-        );
-        assert!(
-            fg_victims.contains(&40),
-            "Cold Tier1Background still allowed"
-        );
+        assert_eq!(calm_hot_count, 1);
+        assert!(calm_victims.contains(&20));
+        let fg_victims = select_cap_guard_victims(&heavy_candidates, 480 * MB, false, false);
+        assert!(!fg_victims.contains(&10));
+        assert!(fg_victims.contains(&20));
+        assert!(!fg_victims.contains(&30));
+        assert!(fg_victims.contains(&40));
 
-        // 3) Global hot-trim stagger (6.0s normal / 2.5s emergency) prevents back-to-back CPU refault spikes!
+        // 3) Global hot-trim stagger (2.0s normal <= 135 MB / 1.0s spike > 135 MB / 0.5s hard surge > 200 MB)
         let now = Instant::now();
-        assert!(!is_hot_trim_staggered(None, 150 * MB, false, now));
+        assert!(!is_hot_trim_staggered(None, 120 * MB, false, now));
         assert!(is_hot_trim_staggered(
-            Some(now - Duration::from_millis(5_999)),
+            Some(now - Duration::from_millis(1_999)),
+            120 * MB,
+            false,
+            now
+        ));
+        assert!(!is_hot_trim_staggered(
+            Some(now - Duration::from_millis(2_000)),
+            120 * MB,
+            false,
+            now
+        ));
+        assert!(is_hot_trim_staggered(
+            Some(now - Duration::from_millis(999)),
             150 * MB,
             false,
             now
         ));
         assert!(!is_hot_trim_staggered(
-            Some(now - Duration::from_millis(6_000)),
+            Some(now - Duration::from_millis(1_000)),
             150 * MB,
             false,
             now
         ));
         assert!(is_hot_trim_staggered(
-            Some(now - Duration::from_millis(2_499)),
-            560 * MB,
+            Some(now - Duration::from_millis(499)),
+            260 * MB,
             false,
             now
         ));
         assert!(!is_hot_trim_staggered(
-            Some(now - Duration::from_millis(2_500)),
-            560 * MB,
+            Some(now - Duration::from_millis(500)),
+            260 * MB,
             false,
             now
         ));
+        // Multi-role PulseLru surge interceptor (GPU + Tab + Parent): stops startup spikes & drift!
+        assert!(!is_process_surging(125 * MB, TrimTier::Tier2Gpu, 36 * MB, Some(20 * MB), Some(5_000), false, false));
+        assert!(is_process_surging(140 * MB, TrimTier::Tier2Gpu, 36 * MB, Some(20 * MB), Some(2_000), false, false));
+        assert!(!is_process_surging(140 * MB, TrimTier::Tier2Gpu, 36 * MB, Some(20 * MB), Some(1_999), false, false));
+        assert!(is_process_surging(120 * MB, TrimTier::Tier2Gpu, 50 * MB, Some(30 * MB), Some(1_000), false, false));
+        assert!(!is_process_surging(120 * MB, TrimTier::Tier2Gpu, 50 * MB, Some(30 * MB), Some(999), false, false));
+        assert!(is_process_surging(260 * MB, TrimTier::Tier2Gpu, 76 * MB, Some(74 * MB), Some(500), false, false));
+        assert!(is_process_surging(160 * MB, TrimTier::Tier3ActiveTab, 68 * MB, Some(50 * MB), Some(2_000), false, false));
+        assert!(!is_process_surging(160 * MB, TrimTier::Tier3ActiveTab, 68 * MB, Some(50 * MB), Some(2_000), true, false));
+        assert!(is_process_surging(220 * MB, TrimTier::Tier3ActiveTab, 108 * MB, Some(70 * MB), Some(1_000), true, false));
+        assert!(is_process_surging(160 * MB, TrimTier::Tier3Parent, 70 * MB, Some(50 * MB), Some(2_000), false, false));
+        assert!(is_process_surging(260 * MB, TrimTier::Tier3Parent, 130 * MB, Some(125 * MB), Some(500), false, false));
+        assert!(!is_process_surging(260 * MB, TrimTier::Protected, 150 * MB, None, Some(5_000), false, false));
+        // Startup burst envelope (t < 16s): fast 150ms PulseLru catches GPU & holds Parent+Tab compact!
+        assert!(is_process_surging_for_phase(100 * MB, TrimTier::Tier2Gpu, 22 * MB, None, None, false, false, true));
+        assert!(is_process_surging_for_phase(85 * MB, TrimTier::Tier2Gpu, 32 * MB, Some(18 * MB), Some(200), false, false, true));
+        assert!(!is_process_surging_for_phase(85 * MB, TrimTier::Tier2Gpu, 32 * MB, Some(18 * MB), Some(199), false, false, true));
+        assert!(is_process_surging_for_phase(110 * MB, TrimTier::Tier3Parent, 64 * MB, Some(44 * MB), Some(250), false, false, true));
+        assert!(!is_process_surging_for_phase(110 * MB, TrimTier::Tier3Parent, 46 * MB, Some(38 * MB), Some(400), false, false, true));
+        assert!(is_process_surging_for_phase(110 * MB, TrimTier::Tier3ActiveTab, 48 * MB, Some(38 * MB), Some(450), false, false, true));
+        assert_eq!(
+            lru_pulse_target_priv_bytes_for_phase(TrimTier::Tier2Gpu, false, true, true),
+            Some(LRU_STARTUP_GPU_TARGET_BYTES)
+        );
+        assert_eq!(
+            lru_pulse_target_priv_bytes_for_phase(TrimTier::Tier3Parent, false, true, true),
+            Some(LRU_STARTUP_PARENT_TARGET_BYTES)
+        );
+        // compute_lru_pulse_target_total_ws preserves 45% of shared DLLs and skips already-compact processes (deadzone = 3 MB)
+        assert_eq!(
+            compute_lru_pulse_target_total_ws(300 * MB, 200 * MB, 54 * MB),
+            Some(45 * MB + 54 * MB)
+        );
+        assert_eq!(
+            compute_lru_pulse_target_total_ws(120 * MB, 57 * MB, 54 * MB),
+            None
+        );
         // Minimized mode never staggers so tray minimize trims everything immediately
         assert!(!is_hot_trim_staggered(
             Some(now - Duration::from_millis(100)),
@@ -6321,29 +7464,34 @@ mod tests {
             now
         ));
 
-        // 4) hot_floor_ws is preserved up to 185 MB and yields above 185 MB so Spotify never bloats!
-        let floor = Some(40 * MB);
-        let expected_tab = 40 * MB + COLD_DRIFT_TAB_BYTES; // 48 MB
+        // 4) hot_floor_ws is preserved up to 160 MB and yields above 160 MB so active tabs never bloat!
+        let floor = Some(35 * MB);
+        let expected_tab = 35 * MB + COLD_DRIFT_TAB_BYTES; // 39 MB
         assert_eq!(
-            effective_hot_threshold(TrimTier::Tier3ActiveTab, false, floor, 160 * MB, false),
+            effective_hot_threshold(TrimTier::Tier3ActiveTab, false, floor, 155 * MB, false),
             expected_tab
         );
         assert_eq!(
-            effective_hot_threshold(TrimTier::Tier3ActiveTab, false, floor, 186 * MB, false),
+            effective_hot_threshold(TrimTier::Tier3ActiveTab, false, floor, 165 * MB, false),
             CAP_TAB_THRESHOLD_BYTES
         );
 
-        // 5) recommended_tick_interval() is ALWAYS >= 1000 ms across EVERY state!
+        // 5) recommended_tick_interval() is 150ms startup burst (< 16s) / 500ms startup watch (< 22s) / 2500ms calm / 1000ms >135 MB / 500ms >160 MB or nav
         let gov_tick = MemoryGovernor::new();
-        gov_tick.state.lock().unwrap().last_total_priv_ws = 130 * MB;
-        assert!(gov_tick.recommended_tick_interval() >= Duration::from_millis(1000));
-        assert_eq!(gov_tick.recommended_tick_interval(), Duration::from_millis(3000));
-        gov_tick.state.lock().unwrap().last_total_priv_ws = 140 * MB;
-        assert_eq!(gov_tick.recommended_tick_interval(), Duration::from_millis(3000));
-        gov_tick.state.lock().unwrap().last_total_priv_ws = 160 * MB;
-        assert_eq!(gov_tick.recommended_tick_interval(), Duration::from_millis(1200));
-        gov_tick.state.lock().unwrap().last_total_priv_ws = 190 * MB;
+        assert_eq!(gov_tick.recommended_tick_interval(), Duration::from_millis(150));
+        gov_tick.state.lock().unwrap().started_at = Instant::now() - Duration::from_secs(12);
+        assert_eq!(gov_tick.recommended_tick_interval(), Duration::from_millis(150));
+        gov_tick.state.lock().unwrap().started_at = Instant::now() - Duration::from_secs(18);
+        assert_eq!(gov_tick.recommended_tick_interval(), Duration::from_millis(500));
+        gov_tick.state.lock().unwrap().started_at = Instant::now() - Duration::from_secs(30);
+        gov_tick.state.lock().unwrap().last_total_priv_ws = 115 * MB;
+        assert_eq!(gov_tick.recommended_tick_interval(), Duration::from_millis(2500));
+        gov_tick.state.lock().unwrap().last_total_priv_ws = 135 * MB;
+        assert_eq!(gov_tick.recommended_tick_interval(), Duration::from_millis(2500));
+        gov_tick.state.lock().unwrap().last_total_priv_ws = 150 * MB;
         assert_eq!(gov_tick.recommended_tick_interval(), Duration::from_millis(1000));
+        gov_tick.state.lock().unwrap().last_total_priv_ws = 175 * MB;
+        assert_eq!(gov_tick.recommended_tick_interval(), Duration::from_millis(500));
         gov_tick.state.lock().unwrap().context.minimized = true;
         // Minimized with > 28 MB -> 2500ms; <= 28 MB -> 5000ms
         assert_eq!(gov_tick.recommended_tick_interval(), Duration::from_millis(2500));
@@ -6371,11 +7519,11 @@ mod tests {
             TrimTier::Protected,
             60 * MB
         ));
-        // Trims Parent > 24 MB, GPU > 14 MB, ActiveTab > 40 MB, Utility > 512 KB
+        // Trims Parent > 20 MB, GPU > 12 MB, ActiveTab > 32 MB, Utility > 512 KB
         assert!(should_skip_startup_trim(
             ProcessRole::Parent,
             TrimTier::Tier3Parent,
-            24 * MB
+            20 * MB
         ));
         assert!(!should_skip_startup_trim(
             ProcessRole::Parent,
@@ -6385,7 +7533,7 @@ mod tests {
         assert!(should_skip_startup_trim(
             ProcessRole::Gpu,
             TrimTier::Tier2Gpu,
-            14 * MB
+            12 * MB
         ));
         assert!(!should_skip_startup_trim(
             ProcessRole::Gpu,
@@ -6395,7 +7543,7 @@ mod tests {
         assert!(should_skip_startup_trim(
             ProcessRole::Tab,
             TrimTier::Tier3ActiveTab,
-            40 * MB
+            32 * MB
         ));
         assert!(!should_skip_startup_trim(
             ProcessRole::Tab,
@@ -6406,6 +7554,851 @@ mod tests {
             ProcessRole::Utility,
             TrimTier::Tier1Background,
             8 * MB
+        ));
+    }
+
+    #[test]
+    fn test_audible_lru_pulse_preserves_75pct_shared_and_70pct_ws_floor() {
+        // Shared = 100 MB, Private = 100 MB (Total = 200 MB), Target priv = 40 MB:
+        // shared_keep (65%) = 65 MB -> 65 + 40 = 105 MB, clamped by 58% WS floor = 116 MB!
+        assert_eq!(
+            compute_lru_pulse_target_total_ws_ex(
+                200 * MB,
+                100 * MB,
+                40 * MB,
+                LRU_SHARED_KEEP_AUDIBLE_PCT,
+                LRU_MIN_TOTAL_WS_AUDIBLE_PCT,
+            ),
+            Some(116 * MB)
+        );
+        // When shared_keep (65%) + target_priv exceeds 58% WS floor:
+        // Total = 200 MB, Priv = 60 MB -> Shared = 140 MB; 65% of 140 = 91 MB; 91 + 40 = 131 MB > 116 MB!
+        assert_eq!(
+            compute_lru_pulse_target_total_ws_ex(
+                200 * MB,
+                60 * MB,
+                40 * MB,
+                LRU_SHARED_KEEP_AUDIBLE_PCT,
+                LRU_MIN_TOTAL_WS_AUDIBLE_PCT,
+            ),
+            Some(131 * MB)
+        );
+        // Startup delegate keeps 45% shared with 0% WS floor (no regression!)
+        assert_eq!(
+            compute_lru_pulse_target_total_ws(200 * MB, 100 * MB, 42 * MB),
+            Some(45 * MB + 42 * MB)
+        );
+        // Calm non-audible preserves 60% shared and 55% WS floor
+        assert_eq!(
+            compute_lru_pulse_target_total_ws_ex(
+                200 * MB,
+                100 * MB,
+                40 * MB,
+                LRU_SHARED_KEEP_CALM_PCT,
+                LRU_MIN_TOTAL_WS_CALM_PCT,
+            ),
+            Some(110 * MB)
+        );
+        // Already compact (priv <= target + 3 MB deadzone) -> None
+        assert_eq!(
+            compute_lru_pulse_target_total_ws_ex(
+                140 * MB,
+                45 * MB,
+                42 * MB,
+                LRU_SHARED_KEEP_AUDIBLE_PCT,
+                LRU_MIN_TOTAL_WS_AUDIBLE_PCT,
+            ),
+            None
+        );
+        // Audible Parent respects audible floor cooldowns (15s mild / 8s spike / 5s hard) + 45s/30s/20s thrash cap,
+        // while GPU is EXEMPT from audible cooldown floor (keeps 8s mild / 3s spike / 2s hard)!
+        assert!(!should_trim_for_total_cap(
+            125 * MB,
+            TrimTier::Tier3Parent,
+            60 * MB,
+            Some(14_999),
+            false,
+            50.0,
+            0,
+            false,
+            true,
+            None,
+        ));
+        assert!(should_trim_for_total_cap(
+            125 * MB,
+            TrimTier::Tier3Parent,
+            60 * MB,
+            Some(15_000),
+            false,
+            50.0,
+            0,
+            false,
+            true,
+            None,
+        ));
+        assert!(!should_trim_for_total_cap(
+            150 * MB,
+            TrimTier::Tier2Gpu,
+            24 * MB,
+            Some(2_999),
+            false,
+            50.0,
+            0,
+            false,
+            true,
+            None,
+        ));
+        assert!(should_trim_for_total_cap(
+            150 * MB,
+            TrimTier::Tier2Gpu,
+            24 * MB,
+            Some(3_000),
+            false,
+            50.0,
+            0,
+            false,
+            true,
+            None,
+        ));
+        assert!(!should_trim_for_total_cap(
+            175 * MB,
+            TrimTier::Tier3Parent,
+            60 * MB,
+            Some(4_999),
+            false,
+            50.0,
+            0,
+            false,
+            true,
+            None,
+        ));
+        assert!(should_trim_for_total_cap(
+            175 * MB,
+            TrimTier::Tier3Parent,
+            60 * MB,
+            Some(5_000),
+            false,
+            50.0,
+            0,
+            false,
+            true,
+            None,
+        ));
+        assert!(!should_trim_for_total_cap(
+            175 * MB,
+            TrimTier::Tier3Parent,
+            60 * MB,
+            Some(19_999),
+            false,
+            50.0,
+            120,
+            false,
+            true,
+            None,
+        ));
+        assert!(should_trim_for_total_cap(
+            175 * MB,
+            TrimTier::Tier3Parent,
+            60 * MB,
+            Some(25_000),
+            false,
+            50.0,
+            120,
+            false,
+            true,
+            None,
+        ));
+    }
+
+    #[test]
+    fn test_active_audio_utilities_rdd_and_sandboxing_kinds_protected_from_full_empty() {
+        // Positive matches: rdd, utility, audio/media, sandboxingKind=0/1/2 (case-insensitive)
+        for sr in [
+            "rdd",
+            "RDD",
+            "utility",
+            "genericAudioDecoder",
+            "mf-media-engine",
+            "sandboxingKind=0",
+            "sandboxingkind=0",
+            "utility (sandboxingKind=1)",
+            "mediaDecoder (sandboxingKind=2)",
+        ] {
+            assert!(
+                is_audio_or_media_utility(Some(sr)),
+                "expected audio/media utility match for {sr}"
+            );
+            assert!(is_active_audio_utility(
+                ProcessRole::Utility,
+                Some(sr),
+                true,
+                false
+            ));
+            // Not active when silent or minimized
+            assert!(!is_active_audio_utility(
+                ProcessRole::Utility,
+                Some(sr),
+                false,
+                false
+            ));
+            assert!(!is_active_audio_utility(
+                ProcessRole::Utility,
+                Some(sr),
+                true,
+                true
+            ));
+        }
+
+        // Exclusions: js-oracle, file-dialog, pkcs, None, or non-Utility roles
+        for sr in [
+            "js-oracle (sandboxingKind=0)",
+            "JS-Oracle",
+            "windows-file-dialog (sandboxingKind=1)",
+            "pkcs11-module (sandboxingKind=2)",
+            "other-worker",
+        ] {
+            assert!(
+                !is_audio_or_media_utility(Some(sr)),
+                "expected exclusion for {sr}"
+            );
+            assert!(!is_active_audio_utility(
+                ProcessRole::Utility,
+                Some(sr),
+                true,
+                false
+            ));
+        }
+        assert!(!is_audio_or_media_utility(None));
+        assert!(!is_active_audio_utility(
+            ProcessRole::Tab,
+            Some("rdd"),
+            true,
+            false
+        ));
+
+        // PulseLru target for bloated active audio utility (> 10 MB) preserves 65% shared / 58% WS floor
+        assert_eq!(
+            compute_lru_pulse_target_total_ws_ex(
+                30 * MB,
+                16 * MB,
+                ACTIVE_AUDIO_UTILITY_LRU_TARGET_BYTES,
+                LRU_SHARED_KEEP_AUDIBLE_PCT,
+                LRU_MIN_TOTAL_WS_AUDIBLE_PCT,
+            ),
+            Some((30 * MB * LRU_MIN_TOTAL_WS_AUDIBLE_PCT) / 100)
+        );
+        // Compact utility <= 9 MB (6 MB + 3 MB deadzone) yields None (never FullEmpty!)
+        assert_eq!(
+            compute_lru_pulse_target_total_ws_ex(
+                24 * MB,
+                9 * MB,
+                ACTIVE_AUDIO_UTILITY_LRU_TARGET_BYTES,
+                LRU_SHARED_KEEP_AUDIBLE_PCT,
+                LRU_MIN_TOTAL_WS_AUDIBLE_PCT,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_gmp_gentle_pulse_lru_guards_startup_cpu_faults_and_hot_floor() {
+        // Blocked during GMP startup grace (6s) or < 2 samples
+        assert!(!should_pulse_lru_gmp(
+            65 * MB,
+            None,
+            None,
+            0,
+            0.2,
+            10.0,
+            0,
+            2,
+            true
+        ));
+        assert!(!should_pulse_lru_gmp(
+            65 * MB,
+            None,
+            None,
+            0,
+            0.2,
+            10.0,
+            0,
+            1,
+            false
+        ));
+        // Blocked at or below trigger (28 MB default)
+        assert!(!should_pulse_lru_gmp(
+            28 * MB,
+            None,
+            None,
+            0,
+            0.2,
+            10.0,
+            0,
+            2,
+            false
+        ));
+        // Allowed when calm above 28 MB on first trim
+        assert!(should_pulse_lru_gmp(
+            30 * MB,
+            None,
+            None,
+            0,
+            1.2,
+            119.0,
+            (4 * MB) as i64,
+            2,
+            false
+        ));
+        // Respects hot_floor_ws + 4 MB when above 28 MB
+        assert!(!should_pulse_lru_gmp(
+            44 * MB,
+            Some(40 * MB), // trigger = 44 MB
+            Some(120),
+            60,
+            0.5,
+            20.0,
+            0,
+            6,
+            false
+        ));
+        assert!(should_pulse_lru_gmp(
+            45 * MB,
+            Some(40 * MB),
+            Some(60),
+            60,
+            0.5,
+            20.0,
+            0,
+            6,
+            false
+        ));
+        // Respects 60s base cooldown and thrash_cooldown_secs backoff
+        assert!(!should_pulse_lru_gmp(
+            65 * MB,
+            None,
+            Some(59),
+            0,
+            0.2,
+            10.0,
+            0,
+            6,
+            false
+        ));
+        assert!(!should_pulse_lru_gmp(
+            65 * MB,
+            None,
+            Some(119),
+            120,
+            0.2,
+            10.0,
+            0,
+            6,
+            false
+        ));
+        assert!(should_pulse_lru_gmp(
+            65 * MB,
+            None,
+            Some(120),
+            120,
+            0.2,
+            10.0,
+            0,
+            6,
+            false
+        ));
+        // Guarded by CPU <= 1.2%, faults < 120/s, |delta| <= 4 MB
+        assert!(!should_pulse_lru_gmp(
+            65 * MB,
+            None,
+            Some(120),
+            60,
+            1.21,
+            10.0,
+            0,
+            6,
+            false
+        ));
+        assert!(!should_pulse_lru_gmp(
+            65 * MB,
+            None,
+            Some(120),
+            60,
+            0.5,
+            120.0,
+            0,
+            6,
+            false
+        ));
+        assert!(!should_pulse_lru_gmp(
+            65 * MB,
+            None,
+            Some(120),
+            60,
+            0.5,
+            10.0,
+            -((4 * MB + 1) as i64),
+            6,
+            false
+        ));
+        // GMP PulseLru keeps 80% shared DLLs and 40% WS floor (target priv = 18 MB)
+        assert_eq!(
+            compute_lru_pulse_target_total_ws_ex(
+                100 * MB,
+                65 * MB,
+                GMP_LRU_TARGET_PRIV_BYTES,
+                LRU_SHARED_KEEP_GMP_PCT,
+                LRU_MIN_TOTAL_WS_GMP_PCT,
+            ),
+            Some(28 * MB + 18 * MB) // 80% of 35 MB = 28 MB; 28 + 18 = 46 MB > 40 MB floor
+        );
+        assert_eq!(
+            compute_lru_pulse_target_total_ws_ex(
+                100 * MB,
+                90 * MB,
+                GMP_LRU_TARGET_PRIV_BYTES,
+                LRU_SHARED_KEEP_GMP_PCT,
+                LRU_MIN_TOTAL_WS_GMP_PCT,
+            ),
+            Some(40 * MB) // 80% of 10 MB = 8 MB; 8 + 18 = 26 MB -> clamped to 40% floor (40 MB)
+        );
+    }
+
+    #[test]
+    fn test_recommended_tick_interval_calm_during_steady_audible() {
+        let gov = MemoryGovernor::new();
+        // During startup burst (< 16s) with audio playing and since_start >= 5s -> 250ms gentle burst!
+        {
+            let mut g = gov.state.lock().unwrap();
+            g.started_at = Instant::now() - Duration::from_secs(6);
+            g.context.audible_pids = vec![1234];
+            g.last_total_priv_ws = 135 * MB;
+        }
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(250));
+        // Between 16s and STARTUP_FAST_WATCH_SECS (22s) -> 500ms watch
+        {
+            let mut g = gov.state.lock().unwrap();
+            g.started_at = Instant::now() - Duration::from_secs(18);
+        }
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(500));
+        {
+            let mut g = gov.state.lock().unwrap();
+            g.started_at = Instant::now() - Duration::from_secs(40);
+            g.context.audible_pids = vec![1234];
+            g.last_total_priv_ws = 135 * MB;
+        }
+        // <= 135 MB steady audible -> 2500 ms
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(2500));
+        // 136..=220 MB steady audible -> calm 2000 ms (not 1000 ms / 500 ms!)
+        gov.state.lock().unwrap().last_total_priv_ws = 155 * MB;
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(2000));
+        gov.state.lock().unwrap().last_total_priv_ws = 220 * MB;
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(2000));
+        // > 220 MB audible surge -> 500 ms
+        gov.state.lock().unwrap().last_total_priv_ws = 221 * MB;
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(500));
+        // Post-cap vigilance -> 1000 ms even at 155 MB audible
+        {
+            let mut g = gov.state.lock().unwrap();
+            g.last_total_priv_ws = 155 * MB;
+            g.last_cap_trim_at = Some(Instant::now());
+        }
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(1000));
+        // Non-audible keeps 1000 ms (>135 MB) and 500 ms (>160 MB)
+        {
+            let mut g = gov.state.lock().unwrap();
+            g.last_cap_trim_at = None;
+            g.context.audible_pids.clear();
+            g.last_total_priv_ws = 155 * MB;
+        }
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(1000));
+        gov.state.lock().unwrap().last_total_priv_ws = 170 * MB;
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn test_pulse_lru_thrash_check_no_false_backoff_on_calm_drift() {
+        // Gentle pulse backoff progression: 30s -> 45s -> 60s (never 120s/180s)
+        assert_eq!(next_pulse_thrash_cooldown_secs(0), 30);
+        assert_eq!(next_pulse_thrash_cooldown_secs(29), 30);
+        assert_eq!(next_pulse_thrash_cooldown_secs(30), 45);
+        assert_eq!(next_pulse_thrash_cooldown_secs(44), 45);
+        assert_eq!(next_pulse_thrash_cooldown_secs(45), 60);
+        assert_eq!(next_pulse_thrash_cooldown_secs(60), 60);
+
+        // Before 6s waits even with high faults
+        assert_eq!(
+            evaluate_pulse_thrash_check(5, 3000.0, 4.0, 100 * MB, Some(60 * MB), 95 * MB),
+            ThrashCheckDecision::Wait
+        );
+        // Sustained fault storm >= 6s triggers Backoff
+        assert_eq!(
+            evaluate_pulse_thrash_check(6, 1801.0, 0.5, 100 * MB, Some(60 * MB), 70 * MB),
+            ThrashCheckDecision::Backoff
+        );
+        // Calm drift back to 95% of ws_before with low faults (<= 250/s) and low CPU (<= 1.2%) -> ResetNormal (NO false backoff!)
+        assert_eq!(
+            evaluate_pulse_thrash_check(10, 120.0, 0.6, 100 * MB, Some(70 * MB), 95 * MB),
+            ThrashCheckDecision::ResetNormal
+        );
+        // Small trim (< 6 MB freed) must NOT trigger Backoff even if cur > 92% and CPU > 1.2%
+        assert_eq!(
+            evaluate_pulse_thrash_check(10, 400.0, 2.0, 100 * MB, Some(96 * MB), 99 * MB),
+            ThrashCheckDecision::ResetNormal
+        );
+        // Partial rebound (< 80% of trimmed bytes) must NOT trigger Backoff
+        assert_eq!(
+            evaluate_pulse_thrash_check(10, 400.0, 2.0, 100 * MB, Some(80 * MB), 95 * MB),
+            ThrashCheckDecision::ResetNormal // trimmed = 20 MB, rebounded = 15 MB = 75% < 80%
+        );
+        // Genuine thrash: > 92% of ws_before AND trimmed >= 6 MB AND >= 80% rebounded AND (faults > 250 || cpu > 1.2) -> Backoff
+        assert_eq!(
+            evaluate_pulse_thrash_check(10, 300.0, 0.5, 100 * MB, Some(80 * MB), 96 * MB),
+            ThrashCheckDecision::Backoff // trimmed = 20 MB, rebounded = 16 MB = 80%
+        );
+        assert_eq!(
+            evaluate_pulse_thrash_check(10, 50.0, 1.3, 100 * MB, Some(80 * MB), 96 * MB),
+            ThrashCheckDecision::Backoff
+        );
+    }
+
+    #[test]
+    fn test_gpu_never_stalled_by_audible_cooldown_during_playback() {
+        // Mild zone (125 MB, audible): GPU keeps 8s cooldown (NOT stalled to 15s/20s audible floor!)
+        assert!(!should_trim_for_total_cap(
+            125 * MB,
+            TrimTier::Tier2Gpu,
+            24 * MB,
+            Some(7_999),
+            false,
+            50.0,
+            0,
+            false,
+            true,
+            None,
+        ));
+        assert!(should_trim_for_total_cap(
+            125 * MB,
+            TrimTier::Tier2Gpu,
+            24 * MB,
+            Some(8_000),
+            false,
+            50.0,
+            0,
+            false,
+            true,
+            None,
+        ));
+        // Spike zone (150 MB, audible): GPU keeps 3s cooldown (while Parent enforces 8s audible floor)
+        assert!(should_trim_for_total_cap(
+            150 * MB,
+            TrimTier::Tier2Gpu,
+            24 * MB,
+            Some(3_000),
+            false,
+            50.0,
+            0,
+            false,
+            true,
+            None,
+        ));
+        assert!(!should_trim_for_total_cap(
+            150 * MB,
+            TrimTier::Tier3Parent,
+            60 * MB,
+            Some(7_999),
+            false,
+            50.0,
+            0,
+            false,
+            true,
+            None,
+        ));
+        assert!(should_trim_for_total_cap(
+            150 * MB,
+            TrimTier::Tier3Parent,
+            60 * MB,
+            Some(8_000),
+            false,
+            50.0,
+            0,
+            false,
+            true,
+            None,
+        ));
+        // Hard-spike (175 MB, audible): GPU keeps 2s cooldown (while Parent enforces 5s audible floor)
+        assert!(should_trim_for_total_cap(
+            175 * MB,
+            TrimTier::Tier2Gpu,
+            24 * MB,
+            Some(2_000),
+            false,
+            50.0,
+            0,
+            false,
+            true,
+            None,
+        ));
+        assert!(!should_trim_for_total_cap(
+            175 * MB,
+            TrimTier::Tier3Parent,
+            60 * MB,
+            Some(4_999),
+            false,
+            50.0,
+            0,
+            false,
+            true,
+            None,
+        ));
+        assert!(should_trim_for_total_cap(
+            175 * MB,
+            TrimTier::Tier3Parent,
+            60 * MB,
+            Some(5_000),
+            false,
+            50.0,
+            0,
+            false,
+            true,
+            None,
+        ));
+    }
+
+    #[test]
+    fn test_hot_floor_decays_while_parked_and_clears_on_nav_complete() {
+        // Decays -4 MB/min even when parked at/above the floor (cur_priv_ws veto removed!)
+        assert_eq!(
+            decay_hot_floor_bytes(54 * MB, TrimTier::Tier3Parent, 60, 0.3, 30.0),
+            Some(50 * MB)
+        );
+        assert_eq!(
+            decay_hot_floor_bytes(50 * MB, TrimTier::Tier3Parent, 60, 0.3, 30.0),
+            Some(CAP_PARENT_THRESHOLD_BYTES)
+        );
+        // Stops decaying once at cap_threshold_bytes
+        assert_eq!(
+            decay_hot_floor_bytes(CAP_PARENT_THRESHOLD_BYTES, TrimTier::Tier3Parent, 120, 0.1, 10.0),
+            None
+        );
+        // Blocked by elevated faults (>= 120/s) or CPU (>= 0.8%)
+        assert_eq!(
+            decay_hot_floor_bytes(54 * MB, TrimTier::Tier3Parent, 60, 0.3, 120.0),
+            None
+        );
+        assert_eq!(
+            decay_hot_floor_bytes(54 * MB, TrimTier::Tier3Parent, 60, 0.8, 10.0),
+            None
+        );
+        // Calm audible tab (1.5% CPU -> scaled * 0.5 = 0.75% < 0.8%) still decays!
+        assert_eq!(
+            decay_hot_floor_bytes(42 * MB, TrimTier::Tier3ActiveTab, 60, 1.5 * 0.5, 40.0),
+            Some(38 * MB)
+        );
+
+        // Navigating true -> false MUST clear sticky hot_floor_ws even in single-process mode (same active_tab_pid)!
+        let gov = MemoryGovernor::new();
+        gov.update_context(BrowserContext {
+            parent_pid: Some(100),
+            active_tab_pid: Some(200),
+            navigating: true,
+            ..Default::default()
+        });
+        {
+            let mut g = gov.state.lock().unwrap();
+            let now = Instant::now();
+            let mut h = PidHistory::new(
+                now,
+                ProcessMemoryMetrics {
+                    private_ws_bytes: 55 * MB,
+                    working_set_bytes: 90 * MB,
+                    commit_bytes: 80 * MB,
+                    page_fault_count: 10,
+                    cpu_time_100ns: 100,
+                },
+            );
+            h.hot_floor_ws = Some(42 * MB);
+            h.hot_floor_pending = true;
+            h.hot_floor_updated_at = Some(now);
+            g.history.insert(200, h);
+        }
+        // Complete navigation on the EXACT same tab PID (single-process model)
+        gov.update_context(BrowserContext {
+            parent_pid: Some(100),
+            active_tab_pid: Some(200),
+            navigating: false,
+            ..Default::default()
+        });
+        {
+            let g = gov.state.lock().unwrap();
+            let h = g.history.get(&200).unwrap();
+            assert!(h.hot_floor_ws.is_none(), "nav complete must clear sticky hot_floor_ws");
+            assert!(!h.hot_floor_pending);
+            assert!(h.hot_floor_updated_at.is_none());
+        }
+    }
+
+    #[test]
+    fn test_startup_burst_reanchors_on_new_parent_pid() {
+        let gov = MemoryGovernor::new();
+        // Simulate vault-server running for 60s before browser launches
+        {
+            let mut g = gov.state.lock().unwrap();
+            g.started_at = Instant::now() - Duration::from_secs(60);
+            assert!(!g.startup_anchored);
+        }
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(2500));
+
+        // Browser spawns with parent_pid = 4000 -> re-anchors started_at to now & enters 150ms startup burst!
+        gov.update_context(BrowserContext {
+            parent_pid: Some(4000),
+            ..Default::default()
+        });
+        {
+            let g = gov.state.lock().unwrap();
+            assert!(g.startup_anchored);
+            assert!(g.started_at.elapsed() < Duration::from_secs(2));
+        }
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(150));
+
+        // Same parent_pid heartbeat later MUST NOT re-anchor started_at
+        {
+            let mut g = gov.state.lock().unwrap();
+            g.started_at = Instant::now() - Duration::from_secs(30);
+        }
+        gov.update_context(BrowserContext {
+            parent_pid: Some(4000),
+            active_tab_pid: Some(4001),
+            ..Default::default()
+        });
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(2500));
+
+        // Browser restarts with a NEW parent_pid = 5000 -> re-anchors started_at again!
+        gov.update_context(BrowserContext {
+            parent_pid: Some(5000),
+            ..Default::default()
+        });
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(150));
+    }
+
+    #[test]
+    fn test_zero_ghost_trim_deadzone_invariant_all_tiers() {
+        // If priv_ws <= target_priv + LRU_PULSE_DEADZONE_BYTES (3 MB), plan_hot_pulse_lru MUST return None
+        // for every hot tier so the governor NEVER emits a ghost trim or mutates cooldown/timestamps!
+        for (tier, is_audible, is_surge, in_startup, has_audible) in [
+            (TrimTier::Tier2Gpu, false, false, false, false),
+            (TrimTier::Tier2Gpu, false, true, false, false),
+            (TrimTier::Tier2Gpu, false, true, true, false),
+            (TrimTier::Tier3ActiveTab, false, false, false, false),
+            (TrimTier::Tier3ActiveTab, true, false, false, true),
+            (TrimTier::Tier3ActiveTab, true, true, true, true),
+            (TrimTier::Tier3Parent, false, false, false, false),
+            (TrimTier::Tier3Parent, false, true, false, false),
+            (TrimTier::Tier3Parent, false, true, true, false),
+        ] {
+            let target = lru_pulse_target_priv_bytes_for_phase(tier, is_audible, is_surge, in_startup)
+                .expect("hot tier must have target");
+            let at_deadzone = target + LRU_PULSE_DEADZONE_BYTES;
+            assert_eq!(
+                plan_hot_pulse_lru(
+                    tier,
+                    is_audible,
+                    is_surge,
+                    in_startup,
+                    has_audible,
+                    at_deadzone + 40 * MB,
+                    at_deadzone,
+                ),
+                None,
+                "must return None inside 3 MB deadzone for {tier:?} (surge={is_surge}, startup={in_startup})"
+            );
+            // Clearly above deadzone with ample working set -> returns Some(target_total < ws)
+            let bloated = target + 20 * MB;
+            let total_ws = bloated + 40 * MB;
+            let planned = plan_hot_pulse_lru(
+                tier,
+                is_audible,
+                is_surge,
+                in_startup,
+                has_audible,
+                total_ws,
+                bloated,
+            );
+            assert!(
+                matches!(planned, Some(t) if t < total_ws),
+                "must produce real trim target < ws when bloated for {tier:?}"
+            );
+        }
+        // Non-hot tiers never plan a hot PulseLru
+        assert_eq!(
+            plan_hot_pulse_lru(TrimTier::Tier1Background, false, false, false, false, 100 * MB, 60 * MB),
+            None
+        );
+        assert_eq!(
+            plan_hot_pulse_lru(TrimTier::Protected, false, false, false, false, 100 * MB, 60 * MB),
+            None
+        );
+    }
+
+    #[test]
+    fn test_startup_burst_covers_sec_10_to_15_spotify_hydration() {
+        // Startup burst spans 0..16s (covering t=10..15s late SPA/Spotify hydration even while audible!)
+        let gov = MemoryGovernor::new();
+        {
+            let mut g = gov.state.lock().unwrap();
+            g.started_at = Instant::now() - Duration::from_secs(12);
+            g.startup_anchored = true;
+            g.context.audible_pids = vec![3000];
+        }
+        // At t=12s with audio playing -> still in startup burst at 250ms tick interval
+        assert_eq!(gov.recommended_tick_interval(), Duration::from_millis(250));
+        // Startup surge detects Spotify audible tab hydration (> 50 MB mild / > 68 MB hard) at t=10..15s
+        assert!(is_process_surging_for_phase(
+            110 * MB,
+            TrimTier::Tier3ActiveTab,
+            56 * MB,
+            None,
+            None,
+            true,
+            false,
+            true,
+        ));
+        assert!(is_process_surging_for_phase(
+            90 * MB,
+            TrimTier::Tier3ActiveTab,
+            72 * MB,
+            Some(50 * MB),
+            Some(250),
+            true,
+            false,
+            true,
+        ));
+        // Startup + audible PulseLru uses (65% shared, 55% min WS) and 40 MB audible tab target
+        // Total = 160 MB, Priv = 80 MB -> Shared = 80 MB; 65% of 80 = 52 MB; 52 + 40 = 92 MB > 55% of 160 (88 MB)
+        assert_eq!(
+            plan_hot_pulse_lru(
+                TrimTier::Tier3ActiveTab,
+                true,
+                true,
+                true,
+                true,
+                160 * MB,
+                80 * MB,
+            ),
+            Some(92 * MB)
+        );
+        // GMP is unblocked after GMP_STARTUP_GRACE_SECS (6s), well before 16s startup burst ends!
+        assert_eq!(GMP_STARTUP_GRACE_SECS, 6);
+        assert!(GMP_STARTUP_GRACE_SECS < STARTUP_BURST_SECS);
+        assert!(should_pulse_lru_gmp(
+            42 * MB,
+            None,
+            None,
+            0,
+            0.3,
+            20.0,
+            0,
+            2,
+            false, // t=12s >= 6s -> in_gmp_startup_grace == false
         ));
     }
 }

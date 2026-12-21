@@ -602,7 +602,7 @@ async fn async_main() {
 
     // Адаптивный фоновый Rust-губернатор памяти Gecko (`littlechrome-engine`):
     // в покое тикает каждые 3с, при > 125 МБ каждые 500 мс, при разворачивании из трея — каждые 250 мс
-    // с мгновенным пробуждением по Notify (удерживает Spotify <= 150 МБ даже в первую секунду после трея).
+    // с мгновенным пробуждением по Notify (удерживает активные медиа-вкладки в компактных рамках даже после трея).
     tokio::spawn(async move {
         loop {
             let wait = governor.recommended_tick_interval();
@@ -1436,7 +1436,7 @@ mod tests {
         assert!(!derived["auth_hash"].as_str().unwrap().is_empty());
 
         // 3. Encrypt plaintext vault JSON
-        let payload = r#"{"schema":1,"items":[{"id":"1","name":"Spotify"}],"neverSave":[]}"#;
+        let payload = r#"{"schema":1,"items":[{"id":"1","name":"Example"}],"neverSave":[]}"#;
         let enc_resp = app
             .clone()
             .oneshot(

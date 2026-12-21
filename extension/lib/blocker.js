@@ -79,17 +79,9 @@ const LiteBlocker = (() => {
     "intercomcdn.com",
     "jivosite.com",
     "carrotquest.io",
-    // Safe non-playback Spotify telemetry & Canvas video bloat (never playback/auth/DRM/CDN!)
+    // Safe telemetry/error-reporting bloat
     "sentry.io",
     "ingest.sentry.io",
-    "adeventtracker.spotify.com",
-    "analytics.spotify.com",
-    "log.spotify.com",
-    "log2.spotify.com",
-    "pixel.spotify.com",
-    "crashdump.spotify.com",
-    "bloodhound.spotify.com",
-    "canvaz.scdn.co",
   ]);
 
   let enabled = true;
@@ -100,15 +92,6 @@ const LiteBlocker = (() => {
     for (const host of BLOCKED_HOST_SET) {
       patterns.push(`*://*.${host}/*`);
     }
-    patterns.push(
-      "*://*.spotify.com/ads/*",
-      "*://*.spotify.com/ad-logic/*",
-      "*://*.spotify.com/gabo-receiver-service/*",
-      "*://*.spotify.com/event-sender/*",
-      "*://*.spotify.com/monitoring/*",
-      "*://open.spotifycdn.com/cdn/js/retargeting-pixels*",
-      "*://open.spotifycdn.com/cdn/build/web-player/*ads*"
-    );
     return patterns;
   }
 

@@ -3,11 +3,10 @@
 //! Shared between LittleChrome Windows Desktop and LittleChrome Android (`liblittlechrome_core.so`).
 
 /// Sorted lowercase domain suffixes (used to build compile-time FNV-1a hash tables).
-/// Never includes Spotify audio/DRM/auth CDN or Google core services.
+/// Never includes media/DRM/auth CDN or Google core services.
 const BLOCKED_DOMAINS_SORTED: &[&str] = &[
     "33across.com",
     "ad.mail.ru",
-    "adeventtracker.spotify.com",
     "adnxs.com",
     "ads.adfox.ru",
     "ads.yahoo.com",
@@ -16,24 +15,20 @@ const BLOCKED_DOMAINS_SORTED: &[&str] = &[
     "amazon-adsystem.com",
     "amplitude.com",
     "an.yandex.ru",
-    "analytics.spotify.com",
     "analytics.tiktok.com",
     "appsflyer.com",
     "banners.adfox.ru",
     "bat.bing.com",
-    "bloodhound.spotify.com",
     "branch.io",
     "browser-intake-datadoghq.com",
     "bs.yandex.ru",
     "bugsnag.com",
-    "canvaz.scdn.co",
     "carrotquest.io",
     "casalemedia.com",
     "clarity.ms",
     "connect.facebook.net",
     "counter.rambler.ru",
     "counter.yadro.ru",
-    "crashdump.spotify.com",
     "crazyegg.com",
     "criteo.com",
     "criteo.net",
@@ -52,8 +47,6 @@ const BLOCKED_DOMAINS_SORTED: &[&str] = &[
     "intercom.io",
     "intercomcdn.com",
     "jivosite.com",
-    "log.spotify.com",
-    "log2.spotify.com",
     "mc.yandex.ru",
     "mgid.com",
     "mixpanel.com",
@@ -65,7 +58,6 @@ const BLOCKED_DOMAINS_SORTED: &[&str] = &[
     "outbrain.com",
     "pagead2.googlesyndication.com",
     "pixel.facebook.com",
-    "pixel.spotify.com",
     "popads.net",
     "pubmatic.com",
     "px.ads.linkedin.com",
@@ -413,8 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn blocks_trackers_and_preserves_spotify_google_and_vault() {
-        assert!(is_blocked_url("https://canvaz.scdn.co/video/abc", false));
+    fn blocks_trackers_and_preserves_media_google_and_vault() {
         assert!(is_blocked_url(
             "https://googleads.g.doubleclick.net/pagead/ads",
             false
@@ -428,7 +419,7 @@ mod tests {
             false
         ));
         assert!(is_blocked_url(
-            "https://spclient.wg.spotify.com/AD-LOGIC/flashconfig",
+            "https://cdn.example.net/AD-LOGIC/flashconfig",
             false
         ));
         assert!(is_blocked_url(
@@ -442,16 +433,16 @@ mod tests {
         assert!(is_blocked_url("https://app-measurement.com/a", true));
         assert!(!is_blocked_url("https://app-measurement.com/a", false));
 
-        // Critical: Spotify audio CDN must NEVER be blocked!
+        // Media CDNs and core services must NEVER be blocked
         assert!(!is_blocked_url(
-            "https://audio-ak-spotify-com.akamaized.net/audio/123456",
+            "https://media-cdn.example.net/audio/123456",
             false
         ));
         assert!(!is_blocked_url(
-            "https://audio-ak-spotify-com.akamaized.net/audio/123456",
+            "https://media-cdn.example.net/audio/123456",
             true
         ));
-        assert!(!is_blocked_url("https://open.spotify.com/track/123", false));
+        assert!(!is_blocked_url("https://example.com/track/123", false));
         assert!(!is_blocked_url(
             "https://clients5.google.com/translate_a/t?q=hi",
             false

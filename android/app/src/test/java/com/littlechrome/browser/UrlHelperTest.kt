@@ -11,7 +11,7 @@ class UrlHelperTest {
 
     @Test
     fun normalizesDomainsIpsAndSearchQueries() {
-        assertEquals("https://open.spotify.com", UrlHelper.normalizeInputToUrl("open.spotify.com", BrowserSettingsState.SEARCH_GOOGLE))
+        assertEquals("https://example.com", UrlHelper.normalizeInputToUrl("example.com", BrowserSettingsState.SEARCH_GOOGLE))
         assertEquals("http://192.168.1.5:8765", UrlHelper.normalizeInputToUrl("192.168.1.5:8765", BrowserSettingsState.SEARCH_GOOGLE))
         assertEquals("https://www.google.com/search?q=little+chrome", UrlHelper.normalizeInputToUrl("little chrome", BrowserSettingsState.SEARCH_GOOGLE))
         assertEquals("https://duckduckgo.com/?q=rust+browser", UrlHelper.normalizeInputToUrl("rust browser", BrowserSettingsState.SEARCH_DUCKDUCKGO))
@@ -35,15 +35,13 @@ class UrlHelperTest {
     }
 
     @Test
-    fun blocksTrackersWithoutBreakingSpotifyOrGoogle() {
-        assertTrue(UrlHelper.isBlockedTrackerUrl("https://canvaz.scdn.co/video/123"))
-        assertTrue(UrlHelper.isBlockedTrackerUrl("https://adeventtracker.spotify.com/v1/event"))
+    fun blocksTrackersWithoutBreakingNormalSitesOrGoogle() {
         assertTrue(UrlHelper.isBlockedTrackerUrl("https://googleads.g.doubleclick.net/pagead/ads"))
         assertTrue(UrlHelper.isBlockedTrackerUrl("https://o1234.ingest.sentry.io/api/1/envelope/"))
         assertTrue(UrlHelper.isBlockedTrackerUrl("https://app-measurement.com/a", isPrivate = true))
 
-        assertFalse(UrlHelper.isBlockedTrackerUrl("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"))
-        assertFalse(UrlHelper.isBlockedTrackerUrl("https://audio-ak-spotify-com.akamaized.net/audio/123"))
+        assertFalse(UrlHelper.isBlockedTrackerUrl("https://example.com/app/page"))
+        assertFalse(UrlHelper.isBlockedTrackerUrl("https://cdn.example.net/media/123"))
         assertFalse(UrlHelper.isBlockedTrackerUrl("https://accounts.google.com/signin"))
         assertFalse(UrlHelper.isBlockedTrackerUrl("https://clients5.google.com/translate_a/t?client=dict-chrome-ex&q=hi"))
     }

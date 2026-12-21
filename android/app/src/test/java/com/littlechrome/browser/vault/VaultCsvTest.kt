@@ -10,7 +10,7 @@ class VaultCsvTest {
     fun parsesChromeAndFirefoxCsvWithQuotesAndCommas() {
         val csv = "\uFEFFname,url,username,password,note\r\n" +
             "GitHub,https://github.com/login,alice@example.com,\"p@ss,with\"\"quotes\"\"\",\"Line 1\nLine 2\"\r\n" +
-            ",https://open.spotify.com,bob,secret123,\r\n"
+            ",https://example.com,bob,secret123,\r\n"
 
         val items = VaultCsv.parseChromePasswordsCsv(csv)
         assertEquals(2, items.size)
@@ -21,7 +21,7 @@ class VaultCsvTest {
         assertEquals("p@ss,with\"quotes\"", items[0].password)
         assertEquals("Line 1\nLine 2", items[0].notes)
 
-        assertEquals("open.spotify.com", items[1].name)
+        assertEquals("example.com", items[1].name)
         assertEquals("bob", items[1].username)
         assertEquals("secret123", items[1].password)
     }
