@@ -508,7 +508,7 @@
         delete globalThis.__lcUpdateCheckTimer;
         checkForAppUpdate();
       },
-      3500,
+      90000,
       Ci.nsITimer.TYPE_ONE_SHOT
     );
   } catch {}
@@ -690,14 +690,22 @@
       return tw ? tw.setTimeout(() => { if (!win || !win.closed) fn(); }, ms) : null;
     };
 
+    let chromeInitialFullDone = !isBrowserChrome || !win;
+    let startChromeObserver = null;
     if (isBrowserChrome) {
       // Синхронно переименовываем заголовок окна на 0 мс (мгновенный брендинг LittleChrome),
-      // а тяжёлый проход rebrandSubtree откладываем на 150 мс ради холодного старта < 2000 мс.
+      // а тяжёлый проход rebrandSubtree и запуск MutationObserver откладываем на 150 мс ради холодного старта.
       if (doc.title && BRAND_DETECT_RE.test(doc.title)) {
         doc.title = replaceBrandText(doc.title);
       }
       if (win) {
-        win.setTimeout(runFull, 150);
+        win.setTimeout(() => {
+          runFull();
+          chromeInitialFullDone = true;
+          if (typeof startChromeObserver === "function") {
+            startChromeObserver();
+          }
+        }, 150);
       }
     } else if (isPrefsPage) {
       // Для about:preferences не блокируем DOMContentLoaded полным TreeWalker по всему DOM:
@@ -730,6 +738,7 @@
     if (isPrefsPage) {
       hookPrefsShellService(win);
       const mountPrefs = () => {
+        ensureLittleChromeSearchEnginesLazy();
         hookPrefsShellService(win);
         redirectLegacyGeneralPrefsHash(doc);
         injectAutoCleanPrefsUI(doc);
@@ -919,10 +928,30 @@
                   )))
           );
         };
+        const isWebTabNode = (node) => {
+          if (!node || node.nodeType !== 1) return false;
+          const tab =
+            node.localName === "tab"
+              ? node
+              : node.closest
+                ? node.closest("tab.tabbrowser-tab")
+                : null;
+          if (!tab) return false;
+          const spec = tab.linkedBrowser?.currentURI?.spec || "";
+          return spec.startsWith("http://") || spec.startsWith("https://");
+        };
         const obs = new (win ? win.MutationObserver : MutationObserver)((records) => {
-          if (isTabDragActive(win)) return;
+          if (!chromeInitialFullDone || isTabDragActive(win)) return;
           for (const rec of records) {
             if (rec.type === "attributes" && rec.target) {
+              if (
+                (rec.attributeName === "label" ||
+                  rec.attributeName === "title" ||
+                  rec.attributeName === "value") &&
+                isWebTabNode(rec.target)
+              ) {
+                continue;
+              }
               const attrVal =
                 rec.attributeName && rec.target.getAttribute
                   ? rec.target.getAttribute(rec.attributeName)
@@ -979,13 +1008,20 @@
             flushTimer = win.setTimeout(flushChromeNodes, 220);
           }
         });
-        if (doc.documentElement) {
-          obs.observe(doc.documentElement, {
-            childList: true,
-            subtree: true,
-            attributes: true,
-            attributeFilter: ["label", "value", "title"],
-          });
+        startChromeObserver = () => {
+          try {
+            if (doc.documentElement && (!win || !win.closed)) {
+              obs.observe(doc.documentElement, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ["label", "value", "title"],
+              });
+            }
+          } catch {}
+        };
+        if (chromeInitialFullDone) {
+          startChromeObserver();
         }
       } catch {}
       return;
@@ -1242,9 +1278,23 @@
     return true;
   }
 
+  function isTabStage2DiscardEligible(tab) {
+    if (!tab || tab.selected || tab.pinned || tab.closing) return false;
+    if (tab.soundPlaying || tab.hasAttribute("soundplaying")) return false;
+    if (tab.hasAttribute("pending") || !tab.linkedPanel) return false;
+    if (isTabAlwaysActive(tab)) return false;
+    try {
+      const uri = tab.linkedBrowser?.currentURI?.spec || "";
+      if (!/^https?:\/\//i.test(uri)) return false;
+      if (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(uri)) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   // Мягкая заморозка вкладки БЕЗ перезагрузки страницы и потери несохранённых данных:
-  // переводит docShell вкладки в неактивное состояние (0% GPU/анимаций, фоновые таймеры 5с),
-  // НЕ трогая внутренний br.renderLayers (которым владеет AsyncTabSwitcher Firefox 151!),
+  // переводит docShell вкладки в неактивное состояние и освобождает WebRender-слои (`preserveLayers(false)`),
   // благодаря чему сохраняются DOM, формы, лёгкое TCP/WebSocket соединение и мгновенное переключение обратно!
   async function softFreezeTab(win, tab, procInfoOverride = null) {
     if (!tab || !win?.gBrowser || tab.closing || isTabAlwaysActive(tab)) {
@@ -1259,6 +1309,7 @@
       const br = tab.linkedBrowser;
       if (br) {
         try { br.docShellIsActive = false; } catch {}
+        try { br.preserveLayers?.(false); } catch {}
       }
       tab.setAttribute("lc-soft-frozen", "true");
       tab.setAttribute("lc-sleeping", "true");
@@ -1605,142 +1656,174 @@
   const PREF_SEARCH_ENGINES_VERSION = "littlechrome.searchEnginesVersion";
   const SEARCH_ENGINES_VERSION = 7;
   const TOR_SEARCH_URL = "http://127.0.0.1:8765/tor?q={searchTerms}";
+  let searchEnginesInitInFlight = null;
+  let searchEnginesLazyDone = false;
+
+  function ensureLittleChromeSearchEnginesLazy() {
+    try {
+      const curVer = Services.prefs.getIntPref(PREF_SEARCH_ENGINES_VERSION, 0);
+      if (curVer >= SEARCH_ENGINES_VERSION) {
+        searchEnginesLazyDone = true;
+        return Promise.resolve(true);
+      }
+    } catch {}
+    if (searchEnginesInitInFlight) return searchEnginesInitInFlight;
+    if (searchEnginesLazyDone) return Promise.resolve(true);
+    searchEnginesLazyDone = true;
+    return configureLittleChromeSearchEngines(false).then((ok) => {
+      if (!ok) searchEnginesLazyDone = false;
+      return ok;
+    });
+  }
 
   async function configureLittleChromeSearchEngines(force = false) {
-    try {
-      // Если профиль уже мигрирован до актуальной версии (Tor добавлен, Yandex/Ahmia удалены),
-      // НЕ вызываем ss.init() при каждом запуске — это полностью убирает 15-секундный всплеск Parent CPU/RAM!
-      if (!force) {
-        try {
-          const curVer = Services.prefs.getIntPref(PREF_SEARCH_ENGINES_VERSION, 0);
-          if (curVer >= SEARCH_ENGINES_VERSION) {
-            return true;
-          }
-        } catch {}
-      }
-
-      const ss = getSearchService();
-      if (!ss) return false;
-      if (typeof ss.init === "function") {
-        await ss.init();
-      }
-
-      Services.prefs.setBoolPref("browser.search.separatePrivateDefault", true);
-      Services.prefs.setBoolPref("browser.search.separatePrivateDefault.enabled", true);
-      Services.prefs.setBoolPref("browser.search.separatePrivateDefault.ui.enabled", true);
-      Services.prefs.setIntPref("network.cookie.cookieBehavior.pbmode", 5);
-      Services.prefs.setBoolPref("browser.privatebrowsing.forceMediaMemoryCache", true);
-
-      const engines = await ss.getEngines();
-      for (const eng of engines) {
-        const name = String(eng.name || "").toLowerCase();
-        const id = String(eng.identifier || eng.id || "").toLowerCase();
-        if (
-          name.includes("yandex") ||
-          name.includes("яндекс") ||
-          id.includes("yandex") ||
-          name.includes("ahmia") ||
-          id.includes("ahmia")
-        ) {
-          try { eng.hidden = true; } catch {}
-          try { await ss.removeEngine(eng); } catch {}
-        }
-      }
-
-      let freshEngines = await ss.getEngines();
-      let torEngine = freshEngines.find((e) => String(e.name || "").toLowerCase() === "tor");
-      if (torEngine) {
-        // Мигрируем Tor на локальный Tor шлюз (поиск через сеть Tor)
-        const oldSpec = String(torEngine.getSubmission?.("test")?.uri?.spec || "");
-        if (!oldSpec.includes("127.0.0.1:8765/tor")) {
-          try { await ss.removeEngine(torEngine); } catch {}
-          torEngine = null;
-        }
-      }
-      if (!torEngine) {
-        try {
-          if (typeof ss.addUserEngine === "function") {
-            try {
-              torEngine = await ss.addUserEngine({
-                name: "Tor",
-                url: TOR_SEARCH_URL,
-                alias: "@tor",
-                iconURL: TOR_ICON_SVG,
-              });
-            } catch {
-              torEngine = await ss.addUserEngine({
-                name: "Tor",
-                url: TOR_SEARCH_URL,
-                alias: "@tor",
-              });
-            }
-          } else if (typeof ss.addEngineWithDetails === "function") {
-            torEngine = await ss.addEngineWithDetails("Tor", {
-              template: TOR_SEARCH_URL,
-              alias: "@tor",
-              iconURL: TOR_ICON_SVG,
-            });
-          }
-        } catch {}
-      }
-      if (torEngine) {
-        try { torEngine.hidden = false; } catch {}
-        try {
-          if (typeof torEngine._setIcon === "function") {
-            await torEngine._setIcon(TOR_ICON_SVG, { override: true });
-          }
-        } catch {
+    if (!force && searchEnginesInitInFlight) {
+      return searchEnginesInitInFlight;
+    }
+    const run = (async () => {
+      try {
+        // Если профиль уже мигрирован до актуальной версии (Tor добавлен, Yandex/Ahmia удалены),
+        // НЕ вызываем ss.init() при каждом запуске — это полностью убирает 15-секундный всплеск Parent CPU/RAM!
+        if (!force) {
           try {
-            if (typeof torEngine._setIcon === "function") {
-              await torEngine._setIcon(TOR_ICON_SVG, true);
+            const curVer = Services.prefs.getIntPref(PREF_SEARCH_ENGINES_VERSION, 0);
+            if (curVer >= SEARCH_ENGINES_VERSION) {
+              return true;
             }
           } catch {}
         }
+
+        const ss = getSearchService();
+        if (!ss) return false;
+        if (typeof ss.init === "function") {
+          await ss.init();
+        }
+
+        Services.prefs.setBoolPref("browser.search.separatePrivateDefault", true);
+        Services.prefs.setBoolPref("browser.search.separatePrivateDefault.enabled", true);
+        Services.prefs.setBoolPref("browser.search.separatePrivateDefault.ui.enabled", true);
+        Services.prefs.setIntPref("network.cookie.cookieBehavior.pbmode", 5);
+        Services.prefs.setBoolPref("browser.privatebrowsing.forceMediaMemoryCache", true);
+
+        const engines = await ss.getEngines();
+        for (const eng of engines) {
+          const name = String(eng.name || "").toLowerCase();
+          const id = String(eng.identifier || eng.id || "").toLowerCase();
+          if (
+            name.includes("yandex") ||
+            name.includes("яндекс") ||
+            id.includes("yandex") ||
+            name.includes("ahmia") ||
+            id.includes("ahmia")
+          ) {
+            try { eng.hidden = true; } catch {}
+            try { await ss.removeEngine(eng); } catch {}
+          }
+        }
+
+        let freshEngines = await ss.getEngines();
+        let torEngine = freshEngines.find((e) => String(e.name || "").toLowerCase() === "tor");
+        if (torEngine) {
+          // Мигрируем Tor на локальный Tor шлюз (поиск через сеть Tor)
+          const oldSpec = String(torEngine.getSubmission?.("test")?.uri?.spec || "");
+          if (!oldSpec.includes("127.0.0.1:8765/tor")) {
+            try { await ss.removeEngine(torEngine); } catch {}
+            torEngine = null;
+          }
+        }
+        if (!torEngine) {
+          try {
+            if (typeof ss.addUserEngine === "function") {
+              try {
+                torEngine = await ss.addUserEngine({
+                  name: "Tor",
+                  url: TOR_SEARCH_URL,
+                  alias: "@tor",
+                  iconURL: TOR_ICON_SVG,
+                });
+              } catch {
+                torEngine = await ss.addUserEngine({
+                  name: "Tor",
+                  url: TOR_SEARCH_URL,
+                  alias: "@tor",
+                });
+              }
+            } else if (typeof ss.addEngineWithDetails === "function") {
+              torEngine = await ss.addEngineWithDetails("Tor", {
+                template: TOR_SEARCH_URL,
+                alias: "@tor",
+                iconURL: TOR_ICON_SVG,
+              });
+            }
+          } catch {}
+        }
+        if (torEngine) {
+          try { torEngine.hidden = false; } catch {}
+          try {
+            if (typeof torEngine._setIcon === "function") {
+              await torEngine._setIcon(TOR_ICON_SVG, { override: true });
+            }
+          } catch {
+            try {
+              if (typeof torEngine._setIcon === "function") {
+                await torEngine._setIcon(TOR_ICON_SVG, true);
+              }
+            } catch {}
+          }
+          try {
+            if (typeof torEngine._addIconToMap === "function") {
+              torEngine._addIconToMap(TOR_ICON_SVG, 16, true);
+              torEngine._addIconToMap(TOR_ICON_SVG, 32, true);
+            }
+          } catch {}
+        }
+
+        freshEngines = await ss.getEngines();
+        const ddg = freshEngines.find((e) => String(e.name || "").toLowerCase().includes("duckduckgo"));
+        const google = freshEngines.find((e) => String(e.name || "").toLowerCase() === "google");
+        torEngine = freshEngines.find((e) => String(e.name || "").toLowerCase() === "tor");
+        if (ddg) {
+          try { ddg.hidden = false; } catch {}
+        }
+
+        const changeReason = ss.CHANGE_REASON?.USER ?? Ci.nsISearchService?.CHANGE_REASON_USER ?? 0;
+
         try {
-          if (typeof torEngine._addIconToMap === "function") {
-            torEngine._addIconToMap(TOR_ICON_SVG, 16, true);
-            torEngine._addIconToMap(TOR_ICON_SVG, 32, true);
+          const curDef = await ss.getDefault();
+          const defName = String(curDef?.name || "").toLowerCase();
+          if (!curDef || defName.includes("yandex") || defName.includes("яндекс") || defName.includes("ahmia")) {
+            if (google) await ss.setDefault(google, changeReason);
           }
         } catch {}
-      }
 
-      freshEngines = await ss.getEngines();
-      const ddg = freshEngines.find((e) => String(e.name || "").toLowerCase().includes("duckduckgo"));
-      const google = freshEngines.find((e) => String(e.name || "").toLowerCase() === "google");
-      torEngine = freshEngines.find((e) => String(e.name || "").toLowerCase() === "tor");
-      if (ddg) {
-        try { ddg.hidden = false; } catch {}
-      }
-
-      const changeReason = ss.CHANGE_REASON?.USER ?? Ci.nsISearchService?.CHANGE_REASON_USER ?? 0;
-
-      try {
-        const curDef = await ss.getDefault();
-        const defName = String(curDef?.name || "").toLowerCase();
-        if (!curDef || defName.includes("yandex") || defName.includes("яндекс") || defName.includes("ahmia")) {
-          if (google) await ss.setDefault(google, changeReason);
-        }
-      } catch {}
-
-      try {
-        const curPriv = await ss.getDefaultPrivate();
-        const privName = String(curPriv?.name || "").toLowerCase();
-        const allowedPrivate = privName.includes("duckduckgo") || privName === "tor";
-        if (!allowedPrivate && (ddg || torEngine)) {
-          await ss.setDefaultPrivate(ddg || torEngine, changeReason);
-        }
-      } catch {}
-
-      // Помечаем миграцию завершённой ТОЛЬКО когда Tor реально присутствует в SearchService!
-      if (torEngine) {
         try {
-          Services.prefs.setIntPref(PREF_SEARCH_ENGINES_VERSION, SEARCH_ENGINES_VERSION);
+          const curPriv = await ss.getDefaultPrivate();
+          const privName = String(curPriv?.name || "").toLowerCase();
+          const allowedPrivate = privName.includes("duckduckgo") || privName === "tor";
+          if (!allowedPrivate && (ddg || torEngine)) {
+            await ss.setDefaultPrivate(ddg || torEngine, changeReason);
+          }
         } catch {}
-        return true;
+
+        // Помечаем миграцию завершённой ТОЛЬКО когда Tor реально присутствует в SearchService!
+        if (torEngine) {
+          try {
+            Services.prefs.setIntPref(PREF_SEARCH_ENGINES_VERSION, SEARCH_ENGINES_VERSION);
+          } catch {}
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
       }
-      return false;
-    } catch {
-      return false;
+    })();
+    searchEnginesInitInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (searchEnginesInitInFlight === run) {
+        searchEnginesInitInFlight = null;
+      }
     }
   }
 
@@ -2479,7 +2562,7 @@
 
       try { Services.prefs.setIntPref("network.cookie.cookieBehavior.pbmode", 5); } catch {}
       // Убеждаемся, что Tor уже зарегистрирован до первого клика по переключателю поиска в инкогнито
-      configureLittleChromeSearchEngines(false);
+      ensureLittleChromeSearchEnginesLazy();
 
       // Жёстко оставляем ТОЛЬКО DuckDuckGo и Tor в выпадающем списке «Искать в:» адресной строки инкогнито
       const doc = win.document;
@@ -3472,6 +3555,22 @@
       : null;
   }
 
+  function isCalmNonNavUri(uri) {
+    const u = String(uri || "").trim().toLowerCase();
+    return (
+      !u ||
+      u === "about:home" ||
+      u === "about:newtab" ||
+      u === "about:blank" ||
+      u.startsWith("about:home?") ||
+      u.startsWith("about:home#") ||
+      u.startsWith("about:newtab?") ||
+      u.startsWith("about:newtab#") ||
+      u.startsWith("http://127.0.0.1:8765") ||
+      u.startsWith("http://localhost:8765")
+    );
+  }
+
   function pushEngineContext(win, overrides = {}) {
     try {
       const targetWin = win || Services.wm.getMostRecentWindow("navigator:browser");
@@ -3511,10 +3610,15 @@
           ? Boolean(overrides.focused)
           : Boolean(!minimized && Services.focus && Services.focus.activeWindow);
       const justRestored = Boolean(overrides.just_restored);
+      const selectedBrowser = targetWin?.gBrowser?.selectedBrowser;
+      const activeNavUri =
+        selectedBrowser?.__lcActiveNavTargetUri || selectedBrowser?.currentURI?.spec || "";
       const navigating =
         overrides.navigating !== undefined
           ? Boolean(overrides.navigating)
-          : Boolean(targetWin?.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument);
+          : Boolean(
+              selectedBrowser?.webProgress?.isLoadingDocument && !isCalmNonNavUri(activeNavUri)
+            );
 
       const payload = {
         parent_pid: parentPid,
@@ -5019,8 +5123,6 @@
       if (anyVisibleWin) {
         await requestOsWorkingSetTrim(null, "post_load");
       } else {
-        triggerAsyncCacheShed(false);
-        await sleepMs(450);
         await requestOsWorkingSetTrim(null, "all");
       }
     } else {
@@ -5166,10 +5268,18 @@
     };
   }
 
+  let startupHomeCleanupScheduled = false;
+
   // ==================== 4. ПОДКЛЮЧЕНИЕ К ОКНАМ БРАУЗЕРА ====================
   function attachBrowserWindow(win) {
     if (!win || win.__lcWindowAttached) return;
     win.__lcWindowAttached = true;
+    if (!startupHomeCleanupScheduled) {
+      const earlyCleanupTimer = win.setTimeout(() => {
+        if (!win.closed) scheduleStartupHomeCleanup(50);
+      }, 700);
+      win.addEventListener("unload", () => win.clearTimeout(earlyCleanupTimer), { once: true });
+    }
 
     const wrapOpenPreferences = () => {
       try {
@@ -5708,9 +5818,16 @@
         );
       }
 
-      // Отслеживаем активность вкладок, мгновенно пробуждаем мягко-замороженные без перезагрузки и обновляем контекст
+      // Отслеживаем активность вкладок, мгновенно сбрасываем WebRender-слои у покинутой вкладки,
+      // пробуждаем мягко-замороженные без перезагрузки и обновляем контекст
+      let lastSelectedTab = win.gBrowser?.selectedTab || null;
       win.gBrowser.tabContainer.addEventListener("TabSelect", (ev) => {
+        const prev = lastSelectedTab;
         const tab = ev.target;
+        if (prev && prev !== tab && !prev.selected && !prev.closing) {
+          try { prev.linkedBrowser?.preserveLayers?.(false); } catch {}
+        }
+        lastSelectedTab = tab || null;
         if (tab) {
           tab.__lcLastActive = Date.now();
           wakeSoftFrozenTab(tab);
@@ -5725,6 +5842,14 @@
           ev.target.__lcLastActive = Date.now();
           enforceMinimalTabIcon(ev.target);
           win.setTimeout(() => enforceMinimalTabIcon(ev.target), 60);
+        }
+        // Не включаем navigating: true для about:home / about:newtab / about:blank / 127.0.0.1:8765,
+        // чтобы не сбрасывать is_calm_idle и не активировать in_cpu_nav на пустых/домашних вкладках!
+        const openUri = ev.target?.linkedBrowser?.currentURI?.spec || "";
+        if (openUri && !isCalmNonNavUri(openUri)) {
+          pushEngineContext(win, { navigating: true, force: true });
+        } else {
+          pushEngineContext(win, { navigating: false });
         }
       });
 
@@ -5742,7 +5867,7 @@
                 win.clearTimeout(soundStopDebounceTimer);
                 soundStopDebounceTimer = null;
               }
-              pushEngineContext(win);
+              pushEngineContext(win, { force: true });
             } else {
               if (soundStopDebounceTimer) {
                 win.clearTimeout(soundStopDebounceTimer);
@@ -5752,7 +5877,7 @@
                 if (!win.closed) {
                   pushEngineContext(win);
                 }
-              }, 1500);
+              }, 3500);
             }
           }
           const hasImage = changed.includes("image");
@@ -5836,24 +5961,18 @@
             if (win.windowState !== win.STATE_MINIMIZED) return;
             await runTrayPurge("tray_minimize");
           }, 80);
-          // Через 5с в трее: запускаем heap-minimize ТОЛЬКО если память всё ещё > 85 МБ (убирает лишнее пробуждение Parent!)
+          // Через 5с в трее: сбрасываем WS через Rust governor (без stop-the-world heap-minimize)
           trayMinLateTimer = win.setTimeout(async () => {
             trayMinLateTimer = null;
             if (win.windowState !== win.STATE_MINIMIZED) return;
             const snap = await fetchRustEngineMemorySummary(true);
             const curPriv = snap && snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap?.working_set_bytes || 0;
-            if (curPriv > 85 * 1024 * 1024) {
-              triggerAsyncCacheShed(false);
-              await sleepMs(350);
-              if (win.windowState === win.STATE_MINIMIZED) {
-                await runTrayPurge("tray_minimize");
-              }
-            } else if (curPriv > 55 * 1024 * 1024) {
+            if (curPriv > 55 * 1024 * 1024) {
               await runTrayPurge("tray_minimize");
             }
           }, 5000);
-          // Пока окно в трее, каждые 35с сбрасываем накопившийся Commit (БЕЗ очистки декодированных картинок,
-          // чтобы разворачивание было мгновенным!) только если память реально выросла > 75 МБ
+          // Пока окно в трее, каждые 35с сбрасываем накопившийся Commit через Rust governor
+          // только если память реально выросла > 75 МБ
           trayMaintainTimer = win.setInterval(async () => {
             if (win.windowState !== win.STATE_MINIMIZED) {
               if (trayMaintainTimer) {
@@ -5865,11 +5984,7 @@
             const snap = await fetchRustEngineMemorySummary(true);
             const curPriv = snap && snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap?.working_set_bytes || 0;
             if (curPriv > 75 * 1024 * 1024) {
-              triggerAsyncCacheShed(false);
-              await sleepMs(350);
-              if (win.windowState === win.STATE_MINIMIZED) {
-                await runTrayPurge("tray_minimize");
-              }
+              await runTrayPurge("tray_minimize");
             }
           }, 35000);
         } else if (!isMin && wasMinimized) {
@@ -5885,37 +6000,26 @@
               refreshMemoryBtn(true);
             }
           }, 450);
-          // Единственная страховка на +1200мс ТОЛЬКО при реальном всплеске > 135 МБ
+          // Единственная страховка на +1200мс ТОЛЬКО при реальном всплеске > 250 МБ
           trayRestoreTimer2 = win.setTimeout(async () => {
             trayRestoreTimer2 = null;
             if (isTabDragActive(win) || win.windowState === win.STATE_MINIMIZED) return;
             const snap = await fetchRustEngineMemorySummary(true);
             const curPriv = snap && snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap?.working_set_bytes || 0;
-            if (curPriv > 135 * 1024 * 1024) {
+            if (curPriv > 250 * 1024 * 1024) {
               await runTrayPurge("tray_restore");
             }
             refreshMemoryBtn(true);
           }, 1200);
         } else if (fromFocus && !isMin) {
-          const blurredMs = lastBlurAt > 0 ? Date.now() - lastBlurAt : 0;
           lastBlurAt = 0;
-          if (blurredMs >= 1500) {
-            // Возврат фокуса из другого приложения: гасим только реальный всплеск > 135 МБ без GC-шторма
-            pushEngineContext(win, { focused: true, minimized: false, just_restored: true, force: true });
-            if (focusTrimTimer) win.clearTimeout(focusTrimTimer);
-            focusTrimTimer = win.setTimeout(async () => {
-              focusTrimTimer = null;
-              if (isTabDragActive(win) || win.windowState === win.STATE_MINIMIZED) return;
-              const snap = await fetchRustEngineMemorySummary(true);
-              const curPriv = snap && snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap?.working_set_bytes || 0;
-              if (curPriv > 135 * 1024 * 1024) {
-                await runTrayPurge("tray_restore");
-                refreshMemoryBtn(true);
-              }
-            }, 350);
-          } else {
-            pushEngineContext(win, { focused: true, minimized: false });
+          if (focusTrimTimer) {
+            win.clearTimeout(focusTrimTimer);
+            focusTrimTimer = null;
           }
+          // Обычный возврат фокуса (не из свёрнутого трея): НИКОГДА не отправляем just_restored / tray_restore,
+          // чтобы focus_grace защитил клики пользователя (Play/переключение треков) и сохранил hot_floor_ws!
+          pushEngineContext(win, { focused: true, minimized: false });
         }
       };
 
@@ -5961,8 +6065,54 @@
         }, 1200);
       });
 
-      // Начальная отправка контекста в Rust-губернатор (и повтор через 2с ТОЛЬКО при отдельном WebExtension-процессе)
-      pushEngineContext(win, { force: true });
+      // Начальная отправка контекста в Rust-губернатор (и учёт начального CLI URL до подключения postLoadProgressListener)
+      let navFallbackTimer = null;
+      {
+        let cliUrl = "";
+        try {
+          const arg0 = win.arguments && win.arguments[0];
+          if (typeof arg0 === "string") {
+            cliUrl = arg0.trim();
+          } else if (arg0 && typeof arg0.data === "string") {
+            cliUrl = arg0.data.trim();
+          } else if (arg0 && typeof Ci !== "undefined" && Ci.nsISupportsString) {
+            try {
+              const qi = arg0.QueryInterface(Ci.nsISupportsString);
+              if (qi && typeof qi.data === "string") cliUrl = qi.data.trim();
+            } catch {}
+          }
+        } catch {}
+        const selBrowser = win.gBrowser?.selectedBrowser;
+        const curSpec = String(selBrowser?.currentURI?.spec || "").trim();
+        const isLoading = Boolean(selBrowser?.webProgress?.isLoadingDocument);
+        const startupTarget = curSpec && curSpec !== "about:blank" ? curSpec : cliUrl;
+        const isExternalHttp = Boolean(
+          startupTarget &&
+            /^https?:\/\//i.test(startupTarget) &&
+            !isCalmNonNavUri(startupTarget)
+        );
+        const isInitialExternalLoad =
+          isExternalHttp &&
+          (isLoading || !curSpec || curSpec === "about:blank");
+        if (isInitialExternalLoad) {
+          if (selBrowser && !selBrowser.__lcActiveNavTargetUri) {
+            selBrowser.__lcActiveNavTargetUri = startupTarget;
+          }
+          pushEngineContext(win, { navigating: true, force: true });
+          win.setTimeout(() => {
+            if (!win.closed) pushEngineContext(win);
+          }, 150);
+          navFallbackTimer = win.setTimeout(() => {
+            navFallbackTimer = null;
+            if (win.closed) return;
+            if (selBrowser) selBrowser.__lcActiveNavTargetUri = "";
+            pushEngineContext(win, { navigating: false, force: true });
+            schedulePostLoadSettle(true, false);
+          }, 8000);
+        } else {
+          pushEngineContext(win, { force: true });
+        }
+      }
       const extRemoteEnabled = (() => {
         try {
           return Services.prefs.getBoolPref("extensions.webextensions.remote", false);
@@ -5982,6 +6132,29 @@
       applyUrlbarThemeToWindow(win, currentTheme);
       hookUrlbarSearchSwitcherForWindow(win);
       enforceIncognitoWindowHardening(win);
+
+      {
+        const urlbarEl =
+          win.gURLBar?.inputField ||
+          doc.getElementById("urlbar-input") ||
+          doc.getElementById("urlbar");
+        if (urlbarEl && !urlbarEl.__lcLazySearchHooked) {
+          urlbarEl.__lcLazySearchHooked = true;
+          const windowSetupAt = Date.now();
+          const onUrlbarInteract = () => {
+            ensureLittleChromeSearchEnginesLazy();
+          };
+          const onUrlbarFocus = () => {
+            if (!win.gBrowserInit?.delayedStartupFinished && Date.now() - windowSetupAt < 2000) {
+              return;
+            }
+            ensureLittleChromeSearchEnginesLazy();
+          };
+          urlbarEl.addEventListener("input", onUrlbarInteract, { passive: true });
+          urlbarEl.addEventListener("pointerdown", onUrlbarInteract, { passive: true });
+          urlbarEl.addEventListener("focus", onUrlbarFocus, { passive: true });
+        }
+      }
 
       // Кнопка авто-прокрутки (СКМ `#autoscroller`): плавно следует за курсором мыши на VSync,
       // не нарушая расчёт скорости и направления прокрутки от исходной точки клика в APZ!
@@ -6294,7 +6467,6 @@
           const targetTab = win.TabContextMenu?.contextTab;
           if (targetTab) {
             await softFreezeTab(win, targetTab);
-            triggerAsyncCacheShed(false);
             await requestOsWorkingSetTrim(null, "no-gpu");
             refreshMemoryBtn(true);
           }
@@ -6472,30 +6644,10 @@
         applyMemSnapToBtn(btn, displayBytes, wsBytes, commitBytes);
       }
 
-      // Пассивное обновление индикатора ОЗУ в меню раз в 60с (без конкурирующих purge — единственный авторитет трима — Rust Governor).
-      const steadyRamTimer = win.setInterval(async () => {
-        try {
-          if (isTabDragActive(win) || win.windowState === win.STATE_MINIMIZED) return;
-          const popup = getAppMenuPopup();
-          if (!popup || popup.state !== "open") return;
-          const snap = await fetchRustEngineMemorySummary(false);
-          if (!snap || !snap.ok) return;
-          const curPriv = snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap.working_set_bytes || 0;
-          if (curPriv <= 0) return;
-          applyMemSnapToBtn(
-            getMenuMemBtn(),
-            curPriv,
-            snap.working_set_bytes || curPriv,
-            snap.commit_bytes || curPriv
-          );
-        } catch {}
-      }, 60000);
-
-      // Однократный неблокирующий пост-нагрузочный декоммит (heap-minimize без сброса imgCache/cache2) + `post_load` purge:
+      // Однократный неблокирующий пост-нагрузочный декоммит + `post_load` purge:
       // +1500 мс после STATE_STOP, плюс одна опциональная проверка поздней SPA-гидрации на +6000 мс.
       const MB = 1024 * 1024;
       let postLoadSettleTimer = null;
-      let navFallbackTimer = null;
       let postLoadSettleSeq = 0;
       let lastPostShedPrivBytes = 0;
 
@@ -6570,23 +6722,6 @@
           !isTabDragActive(win) &&
           (allowStuckLoad || !win.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument);
 
-        const runFinalSpaCheck = async () => {
-          postLoadSettleTimer = null;
-          if (!isSettledAndSafe()) return;
-          try {
-            const snap = await fetchRustEngineMemorySummary(true);
-            if (!isSettledAndSafe() || !snap || !snap.ok) return;
-            const curPriv =
-              snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap.working_set_bytes || 0;
-            const activeUri = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
-            const anyAudible = hasAnyAudibleTab();
-            if (!isPrefsTabUri(activeUri) && ((!anyAudible && curPriv > 140 * MB) || (anyAudible && curPriv > 190 * MB))) {
-              await maybeShedBeforePurge(curPriv, anyAudible, 240 * MB, fromSpaLocation);
-              lastPostShedPrivBytes = await postLoadPurgeOnce(curPriv);
-            }
-          } catch {}
-        };
-
         const runLateSpaCheck = async () => {
           postLoadSettleTimer = null;
           if (!isSettledAndSafe()) return;
@@ -6597,12 +6732,9 @@
               snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap.working_set_bytes || 0;
             const activeUri = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
             const anyAudible = hasAnyAudibleTab();
-            if (!isPrefsTabUri(activeUri) && ((!anyAudible && curPriv > 130 * MB) || (anyAudible && curPriv > 180 * MB))) {
-              await maybeShedBeforePurge(curPriv, anyAudible, 210 * MB, fromSpaLocation);
+            if (!isPrefsTabUri(activeUri) && ((!anyAudible && curPriv > 235 * MB) || (anyAudible && curPriv > 320 * MB))) {
+              await maybeShedBeforePurge(curPriv, anyAudible, 320 * MB, fromSpaLocation);
               lastPostShedPrivBytes = await postLoadPurgeOnce(curPriv);
-              if (seq === postLoadSettleSeq && !win.closed && !fromSpaLocation) {
-                postLoadSettleTimer = win.setTimeout(runFinalSpaCheck, 4000);
-              }
             }
           } catch {}
         };
@@ -6618,23 +6750,27 @@
             const activeUri = win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
             const anyAudible = hasAnyAudibleTab();
 
-            if (!isPrefsTabUri(activeUri) && ((!anyAudible && curPriv > 105 * MB) || (anyAudible && curPriv > 175 * MB))) {
-              await maybeShedBeforePurge(curPriv, anyAudible, 190 * MB, fromSpaLocation);
+            if (!isPrefsTabUri(activeUri) && ((!anyAudible && curPriv > 235 * MB) || (anyAudible && curPriv > 320 * MB))) {
+              await maybeShedBeforePurge(curPriv, anyAudible, 320 * MB, fromSpaLocation);
               lastPostShedPrivBytes = await postLoadPurgeOnce(curPriv);
               if (seq === postLoadSettleSeq && !win.closed) {
-                postLoadSettleTimer = win.setTimeout(runLateSpaCheck, anyAudible ? 3500 : 3000);
+                postLoadSettleTimer = win.setTimeout(runLateSpaCheck, anyAudible ? 3500 : 2000);
               }
             }
           } catch {}
         };
 
-        postLoadSettleTimer = win.setTimeout(runSettleOnce, fromSpaLocation ? 2200 : 1400);
+        postLoadSettleTimer = win.setTimeout(runSettleOnce, fromSpaLocation ? 3500 : 2500);
       };
 
       const postLoadProgressListener = {
         onLocationChange(browser, webProgress, request, location) {
-          if (!webProgress?.isTopLevel || browser !== win.gBrowser?.selectedBrowser) return;
+          if (!webProgress?.isTopLevel) return;
           const nextSpec = location?.spec || "";
+          if (browser && nextSpec) {
+            browser.__lcLastTopUri = nextSpec;
+          }
+          if (browser !== win.gBrowser?.selectedBrowser) return;
           if (!/^https?:\/\//i.test(nextSpec)) return;
           const routeKey = extractSpaRouteKey(nextSpec);
           if (!routeKey || routeKey === lastSpaRouteKey) return;
@@ -6650,6 +6786,12 @@
           const STOP = Ci.nsIWebProgressListener.STATE_STOP;
           const DOC = Ci.nsIWebProgressListener.STATE_IS_DOCUMENT;
           if ((stateFlags & START) && (stateFlags & DOC) && webProgress?.isTopLevel) {
+            const isHomeOrNewtab = (u) => /^about:(?:home|newtab)(?:$|[?#])/i.test(String(u || ""));
+            const prevUri = browser?.__lcLastTopUri || browser?.currentURI?.spec || "";
+            const nextUri = request?.URI?.spec || request?.name || "";
+            if (isHomeOrNewtab(prevUri) && nextUri && !isHomeOrNewtab(nextUri) && nextUri !== "about:blank") {
+              ensureLittleChromeSearchEnginesLazy();
+            }
             if (postLoadSettleTimer) {
               win.clearTimeout(postLoadSettleTimer);
               postLoadSettleTimer = null;
@@ -6659,15 +6801,25 @@
               navFallbackTimer = null;
             }
             postLoadSettleSeq++;
-            pushEngineContext(win, { navigating: true, force: true });
-            win.setTimeout(() => pushEngineContext(win), 150);
-            navFallbackTimer = win.setTimeout(() => {
-              navFallbackTimer = null;
-              if (win.closed) return;
-              pushEngineContext(win, { navigating: false, force: true });
-              schedulePostLoadSettle(true, false);
-            }, 5500);
+            const isRealExternalNav = Boolean(nextUri && !isCalmNonNavUri(nextUri));
+            if (browser) {
+              browser.__lcActiveNavTargetUri = isRealExternalNav ? nextUri : "";
+            }
+            if (isRealExternalNav) {
+              pushEngineContext(win, { navigating: true, force: true });
+              win.setTimeout(() => pushEngineContext(win), 150);
+              navFallbackTimer = win.setTimeout(() => {
+                navFallbackTimer = null;
+                if (win.closed) return;
+                if (browser) browser.__lcActiveNavTargetUri = "";
+                pushEngineContext(win, { navigating: false, force: true });
+                schedulePostLoadSettle(true, false);
+              }, 5500);
+            } else {
+              pushEngineContext(win, { navigating: false });
+            }
           } else if ((stateFlags & STOP) && (stateFlags & DOC) && webProgress?.isTopLevel) {
+            if (browser) browser.__lcActiveNavTargetUri = "";
             if (navFallbackTimer) {
               win.clearTimeout(navFallbackTimer);
               navFallbackTimer = null;
@@ -6706,44 +6858,67 @@
         } catch {}
       }, 350);
 
-      // --- 4.4 Автоусыпление неактивных вкладок (Мягкая заморозка БЕЗ перезагрузки и потери данных) ---
-      const idleTimer = win.setInterval(async () => {
+      // --- 4.4 Двухступенчатый Memory Saver (Этап 1: 30с softFreeze + preserveLayers(false) без перезагрузки; Этап 2: 3 мин или 2 мин при >=4 вкладках и >220 МБ -> discardBrowser) ---
+      const idleTimer = win.setInterval(() => {
+        if (!win || win.closed || (win.gBrowser?.tabs?.length || 0) <= 1) return;
+        let enabled = true;
         try {
-          if ((win.gBrowser?.tabs?.length || 0) <= 1) return;
-          const enabled = Services.prefs.getBoolPref("littlechrome.memorySaver.enabled", true);
-          if (!enabled) return;
-          const idleMins = Math.max(
-            1,
-            Services.prefs.getIntPref("littlechrome.memorySaver.idleMinutes", 2)
-          );
-          const cutoff = Date.now() - idleMins * 60 * 1000;
-          let sleptAny = false;
-          for (const tab of Array.from(win.gBrowser.tabs)) {
-            if (isTabDiscardEligible(tab) && (tab.__lcLastActive || 0) < cutoff) {
-              if (await softFreezeTab(win, tab, null)) {
-                sleptAny = true;
+          enabled = Services.prefs.getBoolPref("littlechrome.memorySaver.enabled", true);
+        } catch {}
+        if (!enabled) return;
+        (async () => {
+          try {
+            const nowTs = Date.now();
+            const tabs = Array.from(win.gBrowser.tabs);
+            const stage1Ms = 30 * 1000;
+            let loadedCount = 0;
+            for (const t of tabs) {
+              if (!t.closing && !t.hasAttribute("pending") && t.linkedPanel) {
+                loadedCount++;
               }
             }
-          }
-          if (sleptAny) {
-            // При открытом окне НЕ вызываем глобальный heap-minimize и PurgeMode::All ("no-gpu"),
-            // чтобы автоусыпление фоновой вкладки никогда не давало 4–6% CPU-пик на активной вкладке!
-            if (win.windowState === win.STATE_MINIMIZED && !hasVisibleAudibleTab()) {
-              triggerAsyncCacheShed(false);
-              await sleepMs(450);
-              await requestOsWorkingSetTrim(null, "no-gpu");
-            } else {
-              await requestOsWorkingSetTrim(null, "background");
+            let stage2Ms = 180 * 1000;
+            if (loadedCount >= 4) {
+              const snap = await fetchRustEngineMemorySummary(false);
+              const curPriv =
+                snap && snap.private_ws_bytes > 0
+                  ? snap.private_ws_bytes
+                  : snap?.working_set_bytes || 0;
+              if (curPriv > 220 * 1024 * 1024) {
+                stage2Ms = 120 * 1000;
+              }
             }
-            refreshMemoryBtn(true);
-          }
-        } catch {}
+            let sleptAny = false;
+            for (const tab of tabs) {
+              const lastActive = tab.__lcLastActive || 0;
+              const idleMs = nowTs - lastActive;
+              if (idleMs >= stage2Ms && isTabStage2DiscardEligible(tab)) {
+                if (await discardTabWithStats(win, tab, null)) {
+                  sleptAny = true;
+                }
+              } else if (idleMs >= stage1Ms && isTabDiscardEligible(tab)) {
+                if (await softFreezeTab(win, tab, null)) {
+                  sleptAny = true;
+                }
+              }
+            }
+            if (sleptAny) {
+              // При открытом окне НЕ вызываем глобальный heap-minimize и PurgeMode::All ("no-gpu"),
+              // чтобы автоусыпление фоновой вкладки никогда не давало 4–6% CPU-пик на активной вкладке!
+              if (win.windowState === win.STATE_MINIMIZED && !hasVisibleAudibleTab()) {
+                await requestOsWorkingSetTrim(null, "no-gpu");
+              } else {
+                await requestOsWorkingSetTrim(null, "background");
+              }
+              refreshMemoryBtn(true);
+            }
+          } catch {}
+        })();
       }, 60000);
 
       win.addEventListener(
         "unload",
         () => {
-          win.clearInterval(steadyRamTimer);
           win.clearInterval(idleTimer);
           stopAppMenuLiveTimer();
           clearTrayTimers();
@@ -6833,10 +7008,10 @@
           if (cmd && typeof cmd.seq === "number" && cmd.seq > seq) {
             seq = cmd.seq;
             if (cmd.action === "soft_gc") {
-              // НИКОГДА не запускаем heap-minimize на открытом/видимом окне (во избежание GC-спайков на активной вкладке)
+              // Спокойный сброс рабочей памяти по сигналу Rust-губернатора без stop-the-world heap-minimize / Cu.forceGC().
               const win = Services.wm.getMostRecentWindow("navigator:browser");
-              if (win && win.windowState === win.STATE_MINIMIZED && !isTabDragActive(win)) {
-                triggerAsyncCacheShed(false);
+              if (win && !win.closed && !isTabDragActive(win) && !hasVisibleAudibleTab()) {
+                requestOsWorkingSetTrim(null, "post_load").catch(() => {});
               }
             } else if (cmd.action === "auto_clean") {
               const cfg = getAutoCleanConfig();
@@ -6911,8 +7086,7 @@
   startThemeSyncLoop();
   startBrowserCommandSyncLoop();
   rescheduleAutoClean();
-  // Откладываем некритичные фоновые проверки (статус браузера по умолчанию, кастомная иконка и
-  // ревалидация SearchService при уже пройденной миграции), чтобы не нагружать Parent CPU в первые 0..4с старта!
+  // Откладываем некритичные фоновые проверки (кастомная иконка -> 95с; статус браузера по умолчанию и SearchService -> только по требованию).
   {
     const scheduleStartupDeferred = (key, delayMs, fn) => {
       const w = Services.wm.getMostRecentWindow("navigator:browser");
@@ -6935,40 +7109,37 @@
         fn();
       }
     };
-    const searchCurVer = (() => {
-      try {
-        return Services.prefs.getIntPref(PREF_SEARCH_ENGINES_VERSION, 0);
-      } catch {
-        return 0;
-      }
-    })();
-    scheduleStartupDeferred("__lcCustomIconInitTimer", 3000, () => refreshActiveCustomIcon());
-    scheduleStartupDeferred("__lcDefaultBrowserInitTimer", 8000, () => refreshDefaultBrowserStatus(null));
-    scheduleStartupDeferred(
-      "__lcSearchInitTimer",
-      searchCurVer >= SEARCH_ENGINES_VERSION ? 15000 : 1500,
-      () => configureLittleChromeSearchEngines(false)
-    );
+    scheduleStartupDeferred("__lcCustomIconInitTimer", 95000, () => refreshActiveCustomIcon());
   }
 
-  // Универсальная стартовая стабилизация ОЗУ (работает для ЛЮБОЙ стартовой вкладки: about:home,
-  // восстановленной сессии, закреплённых вкладок и внешних ссылок, с ретраем ожидания vault-server).
-  // Полностью устраняет стартовый разгон до 400–500 МБ без ручного нажатия «Очистить память».
-  let startupHomeCleanupScheduled = false;
-  const scheduleStartupHomeCleanup = (delayMs = 450) => {
+  // Универсальная стартовая стабилизация ОЗУ (работает для спокойной стартовой вкладки about:home/about:newtab;
+  // внешние HTTP(S) CLI-загрузки не трогает — ими управляет postLoadProgressListener / schedulePostLoadSettle).
+  function scheduleStartupHomeCleanup(delayMs = 50) {
     if (startupHomeCleanupScheduled) return;
     startupHomeCleanupScheduled = true;
-    const isHomeUri = (uri) => uri === "about:home" || uri === "about:newtab" || uri === "about:blank";
+    const isHomeUri = (uri) => {
+      const u = String(uri || "").trim().toLowerCase();
+      return (
+        !u ||
+        u === "about:home" ||
+        u === "about:newtab" ||
+        u === "about:blank" ||
+        u.startsWith("about:home?") ||
+        u.startsWith("about:home#") ||
+        u.startsWith("about:newtab?") ||
+        u.startsWith("about:newtab#")
+      );
+    };
     const MB = 1024 * 1024;
     let loadWaitAttempts = 0;
 
-    const sendStartupPurgeWithRetry = async (maxAttempts = 6, retryDelayMs = 600) => {
+    const sendStartupPurgeWithRetry = async (mode = "startup", maxAttempts = 6, retryDelayMs = 600) => {
       for (let i = 0; i < maxAttempts; i++) {
         try {
           const r = await fetch("http://127.0.0.1:8765/api/engine/purge", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ mode: "startup", exclude_pids: [] }),
+            body: JSON.stringify({ mode, exclude_pids: [] }),
           });
           if (r && r.ok) {
             invalidateRustMemCache();
@@ -6995,13 +7166,61 @@
       } catch {}
     };
 
-    const runStartupFollowupStage = async (w, homeLimitBytes, generalLimitBytes, shedThresholdBytes) => {
+    const hasAnyRestoredHttpTab = (w) => {
+      try {
+        for (const tab of Array.from(w?.gBrowser?.tabs || [])) {
+          const candidates = [
+            tab?.linkedBrowser?.__lcActiveNavTargetUri,
+            tab?.linkedBrowser?.currentURI?.spec,
+            tab?.__lcLastUri,
+          ];
+          for (const raw of candidates) {
+            const spec = String(raw || "").trim();
+            if (/^https?:\/\//i.test(spec) && !isCalmNonNavUri(spec)) {
+              return true;
+            }
+          }
+          if (tab?.hasAttribute?.("pending")) {
+            try {
+              const ssState =
+                typeof SessionStore !== "undefined" ? SessionStore.getTabState?.(tab) : "";
+              if (ssState && /"url"\s*:\s*"https?:\/\//i.test(ssState)) {
+                return true;
+              }
+            } catch {}
+          }
+        }
+        const arg0 = w?.arguments?.[0];
+        let cliUrl = "";
+        if (typeof arg0 === "string") {
+          cliUrl = arg0.trim();
+        } else if (arg0 && typeof arg0.data === "string") {
+          cliUrl = arg0.data.trim();
+        } else if (arg0 && typeof Ci !== "undefined" && Ci.nsISupportsString) {
+          try {
+            const qi = arg0.QueryInterface(Ci.nsISupportsString);
+            if (qi && typeof qi.data === "string") cliUrl = qi.data.trim();
+          } catch {}
+        }
+        if (/^https?:\/\//i.test(cliUrl) && !isCalmNonNavUri(cliUrl)) {
+          return true;
+        }
+      } catch {}
+      return false;
+    };
+
+    const runStartupFollowupStage = async (w, homeLimitBytes, generalLimitBytes) => {
       try {
         if (!w || w.closed || isTabDragActive(w)) return;
         const isLoading = Boolean(w.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument);
         if (isLoading) return;
-        const curUri = w.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec || "";
-        const limitBytes = isHomeUri(curUri) ? homeLimitBytes : generalLimitBytes;
+        if (hasAnyRestoredHttpTab(w)) return;
+        const activeSpec =
+          w.gBrowser?.selectedBrowser?.__lcActiveNavTargetUri ||
+          w.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec ||
+          "";
+        if (activeSpec && !isCalmNonNavUri(activeSpec)) return;
+        const limitBytes = isHomeUri(activeSpec) ? homeLimitBytes : generalLimitBytes;
         const snap = await fetchRustEngineMemorySummary(true);
         const curPriv =
           snap && snap.ok
@@ -7009,9 +7228,9 @@
               ? snap.private_ws_bytes
               : snap.working_set_bytes || 0
             : 0;
-        if (curPriv === 0 || curPriv > limitBytes) {
+        if (curPriv > limitBytes) {
           await softFreezeStartupBgTabs();
-          await sendStartupPurgeWithRetry(3, 500);
+          await sendStartupPurgeWithRetry("post_load", 3, 500);
         }
       } catch {}
     };
@@ -7020,22 +7239,58 @@
       try {
         const w = Services.wm.getMostRecentWindow("navigator:browser");
         if (!w || w.closed || isTabDragActive(w)) return;
+        if (hasAnyRestoredHttpTab(w)) return;
+        const activeSpecEarly =
+          w.gBrowser?.selectedBrowser?.__lcActiveNavTargetUri ||
+          w.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec ||
+          "";
+        if (activeSpecEarly && !isCalmNonNavUri(activeSpecEarly)) return;
         const isLoading = Boolean(w.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument);
-        if (isLoading && loadWaitAttempts < 10) {
+        if (isLoading && loadWaitAttempts < 14) {
           loadWaitAttempts++;
-          w.setTimeout(runStartupHomeCleanup, 500);
+          w.setTimeout(runStartupHomeCleanup, 250);
           return;
         }
+        if (w.closed || isTabDragActive(w)) return;
+        if (hasAnyRestoredHttpTab(w)) return;
+        const activeSpec =
+          w.gBrowser?.selectedBrowser?.__lcActiveNavTargetUri ||
+          w.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec ||
+          "";
+        if (activeSpec && !isCalmNonNavUri(activeSpec)) return;
         await softFreezeStartupBgTabs();
-        await sendStartupPurgeWithRetry(6, 600);
-        // Этап 2 (+2000 мс): доочистка после гидрации about:home / поисковиков / расширений
+        if (w.closed || isTabDragActive(w)) return;
+
+        // После стабилизации окна (~1000 мс) мягко поджимаем память (PulseLru mode: "startup")
+        // ТОЛЬКО если Private WS превышает 56 МБ и отсутствуют восстановленные http(s)-вкладки; без stop-the-world heap-minimize.
+        w.setTimeout(async () => {
+          try {
+            if (w.closed || isTabDragActive(w)) return;
+            if (w.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument) return;
+            if (hasAnyRestoredHttpTab(w)) return;
+            const settleSpec =
+              w.gBrowser?.selectedBrowser?.__lcActiveNavTargetUri ||
+              w.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec ||
+              "";
+            if (settleSpec && !isCalmNonNavUri(settleSpec)) return;
+            const snap = await fetchRustEngineMemorySummary(true);
+            const curPriv =
+              snap && snap.ok
+                ? snap.private_ws_bytes > 0
+                  ? snap.private_ws_bytes
+                  : snap.working_set_bytes || 0
+                : 0;
+            if (curPriv > 56 * MB) {
+              await softFreezeStartupBgTabs();
+              await sendStartupPurgeWithRetry("startup", 4, 500);
+            }
+          } catch {}
+        }, 1000);
+
+        // Единственная страховочная проверка на +6000 мс (mode: "post_load", без heap-minimize)
         w.setTimeout(() => {
-          runStartupFollowupStage(w, 105 * MB, 120 * MB, 210 * MB);
-        }, 2000);
-        // Этап 3 (+5000 мс): страховка от поздней гидрации восстановленной сессии / тяжёлых вкладок
-        w.setTimeout(() => {
-          runStartupFollowupStage(w, 105 * MB, 120 * MB, 230 * MB);
-        }, 5000);
+          runStartupFollowupStage(w, 64 * MB, 145 * MB);
+        }, 6000);
       } catch {}
     };
     const w = Services.wm.getMostRecentWindow("navigator:browser");
@@ -7055,7 +7310,7 @@
         );
       } catch {}
     }
-  };
+  }
 
   // В продакшн-запуске (без явного --rdp-port) закрываем DevToolsServer детерминированно
   // через 100мс после сигнала от лаунчера (`__lcTeardownRdp`) + страховочный fallback 5с.
@@ -7120,7 +7375,7 @@
           tryDestroy(mod?.DevToolsServer);
         } catch {}
       } finally {
-        scheduleStartupHomeCleanup(450);
+        scheduleStartupHomeCleanup(50);
       }
     };
     const scheduleRdpTeardown = (delayMs) => {
@@ -7152,7 +7407,7 @@
     };
     scheduleRdpTeardown(5000);
   } else {
-    scheduleStartupHomeCleanup(450);
+    scheduleStartupHomeCleanup(50);
   }
 
   return "littlechrome_runtime_ok";

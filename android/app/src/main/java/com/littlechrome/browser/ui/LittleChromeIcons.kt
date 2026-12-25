@@ -466,4 +466,124 @@ object LittleChromeIcons {
                 close()
             }
         }.also { _download = it }
+
+    private var _googleLens: ImageVector? = null
+    val GoogleLens: ImageVector
+        get() = _googleLens ?: icon24("GoogleLens") {
+            path(fill = SolidColor(Color.Black)) {
+                // Top-left rounded bracket
+                moveTo(3f, 9.5f)
+                verticalLineTo(6.5f)
+                curveTo(3f, 4.57f, 4.57f, 3f, 6.5f, 3f)
+                horizontalLineTo(9.5f)
+                verticalLineTo(5f)
+                horizontalLineTo(6.5f)
+                curveTo(5.67f, 5f, 5f, 5.67f, 5f, 6.5f)
+                verticalLineTo(9.5f)
+                close()
+                // Top-right rounded bracket
+                moveTo(14.5f, 3f)
+                horizontalLineTo(17.5f)
+                curveTo(19.43f, 3f, 21f, 4.57f, 21f, 6.5f)
+                verticalLineTo(9.5f)
+                horizontalLineTo(19f)
+                verticalLineTo(6.5f)
+                curveTo(19f, 5.67f, 18.33f, 5f, 17.5f, 5f)
+                horizontalLineTo(14.5f)
+                close()
+                // Bottom-left rounded bracket
+                moveTo(3f, 14.5f)
+                horizontalLineTo(5f)
+                verticalLineTo(17.5f)
+                curveTo(5f, 18.33f, 5.67f, 19f, 6.5f, 19f)
+                horizontalLineTo(9.5f)
+                verticalLineTo(21f)
+                horizontalLineTo(6.5f)
+                curveTo(4.57f, 21f, 3f, 19.43f, 3f, 17.5f)
+                close()
+                // Center lens circle
+                moveTo(12f, 8.8f)
+                curveTo(13.77f, 8.8f, 15.2f, 10.23f, 15.2f, 12f)
+                curveTo(15.2f, 13.77f, 13.77f, 15.2f, 12f, 15.2f)
+                curveTo(10.23f, 15.2f, 8.8f, 13.77f, 8.8f, 12f)
+                curveTo(8.8f, 10.23f, 10.23f, 8.8f, 12f, 8.8f)
+                close()
+                // Bottom-right Lens accent dot
+                moveTo(18f, 16f)
+                curveTo(19.1f, 16f, 20f, 16.9f, 20f, 18f)
+                curveTo(20f, 19.1f, 19.1f, 20f, 18f, 20f)
+                curveTo(16.9f, 20f, 16f, 19.1f, 16f, 18f)
+                curveTo(16f, 16.9f, 16.9f, 16f, 18f, 16f)
+                close()
+            }
+        }.also { _googleLens = it }
+
+    private var _photoLibrary: ImageVector? = null
+    val PhotoLibrary: ImageVector
+        get() = _photoLibrary ?: icon24("PhotoLibrary") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(22f, 16f)
+                verticalLineTo(4f)
+                curveTo(22f, 2.9f, 21.1f, 2f, 20f, 2f)
+                horizontalLineTo(8f)
+                curveTo(6.9f, 2f, 6f, 2.9f, 6f, 4f)
+                verticalLineTo(16f)
+                curveTo(6f, 17.1f, 6.9f, 18f, 8f, 18f)
+                horizontalLineTo(20f)
+                curveTo(21.1f, 18f, 22f, 17.1f, 22f, 16f)
+                close()
+                moveTo(11f, 12f)
+                lineTo(13.03f, 14.71f)
+                lineTo(16f, 11f)
+                lineTo(20f, 16f)
+                horizontalLineTo(8f)
+                lineTo(11f, 12f)
+                close()
+                moveTo(2f, 6f)
+                verticalLineTo(20f)
+                curveTo(2f, 21.1f, 2.9f, 22f, 4f, 22f)
+                horizontalLineTo(18f)
+                verticalLineTo(20f)
+                horizontalLineTo(4f)
+                verticalLineTo(6f)
+                horizontalLineTo(2f)
+                close()
+            }
+        }.also { _photoLibrary = it }
+
+    private var _photoCamera: ImageVector? = null
+    val PhotoCamera: ImageVector
+        get() = _photoCamera ?: icon24("PhotoCamera") {
+            path(
+                fill = SolidColor(Color.Black),
+                pathFillType = PathFillType.EvenOdd,
+            ) {
+                moveTo(9f, 2f)
+                lineTo(7.17f, 4f)
+                horizontalLineTo(4f)
+                curveTo(2.9f, 4f, 2f, 4.9f, 2f, 6f)
+                verticalLineTo(18f)
+                curveTo(2f, 19.1f, 2.9f, 20f, 4f, 20f)
+                horizontalLineTo(20f)
+                curveTo(21.1f, 20f, 22f, 19.1f, 22f, 18f)
+                verticalLineTo(6f)
+                curveTo(22f, 4.9f, 21.1f, 4f, 20f, 4f)
+                horizontalLineTo(16.83f)
+                lineTo(15f, 2f)
+                horizontalLineTo(9f)
+                close()
+                moveTo(12f, 17f)
+                curveTo(9.24f, 17f, 7f, 14.76f, 7f, 12f)
+                curveTo(7f, 9.24f, 9.24f, 7f, 12f, 7f)
+                curveTo(14.76f, 7f, 17f, 9.24f, 17f, 12f)
+                curveTo(17f, 14.76f, 14.76f, 17f, 12f, 17f)
+                close()
+                moveTo(12f, 9f)
+                curveTo(10.34f, 9f, 9f, 10.34f, 9f, 12f)
+                curveTo(9f, 13.66f, 10.34f, 15f, 12f, 15f)
+                curveTo(13.66f, 15f, 15f, 13.66f, 15f, 12f)
+                curveTo(15f, 10.34f, 13.66f, 9f, 12f, 9f)
+                close()
+            }
+        }.also { _photoCamera = it }
 }

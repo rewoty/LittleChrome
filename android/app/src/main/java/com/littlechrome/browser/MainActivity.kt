@@ -1,5 +1,6 @@
 package com.littlechrome.browser
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -12,8 +13,11 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -101,6 +105,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -108,6 +113,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.littlechrome.browser.engine.BrowserSettingsState
+import com.littlechrome.browser.engine.LensUploader
 import com.littlechrome.browser.engine.LittleChromeNative
 import com.littlechrome.browser.engine.MemorySnapshot
 import com.littlechrome.browser.engine.PendingLoginPrompt
@@ -117,6 +123,7 @@ import com.littlechrome.browser.engine.TorStatus
 import com.littlechrome.browser.engine.UpdateUiState
 import com.littlechrome.browser.engine.UrlHelper
 import com.littlechrome.browser.ui.HomeScreen
+import com.littlechrome.browser.ui.LensCaptureOverlay
 import com.littlechrome.browser.ui.LittleChromeIcons
 import com.littlechrome.browser.ui.LittleChromeTheme
 import com.littlechrome.browser.ui.SettingsScreen
@@ -125,7 +132,9 @@ import com.littlechrome.browser.ui.VaultScreen
 import com.littlechrome.browser.ui.isColorLight
 import com.littlechrome.browser.ui.parseHexColor
 import com.littlechrome.browser.ui.resolveThemeIsLight
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -134,6 +143,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
+import java.io.File
 
 private enum class ActiveScreen {
     BROWSER,
@@ -156,6 +166,7 @@ class MainActivity : ComponentActivity() {
     private val activeScreenState = mutableStateOf(ActiveScreen.BROWSER)
     private val pendingTorNavState = mutableStateOf<PendingTorNavigation?>(null)
     private val manualTorEnabledState = mutableStateOf(false)
+    private val showLensOverlayState = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -166,6 +177,10 @@ class MainActivity : ComponentActivity() {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    if (showLensOverlayState.value) {
+                        showLensOverlayState.value = false
+                        return
+                    }
                     if (app.tabManager.state.value.isFullscreen) {
                         app.tabManager.exitFullscreen()
                         return
@@ -201,6 +216,146 @@ class MainActivity : ComponentActivity() {
             var lastCleanSummary by remember { mutableStateOf<String?>(null) }
             var autoCleanNextAtMs by remember { mutableLongStateOf(0L) }
             var lastCrashReport by remember { mutableStateOf(app.consumeLastCrashLog()) }
+
+            var showLensOverlay by showLensOverlayState
+            var isUploadingLens by remember { mutableStateOf(false) }
+            var lensRetryBytes by remember { mutableStateOf<ByteArray?>(null) }
+            var lensErrorMessage by remember { mutableStateOf<String?>(null) }
+            var lensUploadJob by remember { mutableStateOf<Job?>(null) }
+            var pendingLensCameraFile by remember { mutableStateOf<File?>(null) }
+
+            fun deletePendingLensCameraFile() {
+                pendingLensCameraFile?.let { file ->
+                    pendingLensCameraFile = null
+                    scope.launch(Dispatchers.IO) { runCatching { file.delete() } }
+                }
+            }
+
+            fun startLensUpload(jpegBytes: ByteArray) {
+                lensUploadJob?.cancel()
+                showLensOverlay = false
+                lensErrorMessage = null
+                lensRetryBytes = jpegBytes
+                isUploadingLens = true
+                val targetTabId = app.tabManager.state.value.activeTabId
+                lensUploadJob = scope.launch {
+                    try {
+                        val runtime = withContext(Dispatchers.Main) { app.getOrCreateGeckoRuntime() }
+                        val result = LensUploader.uploadToGoogleLens(runtime, jpegBytes)
+                        isUploadingLens = false
+                        result.onSuccess { resultUrl ->
+                            lensRetryBytes = null
+                            lensErrorMessage = null
+                            val resolvedTabId = app.tabManager.state.value.tabs
+                                .firstOrNull { it.id == targetTabId }?.id
+                                ?: app.tabManager.state.value.activeTabId
+                            if (resolvedTabId.isNotBlank()) {
+                                app.tabManager.navigateTabToUrl(resolvedTabId, resultUrl)
+                            }
+                        }.onFailure { err ->
+                            lensErrorMessage = err.message ?: "Не удалось выполнить поиск по изображению"
+                        }
+                    } catch (_: CancellationException) {
+                        isUploadingLens = false
+                    } catch (t: Throwable) {
+                        isUploadingLens = false
+                        lensErrorMessage = t.message ?: "Ошибка отправки в Google Объектив"
+                    }
+                }
+            }
+
+            fun handlePickedLensUri(uri: android.net.Uri) {
+                scope.launch {
+                    val bytes = withContext(Dispatchers.IO) {
+                        LensUploader.prepareJpegBytes(this@MainActivity, uri)
+                    }
+                    deletePendingLensCameraFile()
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        startLensUpload(bytes)
+                    } else {
+                        showLensOverlay = false
+                        lensRetryBytes = null
+                        lensErrorMessage = "Не удалось прочитать выбранное изображение"
+                    }
+                }
+            }
+
+            val lensGetContentLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.GetContent(),
+            ) { uri ->
+                if (uri != null) {
+                    handlePickedLensUri(uri)
+                }
+            }
+
+            val lensPickVisualMediaLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.PickVisualMedia(),
+            ) { uri ->
+                if (uri != null) {
+                    handlePickedLensUri(uri)
+                }
+            }
+
+            val lensTakePictureLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.TakePicture(),
+            ) { success ->
+                val tempFile = pendingLensCameraFile
+                if (success && tempFile != null && tempFile.isFile) {
+                    scope.launch {
+                        val bytes = withContext(Dispatchers.IO) {
+                            val raw = runCatching { tempFile.readBytes() }.getOrNull()
+                            runCatching { tempFile.delete() }
+                            raw?.let { LensUploader.downscaleJpegBytes(it) }
+                        }
+                        pendingLensCameraFile = null
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            startLensUpload(bytes)
+                        } else {
+                            showLensOverlay = false
+                            lensRetryBytes = null
+                            lensErrorMessage = "Не удалось обработать фото с камеры"
+                        }
+                    }
+                } else {
+                    deletePendingLensCameraFile()
+                }
+            }
+
+            fun launchLensGalleryPicker() {
+                lensErrorMessage = null
+                try {
+                    if (ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(this@MainActivity)) {
+                        lensPickVisualMediaLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    } else {
+                        lensGetContentLauncher.launch("image/*")
+                    }
+                } catch (_: ActivityNotFoundException) {
+                    runCatching { lensGetContentLauncher.launch("image/*") }
+                } catch (_: Throwable) {
+                    runCatching { lensGetContentLauncher.launch("image/*") }
+                }
+            }
+
+            fun launchLensFallbackCamera() {
+                lensErrorMessage = null
+                runCatching {
+                    val lensDir = File(cacheDir, "lens").apply { mkdirs() }
+                    val tempFile = File(lensDir, "capture_${System.currentTimeMillis()}.jpg")
+                    pendingLensCameraFile?.let { runCatching { it.delete() } }
+                    pendingLensCameraFile = tempFile
+                    val uri = FileProvider.getUriForFile(
+                        this@MainActivity,
+                        "${packageName}.fileprovider",
+                        tempFile,
+                    )
+                    lensTakePictureLauncher.launch(uri)
+                }.onFailure {
+                    deletePendingLensCameraFile()
+                    lensErrorMessage = "Не удалось открыть системную камеру"
+                }
+            }
 
             fun disconnectTor(showNotice: Boolean = false) {
                 manualTorEnabledState.value = false
@@ -342,17 +497,36 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // Activate restored active tab once UI mounts (leaves Home tab lazy, keeps Tor-first flow)
+            LaunchedEffect(Unit) {
+                val curTor = app.torEngine.status.value
+                app.tabManager.activateInitialTabIfNeeded(
+                    isTorConnected = curTor.phase == TorPhase.CONNECTED && curTor.port > 0,
+                    onTorPending = { torTab ->
+                        pendingTorNavState.value = PendingTorNavigation(
+                            tabId = torTab.id,
+                            targetUrl = torTab.url,
+                            queryDisplay = UrlHelper.extractHost(torTab.url).ifEmpty { torTab.url },
+                        )
+                        app.torEngine.ensureStarted()
+                    },
+                )
+            }
+
             // Asynchronous GitHub Releases self-update check (2.5s after launch, Dispatchers.IO, zero startup impact)
             LaunchedEffect(Unit) {
                 delay(2_500L)
                 app.appUpdater.checkForUpdates()
             }
 
-            // Fast post-page-load settle reclaim: reclaims Gecko startup / search-page transient burst
-            // within 1.2s..3.7s after page load finishes (audio-safe when music is playing).
+            // Fast post-page-load settle reclaim & lazy translator trigger:
+            // reclaims Gecko startup / search-page transient burst within 0.35s..1.55s after page load finishes.
             LaunchedEffect(tabsState.pageLoadFinishedSeq) {
                 if (tabsState.pageLoadFinishedSeq == 0L || !app.isGeckoInitialized) return@LaunchedEffect
-                delay(1_200L)
+                app.tabManager.state.value.activeTab?.let { loadedTab ->
+                    app.scheduleLazyTranslatorOnPageLoad(loadedTab.url, loadedTab.title)
+                }
+                delay(350L)
                 val active1 = app.tabManager.state.value.activeTab
                 if (!isCleaningMemory && active1 != null && !active1.isHome && !active1.isLoading && !app.tabManager.isActiveTabPdf()) {
                     val audioPlaying1 = app.memoryMonitor.isAudioActive()
@@ -363,8 +537,8 @@ class MainActivity : ComponentActivity() {
                     }
                     val snap1 = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
                     memorySnapshotFlow.value = snap1
-                    if (snap1.displayMb > 70) {
-                        delay(2_300L)
+                    if (snap1.displayMb > 48) {
+                        delay(1_200L)
                         val active2 = app.tabManager.state.value.activeTab
                         if (!isCleaningMemory && active2 != null && !active2.isHome && !active2.isLoading && !app.tabManager.isActiveTabPdf()) {
                             if (app.memoryMonitor.isAudioActive()) {
@@ -379,7 +553,8 @@ class MainActivity : ComponentActivity() {
             }
 
             // Lifecycle-gated RAM badge poller + stateful Rust AndroidMemoryGovernor tick
-            // Stops completely when app is backgrounded; uses 8s on Home, 6s during audio playback, 3s while browsing.
+            // Stops completely when app is backgrounded; uses 8s on Home, 6s during audio playback,
+            // 1.5s during heavy page loads / > 85 MB spikes, 3s while browsing.
             LaunchedEffect(tabsState.activeTab?.isHome) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     while (isActive) {
@@ -390,49 +565,57 @@ class MainActivity : ComponentActivity() {
                         val onHome = activeTabNow?.isHome != false
                         val isLoadingNow = activeTabNow?.isLoading == true
                         val hasAudibleMedia = app.memoryMonitor.isAudioActive()
-                        if (!isCleaningMemory && app.isGeckoInitialized && !isLoadingNow) {
-                            val activeTabs = curTabs.tabs.count { !it.isHibernated }
-                            val action = LittleChromeNative.governorTick(
-                                pssMb = snap.totalPssMb,
-                                privateDirtyMb = snap.privateDirtyMb,
-                                activeTabs = activeTabs,
-                                hasAudibleMedia = hasAudibleMedia,
-                            )
-                            val isPdfActive = app.tabManager.isActiveTabPdf()
-                            val isCriticalOom = snap.displayMb > 350
-                            if (isPdfActive && !isCriticalOom) {
-                                // Never fire TRIM_MEMORY_COMPLETE while viewing/zooming a PDF —
-                                // it evicts HiDPI PDF.js <canvas> tiles and causes reflow/scroll jumps.
-                                if ((action and LittleChromeNative.GOVERNOR_ACTION_DEEP_CLEAN) != 0) {
-                                    if (activeTabs > 1) {
-                                        app.tabManager.hibernateInactiveTabs()
+                        val isPdfActive = app.tabManager.isActiveTabPdf()
+                        if (!isCleaningMemory && app.isGeckoInitialized) {
+                            if (isLoadingNow) {
+                                // Cap search-query / SPA hydration surges mid-load before RAM climbs
+                                if (snap.displayMb >= 65 && !isPdfActive && !hasAudibleMedia) {
+                                    app.memoryMonitor.softReclaimWhileLoading(app)
+                                }
+                            } else {
+                                val activeTabs = curTabs.tabs.count { !it.isHibernated }
+                                val action = LittleChromeNative.governorTick(
+                                    pssMb = snap.totalPssMb,
+                                    privateDirtyMb = snap.privateDirtyMb,
+                                    activeTabs = activeTabs,
+                                    hasAudibleMedia = hasAudibleMedia,
+                                )
+                                val isCriticalOom = snap.displayMb > 350
+                                if (isPdfActive && !isCriticalOom) {
+                                    // Never fire TRIM_MEMORY_COMPLETE while viewing/zooming a PDF —
+                                    // it evicts HiDPI PDF.js <canvas> tiles and causes reflow/scroll jumps.
+                                    if ((action and LittleChromeNative.GOVERNOR_ACTION_DEEP_CLEAN) != 0) {
+                                        if (activeTabs > 1) {
+                                            app.tabManager.hibernateInactiveTabs()
+                                        }
+                                        withContext(Dispatchers.Default) {
+                                            LittleChromeNative.reclaimNativeHeap()
+                                        }
+                                    } else if ((action and (LittleChromeNative.GOVERNOR_ACTION_HEAP_MINIMIZE or LittleChromeNative.GOVERNOR_ACTION_RECLAIM_HEAP)) != 0) {
+                                        withContext(Dispatchers.Default) {
+                                            LittleChromeNative.reclaimNativeHeap()
+                                        }
                                     }
+                                } else if ((action and LittleChromeNative.GOVERNOR_ACTION_DEEP_CLEAN) != 0) {
+                                    triggerMemoryClean(isAuto = true)
+                                } else if ((action and LittleChromeNative.GOVERNOR_ACTION_HEAP_MINIMIZE) != 0) {
+                                    if (hasAudibleMedia) {
+                                        app.memoryMonitor.softReclaimForMedia(app)
+                                    } else {
+                                        app.memoryMonitor.softHeapMinimize(app)
+                                    }
+                                } else if ((action and LittleChromeNative.GOVERNOR_ACTION_RECLAIM_HEAP) != 0) {
                                     withContext(Dispatchers.Default) {
                                         LittleChromeNative.reclaimNativeHeap()
                                     }
-                                } else if ((action and (LittleChromeNative.GOVERNOR_ACTION_HEAP_MINIMIZE or LittleChromeNative.GOVERNOR_ACTION_RECLAIM_HEAP)) != 0) {
-                                    withContext(Dispatchers.Default) {
-                                        LittleChromeNative.reclaimNativeHeap()
-                                    }
-                                }
-                            } else if ((action and LittleChromeNative.GOVERNOR_ACTION_DEEP_CLEAN) != 0) {
-                                triggerMemoryClean(isAuto = true)
-                            } else if ((action and LittleChromeNative.GOVERNOR_ACTION_HEAP_MINIMIZE) != 0) {
-                                if (hasAudibleMedia) {
-                                    app.memoryMonitor.softReclaimForMedia(app)
-                                } else {
-                                    app.memoryMonitor.softHeapMinimize(app)
-                                }
-                            } else if ((action and LittleChromeNative.GOVERNOR_ACTION_RECLAIM_HEAP) != 0) {
-                                withContext(Dispatchers.Default) {
-                                    LittleChromeNative.reclaimNativeHeap()
                                 }
                             }
                         }
                         val pollIntervalMs = when {
-                            onHome -> 8_000L
+                            onHome -> 10_000L
                             hasAudibleMedia -> 6_000L
-                            else -> 3_000L
+                            isLoadingNow -> 2_500L
+                            else -> 4_000L
                         }
                         delay(pollIntervalMs)
                     }
@@ -533,29 +716,30 @@ class MainActivity : ComponentActivity() {
             }
 
             LittleChromeTheme(themeMode = settings.themeMode) {
-                if (!lastCrashReport.isNullOrBlank()) {
-                    val report = lastCrashReport!!
-                    AlertDialog(
-                        onDismissRequest = { lastCrashReport = null },
-                        title = { Text("Отчёт о предыдущем сбое") },
-                        text = { Text(text = report.take(1200), fontSize = 11.sp) },
-                        confirmButton = {
-                            Button(
-                                onClick = {
-                                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("LittleChrome Crash", report))
-                                    Toast.makeText(this@MainActivity, "Отчёт скопирован", Toast.LENGTH_SHORT).show()
-                                    lastCrashReport = null
-                                }
-                            ) { Text("Копировать") }
-                        },
-                        dismissButton = {
-                            TextButton(onClick = { lastCrashReport = null }) { Text("Закрыть") }
-                        },
-                    )
-                }
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (!lastCrashReport.isNullOrBlank()) {
+                        val report = lastCrashReport!!
+                        AlertDialog(
+                            onDismissRequest = { lastCrashReport = null },
+                            title = { Text("Отчёт о предыдущем сбое") },
+                            text = { Text(text = report.take(1200), fontSize = 11.sp) },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("LittleChrome Crash", report))
+                                        Toast.makeText(this@MainActivity, "Отчёт скопирован", Toast.LENGTH_SHORT).show()
+                                        lastCrashReport = null
+                                    }
+                                ) { Text("Копировать") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { lastCrashReport = null }) { Text("Закрыть") }
+                            },
+                        )
+                    }
 
-                when (activeScreenState.value) {
+                    when (activeScreenState.value) {
                     ActiveScreen.TABS -> {
                         val memorySnapshot by memorySnapshotFlow.collectAsState()
                         TabSwitcherScreen(
@@ -667,6 +851,7 @@ class MainActivity : ComponentActivity() {
                             onSelectPrivateSearch = { engine ->
                                 updateSettingsAndApply { it.copy(privateSearchEngine = engine) }
                             },
+                            onLensClick = { showLensOverlay = true },
                             onClickUpdate = {
                                 scope.launch {
                                     app.appUpdater.downloadAndInstall(this@MainActivity)
@@ -716,8 +901,141 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 }
+
+                    if (showLensOverlay) {
+                        Box(modifier = Modifier.fillMaxSize().zIndex(10f)) {
+                            LensCaptureOverlay(
+                                onImageCaptured = { jpegBytes ->
+                                    startLensUpload(jpegBytes)
+                                },
+                                onPickFromGallery = {
+                                    launchLensGalleryPicker()
+                                },
+                                onFallbackTakePicture = {
+                                    launchLensFallbackCamera()
+                                },
+                                onDismiss = {
+                                    showLensOverlay = false
+                                },
+                            )
+                        }
+                    }
+
+                    if (isUploadingLens) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .zIndex(11f)
+                                .background(Color(0xD90A0B0D))
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = Color(0xFF1F2125),
+                                tonalElevation = 6.dp,
+                                shadowElevation = 10.dp,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(36.dp),
+                                        strokeWidth = 3.dp,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Text(
+                                        text = "Отправка в Google Объектив…",
+                                        color = Color.White,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            lensUploadJob?.cancel()
+                                            lensUploadJob = null
+                                            isUploadingLens = false
+                                        },
+                                    ) {
+                                        Text("Отмена")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (lensErrorMessage != null) {
+                        val errText = lensErrorMessage ?: "Не удалось выполнить поиск"
+                        AlertDialog(
+                            onDismissRequest = { lensErrorMessage = null },
+                            title = { Text("Google Объектив") },
+                            text = { Text(errText) },
+                            confirmButton = {
+                                if (lensRetryBytes != null) {
+                                    Button(
+                                        onClick = {
+                                            val bytes = lensRetryBytes
+                                            lensErrorMessage = null
+                                            if (bytes != null) {
+                                                startLensUpload(bytes)
+                                            }
+                                        }
+                                    ) {
+                                        Text("Повторить")
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = {
+                                            lensErrorMessage = null
+                                            launchLensGalleryPicker()
+                                        }
+                                    ) {
+                                        Text("Выбрать другое фото")
+                                    }
+                                }
+                            },
+                            dismissButton = {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (lensRetryBytes != null) {
+                                        TextButton(
+                                            onClick = {
+                                                lensErrorMessage = null
+                                                launchLensGalleryPicker()
+                                            }
+                                        ) {
+                                            Text("Выбрать другое фото")
+                                        }
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            lensErrorMessage = null
+                                            lensRetryBytes = null
+                                        }
+                                    ) {
+                                        Text("Закрыть")
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        app.tabManager.onAppForegrounded()
+        LittleChromeNative.governorNotifyLifecycle(LittleChromeNative.LIFECYCLE_FOREGROUND_RETURN)
+    }
+
+    override fun onStop() {
+        app.tabManager.onAppBackgrounded()
+        LittleChromeNative.governorNotifyLifecycle(LittleChromeNative.LIFECYCLE_BACKGROUND)
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -780,6 +1098,7 @@ private fun BrowserMainScreen(
     snackbarHostState: SnackbarHostState,
     onNavigate: (String) -> Unit,
     onSelectPrivateSearch: (String) -> Unit,
+    onLensClick: () -> Unit,
     onClickUpdate: () -> Unit,
     onSaveTorBridges: (useCustom: Boolean, raw: String) -> Unit,
     onDisconnectTor: () -> Unit,
@@ -1211,6 +1530,7 @@ private fun BrowserMainScreen(
                         isPrivate = activeTab?.isPrivate == true,
                         onSelectPrivateSearch = onSelectPrivateSearch,
                         onSearchSubmit = onNavigate,
+                        onLensClick = onLensClick,
                         updateState = updateState,
                         onClickUpdate = onClickUpdate,
                     )

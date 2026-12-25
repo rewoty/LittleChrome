@@ -5,6 +5,10 @@
 // ============================================================================
 
 (() => {
+  const proto = window.location && window.location.protocol;
+  if (proto === "about:" || proto === "chrome:" || proto === "moz-extension:") {
+    return;
+  }
   if (window.__geckochromeVaultInjected) return;
   window.__geckochromeVaultInjected = true;
 
@@ -1077,7 +1081,10 @@
   async function handleInputFocus(ev) {
     const el = ev.target;
     if (isOwnOverlayNode(el)) return;
-    if (!el || el.tagName !== "INPUT" || !isVisible(el)) return;
+    if (!el || el.tagName !== "INPUT") return;
+    const t = (el.type || "text").toLowerCase();
+    if (!["password", "text", "email", "tel", "username"].includes(t)) return;
+    if (!isVisible(el)) return;
     const isPw = isPasswordInput(el);
     if (isPw) hasPasswordField = true;
     if (!isPw && !isUsernameInput(el)) return;
@@ -1220,7 +1227,7 @@
       const btn = ev.target && ev.target.closest
         ? ev.target.closest('button, input[type="submit"], [role="button"]')
         : null;
-      if (btn && !isIgnoredCaptureButton(btn)) {
+      if (btn && (hasPasswordField || btn.form || btn.type === "submit") && !isIgnoredCaptureButton(btn)) {
         const form = btn.form || (btn.closest ? btn.closest("form") : null);
         if (form) {
           if (form.querySelector('input[type="password"]')) {

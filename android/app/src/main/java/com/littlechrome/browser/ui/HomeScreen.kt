@@ -26,6 +26,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -43,6 +44,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.littlechrome.browser.R
@@ -61,6 +63,7 @@ fun HomeScreen(
     isPrivate: Boolean,
     onSelectPrivateSearch: (String) -> Unit,
     onSearchSubmit: (String) -> Unit,
+    onLensClick: () -> Unit = {},
     updateState: UpdateUiState = UpdateUiState(),
     onClickUpdate: () -> Unit = {},
     modifier: Modifier = Modifier,
@@ -133,6 +136,8 @@ fun HomeScreen(
 
             Spacer(modifier = Modifier.height(24.dp))
 
+            val showLensIcon = !isPrivate && activeEngine == BrowserSettingsState.SEARCH_GOOGLE
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -140,7 +145,7 @@ fun HomeScreen(
                     .clip(RoundedCornerShape(26.dp))
                     .background(colors.surfaceVariant)
                     .border(1.dp, colors.outline.copy(alpha = 0.6f), RoundedCornerShape(26.dp))
-                    .padding(horizontal = 18.dp),
+                    .padding(start = 18.dp, end = if (showLensIcon) 10.dp else 18.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
@@ -157,6 +162,7 @@ fun HomeScreen(
                             color = colors.onSurfaceVariant,
                             fontSize = 15.sp,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     BasicTextField(
@@ -181,6 +187,20 @@ fun HomeScreen(
                         ),
                         modifier = Modifier.fillMaxWidth(),
                     )
+                }
+                if (showLensIcon) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    IconButton(
+                        onClick = onLensClick,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = LittleChromeIcons.GoogleLens,
+                            contentDescription = "Google Объектив",
+                            tint = colors.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
             }
 

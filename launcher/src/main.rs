@@ -108,13 +108,24 @@ struct JobObjectExtendedLimitInformation {
 }
 
 #[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectCpuRateControlInformation {
+    control_flags: u32,
+    cpu_rate: u32,
+}
+
+#[cfg(target_os = "windows")]
 mod win_job {
     use super::JobObjectBasicAccountingInformation;
     use std::ffi::c_void;
 
     pub const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: u32 = 1;
     pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    pub const JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION: u32 = 15;
     pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    pub const JOB_OBJECT_CPU_RATE_CONTROL_ENABLE: u32 = 0x0000_0001;
+    pub const JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP: u32 = 0x0000_0004;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -134,6 +145,176 @@ mod win_job {
             ret_len: *mut u32,
         ) -> i32;
         pub fn CloseHandle(handle: *mut c_void) -> i32;
+        pub fn GetLastError() -> u32;
+    }
+}
+
+/// Вычисляет стартовый потолок `CpuRate` (в сотых долях процента, 1..=10000) для вложенного Win32 Job Object.
+/// По умолчанию возвращает `10_000` (100% — БЕЗ троттлинга холодного старта, мгновенный нативный запуск!),
+/// а `engine::governor` динамически снижает потолок только в настоящем простое/трее.
+fn compute_initial_startup_cpu_rate(_logical_cpus: u32) -> u32 {
+    10_000
+}
+
+fn is_strict_1pct_cpu_env() -> bool {
+    std::env::var("LITTLECHROME_STRICT_1PCT_CPU")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Именованный вложенный Win32 Job Object (`Local\LittleChromeCpuCap_<launcher_pid>`)
+/// исключительно для аппаратного `JobObjectCpuRateControlInformation` (НИКОГДА не ставит `KILL_ON_JOB_CLOSE`!).
+/// Создаётся ДО запуска `vault-server.exe` и привязывается к `firefox.exe` в `t = 0 мс` без гонки с песочницей Gecko.
+struct WinCpuCapJob {
+    #[cfg(target_os = "windows")]
+    handle: *mut std::ffi::c_void,
+    name: Option<String>,
+    initial_rate: u32,
+}
+
+impl WinCpuCapJob {
+    fn new(logger: Option<&Logger>) -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(4)
+            .max(1);
+        let initial_rate = if is_strict_1pct_cpu_env() {
+            85
+        } else {
+            compute_initial_startup_cpu_rate(cpus)
+        };
+        #[cfg(target_os = "windows")]
+        {
+            let job_name = format!("Local\\LittleChromeCpuCap_{}", std::process::id());
+            let mut wide: Vec<u16> = job_name.encode_utf16().collect();
+            wide.push(0);
+            let handle = unsafe { win_job::CreateJobObjectW(std::ptr::null_mut(), wide.as_ptr()) };
+            if handle.is_null() {
+                let err = unsafe { win_job::GetLastError() };
+                if let Some(l) = logger {
+                    l.log(&format!(
+                        "[предупреждение] Не удалось создать cpu_cap_job ({job_name}), Win32 err={err}"
+                    ));
+                }
+                return Self {
+                    handle: std::ptr::null_mut(),
+                    name: None,
+                    initial_rate,
+                };
+            }
+            let info = JobObjectCpuRateControlInformation {
+                control_flags: win_job::JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
+                    | win_job::JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+                cpu_rate: initial_rate,
+            };
+            let ok = unsafe {
+                win_job::SetInformationJobObject(
+                    handle,
+                    win_job::JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION,
+                    (&info as *const JobObjectCpuRateControlInformation)
+                        as *const std::ffi::c_void,
+                    std::mem::size_of::<JobObjectCpuRateControlInformation>() as u32,
+                ) != 0
+            };
+            if !ok {
+                let err = unsafe { win_job::GetLastError() };
+                unsafe {
+                    win_job::CloseHandle(handle);
+                }
+                if let Some(l) = logger {
+                    l.log(&format!(
+                        "[предупреждение] SetInformationJobObject(CpuRateControl) не поддерживается (err={err}) — продолжаем без CPU cap"
+                    ));
+                }
+                return Self {
+                    handle: std::ptr::null_mut(),
+                    name: None,
+                    initial_rate,
+                };
+            }
+            Self {
+                handle,
+                name: Some(job_name),
+                initial_rate,
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = logger;
+            Self {
+                name: None,
+                initial_rate,
+            }
+        }
+    }
+
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    fn initial_rate(&self) -> u32 {
+        self.initial_rate
+    }
+
+    fn attach_child(&self, child: &Child) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            if self.handle.is_null() {
+                return false;
+            }
+            let h_proc = child.as_raw_handle() as *mut std::ffi::c_void;
+            unsafe { win_job::AssignProcessToJobObject(self.handle, h_proc) != 0 }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = child;
+            false
+        }
+    }
+
+    #[cfg(test)]
+    fn active_processes(&self) -> u32 {
+        #[cfg(target_os = "windows")]
+        {
+            if self.handle.is_null() {
+                return 0;
+            }
+            let mut info = JobObjectBasicAccountingInformation::default();
+            let mut ret_len = 0u32;
+            let ok = unsafe {
+                win_job::QueryInformationJobObject(
+                    self.handle,
+                    win_job::JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                    &mut info,
+                    std::mem::size_of::<JobObjectBasicAccountingInformation>() as u32,
+                    &mut ret_len,
+                ) != 0
+            };
+            if ok {
+                info.active_processes
+            } else {
+                0
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0
+        }
+    }
+}
+
+impl Drop for WinCpuCapJob {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            if !self.handle.is_null() {
+                unsafe {
+                    win_job::CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
     }
 }
 
@@ -206,6 +387,36 @@ impl BrowserJob {
 
     fn is_attached(&self) -> bool {
         self.attached
+    }
+
+    #[cfg(test)]
+    fn vault_active_processes(&self) -> u32 {
+        #[cfg(target_os = "windows")]
+        {
+            if self.vault_handle.is_null() {
+                return 0;
+            }
+            let mut info = JobObjectBasicAccountingInformation::default();
+            let mut ret_len = 0u32;
+            let ok = unsafe {
+                win_job::QueryInformationJobObject(
+                    self.vault_handle,
+                    win_job::JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                    &mut info,
+                    std::mem::size_of::<JobObjectBasicAccountingInformation>() as u32,
+                    &mut ret_len,
+                ) != 0
+            };
+            if ok {
+                info.active_processes
+            } else {
+                0
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0
+        }
     }
 
     fn active_processes(&self) -> u32 {
@@ -602,6 +813,7 @@ fn spawn_vault_server(
     data_dir: &Path,
     bind: &str,
     perf_log: Option<&str>,
+    cpu_cap_job_name: Option<&str>,
     logger: &Logger,
 ) -> Result<Option<Child>, String> {
     if is_port_open(bind) {
@@ -632,6 +844,9 @@ fn spawn_vault_server(
 
     if let Some(pl) = perf_log {
         cmd.arg("--perf-log").arg(pl);
+    }
+    if let Some(job_name) = cpu_cap_job_name {
+        cmd.env("LITTLECHROME_CPU_CAP_JOB", job_name);
     }
 
     #[cfg(target_os = "windows")]
@@ -893,6 +1108,7 @@ const AUTOCONFIG_JS_CONTENT: &str = concat!(
 
 const LITTLECHROME_CFG_CONTENT: &str = concat!(
     "// LittleChrome built-in default preferences (user choices in about:preferences persist)\n",
+    "defaultPref(\"browser.launcherProcess.enabled\", false);\n",
     "defaultPref(\"dom.security.https_only_mode\", true);\n",
     "defaultPref(\"dom.security.https_only_mode.upgrade_local\", false);\n",
     "defaultPref(\"dom.security.https_only_mode_pbm\", false);\n",
@@ -992,6 +1208,40 @@ fn heal_pending_service_updates(runtime_dir: &Path, logger: &Logger) {
     }
 }
 
+const BRAND_PRE_VISIBLE_POLL_MS: u64 = 35;
+const BRAND_POST_VISIBLE_FAST_POLLS: u32 = 8;
+const BRAND_POST_VISIBLE_POLL_MS: u64 = 35;
+const BRAND_SETTLE_CHECK_MS: u64 = 3_000;
+const BRAND_STEADY_CHECK_MS: u64 = 60_000;
+
+fn compute_brand_poll_sleep_ms(
+    visible_seen: bool,
+    started_elapsed: Duration,
+    post_visible_fast_polls: &mut u32,
+    all_branded: bool,
+    did_3s_steady_check: &mut bool,
+) -> u64 {
+    if !visible_seen {
+        if started_elapsed < Duration::from_secs(35) {
+            BRAND_PRE_VISIBLE_POLL_MS
+        } else {
+            500
+        }
+    } else if *post_visible_fast_polls < BRAND_POST_VISIBLE_FAST_POLLS {
+        *post_visible_fast_polls += 1;
+        BRAND_POST_VISIBLE_POLL_MS
+    } else if all_branded {
+        if !*did_3s_steady_check {
+            *did_3s_steady_check = true;
+            BRAND_SETTLE_CHECK_MS
+        } else {
+            BRAND_STEADY_CHECK_MS
+        }
+    } else {
+        500
+    }
+}
+
 fn fatal_exit(logger: Option<&Logger>, msg: &str) -> ! {
     if let Some(l) = logger {
         l.log(&format!("[ошибка] {msg}"));
@@ -1071,7 +1321,9 @@ fn main() {
     };
 
     // Создаём собственный Win32 Job Object лаунчера (отдельные дескрипторы для Gecko и vault-server)
+    // и именованный вложенный `cpu_cap_job` для аппаратного `JobObjectCpuRateControlInformation` (без KILL_ON_JOB_CLOSE).
     let mut browser_job = BrowserJob::new();
+    let cpu_cap_job = WinCpuCapJob::new(Some(&logger));
 
     // 1. Параллельный старт: запускаем vault-server ДО sync_profile(), чтобы SQLite и HTTP
     //    инициализировались одновременно с синхронизацией файлов профиля!
@@ -1082,10 +1334,14 @@ fn main() {
             &data_dir,
             &opts.server_bind,
             opts.perf_log.as_deref(),
+            cpu_cap_job.name(),
             &logger,
         ) {
             Ok(child) => {
                 if let Some(ref vc) = child {
+                    // `vault-server.exe` намеренно НЕ привязывается к `cpu_cap_job`:
+                    // он управляет лимитом ЦП Gecko снаружи через `LITTLECHROME_CPU_CAP_JOB`
+                    // без само-троттлинга, оставаясь только в `BrowserJob::vault_handle`.
                     let _ = browser_job.attach_vault(vc, !opts.keep_server);
                 }
                 vault_child = child;
@@ -1114,8 +1370,12 @@ fn main() {
     // 2.5 Запускаем ОРИГИНАЛЬНЫЙ подписанный `firefox.exe` (встроенный `runtime/firefox.exe` или системный):
     //     НЕ патчим PE-ресурсы exe, чтобы сохранялась цифровая подпись Mozilla Authenticode + `firefox.exe.sig`
     //     для 100% работы Widevine DRM (защищённое аудио и видео)!
-    //     Имя «LittleChrome» в Windows/Диспетчере задач и на панели задач обеспечивается через MuiCache,
-    //     ярлык Меню «Пуск» с AppUserModelID `LittleChrome.Browser` + `win_brand.rs` + `main-window.ico`!
+    //     Имя «LittleChrome» в Windows/Диспетчере задач и на панели задач обеспечивается синхронной очисткой
+    //     устаревших Firefox*.lnk на наш runtime, ярлыком Меню «Пуск» с AppUserModelID `LittleChrome.Browser`,
+    //     MuiCache + `win_brand.rs` + `main-window.ico` ДО запуска `firefox.exe`!
+    win_brand::init_com_for_thread();
+    win_brand::remove_stale_runtime_firefox_shortcuts(&project_root);
+    win_brand::ensure_start_menu_shortcut(&current_exe, &project_root, &ico_path);
     win_brand::sync_all_muicache_names(&project_root, &current_exe, Some(&firefox_bin));
     let bundled_runtime_dir = project_root.join("runtime");
     let is_bundled_runtime = firefox_bin
@@ -1188,7 +1448,17 @@ fn main() {
         }
     };
 
-    // Привязываем дерево процессов Firefox к Win32 Job Object (без жёстких лимитов — только lifecycle)
+    // Привязываем дерево процессов Firefox к именованному `cpu_cap_job` (вложенный Job Object —
+    // 100% дочерних процессов наследуют с t=0 мс!), а затем к `browser_job` для lifecycle-учёта.
+    if cpu_cap_job.attach_child(&ff_child) {
+        logger.log(&format!(
+            "[littlechrome] cpu_cap_job attached ({}), initial_rate={}",
+            cpu_cap_job.name().unwrap_or(""),
+            cpu_cap_job.initial_rate()
+        ));
+    } else if cpu_cap_job.name().is_some() {
+        logger.log("[предупреждение] Не удалось привязать firefox.exe к cpu_cap_job");
+    }
     let job_attached = browser_job.attach_child(&ff_child);
     let close_rdp_after_init = opts.rdp_port.is_none() && job_attached;
 
@@ -1213,7 +1483,7 @@ fn main() {
             &ext_dir_init,
             bootstrap_js_init.as_deref(),
             close_rdp_after_init,
-            Duration::from_secs(20),
+            Duration::from_secs(35),
             move |runtime_status| match runtime_status {
                 Ok(status) => rt_logger.log(&format!(
                     "[littlechrome] Runtime-модуль (ребрендинг + ОЗУ + Memory Saver) активен ({status})"
@@ -1241,6 +1511,7 @@ fn main() {
     let brand_stop = Arc::clone(&brand_signal);
     let brand_ico_path = ico_path.clone();
     let brand_root = project_root.clone();
+    let brand_firefox_bin = firefox_bin.clone();
     let exe_path = current_exe.clone();
     let brand_thread = std::thread::spawn(move || {
         win_brand::init_com_for_thread();
@@ -1264,8 +1535,10 @@ fn main() {
         let (lock, cvar) = &*brand_stop;
         let mut seen = std::collections::HashMap::new();
         let mut trimmed_self = false;
-        let mut fast_polls: u32 = 0;
-        let mut branded_streak: u32 = 0;
+        let mut brand_started_at = Instant::now();
+        let mut post_visible_fast_polls: u32 = 0;
+        let mut did_3s_steady_check = false;
+        let mut muicache_refreshed_1 = false;
         loop {
             {
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1275,8 +1548,10 @@ fn main() {
                 if guard.1 {
                     guard.1 = false;
                     seen.clear();
-                    fast_polls = 0;
-                    branded_streak = 0;
+                    brand_started_at = Instant::now();
+                    post_visible_fast_polls = 0;
+                    did_3s_steady_check = false;
+                    muicache_refreshed_1 = false;
                 }
             }
             // Если пользователь сменил иконку браузера в настройках — мгновенно перечитываем .ico!
@@ -1287,31 +1562,33 @@ fn main() {
                 last_ico_mtime = cur_ico_mtime;
                 icons = win_brand::WindowIconHandles::load(&brand_ico_path);
                 seen.clear();
-                branded_streak = 0;
+                post_visible_fast_polls = 0;
+                did_3s_steady_check = false;
             }
             win_brand::rebrand_browser_windows(icons.as_ref(), identity.as_ref(), &mut seen);
-            let all_branded = win_brand::all_windows_branded(&seen) && fast_polls >= 40;
-            if all_branded {
-                branded_streak = branded_streak.saturating_add(1);
-                if !trimmed_self {
-                    trimmed_self = true;
-                    win_brand::trim_current_process_ws();
-                }
-            } else {
-                branded_streak = 0;
+            let visible_seen = seen.values().any(|&(_, vis)| vis);
+            if visible_seen && !muicache_refreshed_1 {
+                muicache_refreshed_1 = true;
+                win_brand::sync_all_muicache_names(
+                    &brand_root,
+                    &exe_path,
+                    Some(&brand_firefox_bin),
+                );
             }
-            let sleep_ms = if all_branded {
-                if branded_streak >= 2 {
-                    20_000
-                } else {
-                    5_000
-                }
-            } else if fast_polls < 150 {
-                fast_polls += 1;
-                25
-            } else {
-                500
-            };
+            let all_branded = visible_seen
+                && win_brand::all_windows_branded(&seen)
+                && post_visible_fast_polls >= BRAND_POST_VISIBLE_FAST_POLLS;
+            if all_branded && !trimmed_self {
+                trimmed_self = true;
+                win_brand::trim_current_process_ws();
+            }
+            let sleep_ms = compute_brand_poll_sleep_ms(
+                visible_seen,
+                brand_started_at.elapsed(),
+                &mut post_visible_fast_polls,
+                all_branded,
+                &mut did_3s_steady_check,
+            );
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let (guard, _) = cvar
                 .wait_timeout_while(guard, Duration::from_millis(sleep_ms), |st| !st.0 && !st.1)
@@ -1357,7 +1634,7 @@ fn main() {
                     &extension_dir,
                     bootstrap_js.as_deref(),
                     close_rdp_after_init,
-                    Duration::from_secs(20),
+                    Duration::from_secs(35),
                     move |runtime_status| match runtime_status {
                         Ok(status) => rt_logger.log(&format!(
                             "[littlechrome] Runtime-модуль переподключён после обновления ({status})"
@@ -1437,6 +1714,31 @@ mod tests {
     }
 
     #[test]
+    fn test_cpu_cap_job_startup_rate_and_creation() {
+        assert_eq!(compute_initial_startup_cpu_rate(12), 10_000);
+        assert_eq!(compute_initial_startup_cpu_rate(16), 10_000);
+        assert_eq!(compute_initial_startup_cpu_rate(8), 10_000);
+        assert_eq!(compute_initial_startup_cpu_rate(4), 10_000);
+        assert_eq!(compute_initial_startup_cpu_rate(24), 10_000);
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                std::mem::size_of::<JobObjectCpuRateControlInformation>(),
+                8
+            );
+            let cpu_job = WinCpuCapJob::new(None);
+            assert!(
+                cpu_job.name().is_some(),
+                "Named Local\\LittleChromeCpuCap_<pid> job must initialize cleanly on Windows"
+            );
+            assert!(cpu_job
+                .name()
+                .unwrap()
+                .starts_with("Local\\LittleChromeCpuCap_"));
+        }
+    }
+
+    #[test]
     fn test_mozilla_cityhash64_v103_install_hashes() {
         let base_hash = cityhash_v103::mozilla_install_hash_utf16le(
             r"C:\Program Files\LittleChrome\runtime",
@@ -1492,6 +1794,7 @@ mod tests {
             "Gecko AutoConfig .cfg must begin with a comment line"
         );
         let cfg_text = std::str::from_utf8(&cfg_bytes).unwrap();
+        assert!(cfg_text.contains("defaultPref(\"browser.launcherProcess.enabled\", false);"));
         assert!(cfg_text.contains("defaultPref(\"dom.security.https_only_mode\", true);"));
         assert!(cfg_text.contains("defaultPref(\"dom.security.https_only_mode.upgrade_local\", false);"));
         assert!(cfg_text.contains("defaultPref(\"signon.rememberSignons\", false);"));
@@ -1519,7 +1822,7 @@ mod tests {
 
     #[test]
     fn test_normalize_cli_target_to_url() {
-        assert_eq!(APP_VERSION, "1.1.8");
+        assert_eq!(APP_VERSION, "1.1.9");
         assert_eq!(
             normalize_cli_target_to_url("https://example.com/a?b=1#top"),
             "https://example.com/a?b=1#top"
@@ -1541,5 +1844,145 @@ mod tests {
             normalize_cli_target_to_url(r"\\fileserver\share\my doc [1].html"),
             "file://fileserver/share/my%20doc%20%5B1%5D.html"
         );
+    }
+
+    #[test]
+    fn test_brand_poll_sleep_cadence() {
+        let mut fast_polls = 0u32;
+        let mut did_3s = false;
+
+        // 35 ms until first visible window (and 500 ms fallback after 35 s)
+        assert_eq!(
+            compute_brand_poll_sleep_ms(
+                false,
+                Duration::from_millis(100),
+                &mut fast_polls,
+                false,
+                &mut did_3s
+            ),
+            35
+        );
+        assert_eq!(
+            compute_brand_poll_sleep_ms(
+                false,
+                Duration::from_secs(36),
+                &mut fast_polls,
+                false,
+                &mut did_3s
+            ),
+            500
+        );
+
+        // 8 x 35 ms post-visible fast polls
+        for _ in 0..8 {
+            assert_eq!(
+                compute_brand_poll_sleep_ms(
+                    true,
+                    Duration::from_secs(1),
+                    &mut fast_polls,
+                    false,
+                    &mut did_3s
+                ),
+                35
+            );
+        }
+        assert_eq!(fast_polls, 8);
+
+        // 3000 ms once after all_branded becomes true, then 60_000 ms steady check
+        assert_eq!(
+            compute_brand_poll_sleep_ms(
+                true,
+                Duration::from_secs(2),
+                &mut fast_polls,
+                true,
+                &mut did_3s
+            ),
+            3_000
+        );
+        assert!(did_3s);
+        assert_eq!(
+            compute_brand_poll_sleep_ms(
+                true,
+                Duration::from_secs(5),
+                &mut fast_polls,
+                true,
+                &mut did_3s
+            ),
+            60_000
+        );
+        assert_eq!(
+            compute_brand_poll_sleep_ms(
+                true,
+                Duration::from_secs(65),
+                &mut fast_polls,
+                true,
+                &mut did_3s
+            ),
+            60_000
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_cpu_cap_job_attaches_only_browser_and_keeps_vault_in_browser_job() {
+        let mut browser_job = BrowserJob::new();
+        let cpu_cap_job = WinCpuCapJob::new(None);
+        assert!(cpu_cap_job.name().is_some());
+
+        let spawn_blocker = || {
+            let mut cmd = Command::new("sort.exe");
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            spawn_with_optional_breakaway(&mut cmd, CREATE_NO_WINDOW).unwrap()
+        };
+
+        let mut mock_vault = spawn_blocker();
+        let mut mock_browser = spawn_blocker();
+
+        assert!(
+            browser_job.attach_vault(&mock_vault, true),
+            "vault process must attach to BrowserJob::vault_handle"
+        );
+        assert!(
+            cpu_cap_job.attach_child(&mock_browser),
+            "browser process must attach to cpu_cap_job"
+        );
+        assert!(
+            browser_job.attach_child(&mock_browser),
+            "browser process must also attach to BrowserJob::handle"
+        );
+
+        assert_eq!(
+            browser_job.active_processes(),
+            1,
+            "BrowserJob::handle must track only the browser tree, not vault-server"
+        );
+        assert_eq!(
+            browser_job.vault_active_processes(),
+            1,
+            "BrowserJob::vault_handle must track vault-server independently"
+        );
+        assert_eq!(
+            cpu_cap_job.active_processes(),
+            1,
+            "WinCpuCapJob must attach ONLY the browser process tree, never vault-server"
+        );
+
+        let _ = mock_vault.kill();
+        let _ = mock_vault.wait();
+        assert_eq!(
+            browser_job.active_processes(),
+            1,
+            "terminating vault process must leave browser process untouched"
+        );
+        assert_eq!(
+            cpu_cap_job.active_processes(),
+            1,
+            "terminating vault process must leave browser process in cpu_cap_job untouched"
+        );
+
+        let _ = mock_browser.kill();
+        let _ = mock_browser.wait();
     }
 }

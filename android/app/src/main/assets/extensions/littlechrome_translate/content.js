@@ -99,10 +99,40 @@
     return { cyr, lat, cjk, total };
   }
 
+  function sampleBodyTextNoReflow(maxChars = 3000) {
+    const body = document.body;
+    if (!body) return "";
+    const parts = [];
+    let len = 0;
+    const stack = [body];
+    while (stack.length > 0 && len < maxChars) {
+      const cur = stack.pop();
+      if (!cur) continue;
+      if (cur.nodeType === 3) {
+        const val = cur.nodeValue;
+        if (val && val.trim()) {
+          parts.push(val);
+          len += val.length + 1;
+        }
+        continue;
+      }
+      if (cur.nodeType === 1) {
+        if (SKIP_TAGS.has(cur.tagName)) continue;
+        const children = cur.childNodes;
+        if (children && children.length) {
+          for (let i = children.length - 1; i >= 0; i--) {
+            stack.push(children[i]);
+          }
+        }
+      }
+    }
+    return parts.join(" ").slice(0, maxChars);
+  }
+
   function checkNeedsTranslation(targetLang) {
     const docLang = (document.documentElement.lang || "").toLowerCase().split("-")[0];
     if (docLang && docLang === targetLang) return { need: false, enoughText: true };
-    const sample = (document.body?.innerText || document.body?.textContent || "").slice(0, 3000);
+    const sample = sampleBodyTextNoReflow(3000);
     const { cyr, lat, cjk, total } = analyzeScript(sample);
     if (total < 24) return { need: false, enoughText: false };
     if (targetLang === "ru" || targetLang === "uk") {
@@ -479,19 +509,21 @@
     }
   });
 
-  browser.runtime.sendMessage({ type: "lc_get_translate_config" }).then(async (cfg) => {
-    if (!cfg || !cfg.autoTranslate) return;
-    const lang = cfg.targetLang || "ru";
-    const status = await runTranslate(lang, false);
-    if (status === "retry_later") {
-      setTimeout(async () => {
-        if (!isTranslated) {
-          const st2 = await runTranslate(lang, false);
-          if (st2 === "retry_later") {
-            setTimeout(() => { if (!isTranslated) runTranslate(lang, false); }, 1600);
+  if (!isAutoTranslateExcludedHost()) {
+    browser.runtime.sendMessage({ type: "lc_get_translate_config" }).then(async (cfg) => {
+      if (!cfg || !cfg.autoTranslate) return;
+      const lang = cfg.targetLang || "ru";
+      const status = await runTranslate(lang, false);
+      if (status === "retry_later") {
+        setTimeout(async () => {
+          if (!isTranslated) {
+            const st2 = await runTranslate(lang, false);
+            if (st2 === "retry_later") {
+              setTimeout(() => { if (!isTranslated) runTranslate(lang, false); }, 1600);
+            }
           }
-        }
-      }, 1200);
-    }
-  }).catch(() => {});
+        }, 1200);
+      }
+    }).catch(() => {});
+  }
 })();

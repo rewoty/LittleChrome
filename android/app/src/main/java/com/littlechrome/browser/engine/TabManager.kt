@@ -46,6 +46,7 @@ data class BrowserTab(
     val isPdfHint: Boolean = false,
     val blockedTrackers: Int = 0,
     val savedState: GeckoSession.SessionState? = null,
+    val pendingSerializedState: String? = null,
 ) {
     val isHome: Boolean
         get() = UrlHelper.isHomeUrl(url)
@@ -68,6 +69,8 @@ class TabManager(
     private val runtimeProvider: () -> GeckoRuntime,
     private val isRuntimeInitialized: () -> Boolean = { true },
     private val settings: BrowserSettings,
+    private val tabStateStore: TabStateStore? = null,
+    private val isAudioActive: () -> Boolean = { false },
 ) {
     private val sessions = LinkedHashMap<String, GeckoSession>()
     private val scrollYByTab = HashMap<String, Int>()
@@ -76,7 +79,126 @@ class TabManager(
     val state: StateFlow<TabsUiState> = _state.asStateFlow()
 
     init {
-        openNewTab(url = UrlHelper.HOME_URL, switchTo = true)
+        restoreInitialTabs()
+    }
+
+    private fun restoreInitialTabs() {
+        val snapshot = tabStateStore?.load()
+        if (snapshot == null || snapshot.tabs.isEmpty()) {
+            val homeTab = BrowserTab(
+                url = UrlHelper.HOME_URL,
+                title = UrlHelper.displayTitleFor(UrlHelper.HOME_URL, null),
+            )
+            scrollYByTab[homeTab.id] = 0
+            _state.value = TabsUiState(
+                tabs = listOf(homeTab),
+                activeTabId = homeTab.id,
+                activeSession = null,
+            )
+            return
+        }
+
+        val resolvedActiveId = snapshot.tabs.firstOrNull { it.id == snapshot.activeTabId }?.id
+            ?: snapshot.tabs.last().id
+        val restoredTabs = snapshot.tabs.map { entry ->
+            val isHome = UrlHelper.isHomeUrl(entry.url)
+            val isActive = entry.id == resolvedActiveId
+            BrowserTab(
+                id = entry.id,
+                title = entry.title,
+                url = entry.url,
+                isPrivate = false,
+                isTorTab = entry.isTorTab,
+                isDesktopMode = entry.isDesktopMode,
+                isLoading = false,
+                progress = 0,
+                canGoBack = false,
+                canGoForward = false,
+                isSecure = entry.url.startsWith("https://", ignoreCase = true),
+                isHibernated = !isActive && !isHome,
+                isSoftFrozen = false,
+                isAlwaysActive = entry.isAlwaysActive,
+                isPdfHint = entry.isPdfHint,
+                pendingSerializedState = entry.sessionState,
+            )
+        }
+        scrollYByTab[resolvedActiveId] = 0
+        _state.value = TabsUiState(
+            tabs = restoredTabs,
+            activeTabId = resolvedActiveId,
+            activeSession = null,
+        )
+    }
+
+    /**
+     * Called from MainActivity once UI mounts: leaves GeckoRuntime uninitialized when the restored
+     * active tab is Home (~35-50 MB startup) and otherwise opens/restores ONLY the active tab,
+     * routing Tor tabs through the Tor-first connection flow.
+     */
+    fun activateInitialTabIfNeeded(
+        isTorConnected: Boolean = false,
+        onTorPending: ((BrowserTab) -> Unit)? = null,
+    ) {
+        val current = _state.value
+        val active = current.activeTab ?: return
+        if (active.isHome || active.isHibernated) return
+
+        val existing = sessions[active.id]
+        if (existing != null && existing.isOpen) {
+            if (current.activeSession !== existing) {
+                _state.value = current.copy(activeSession = existing)
+                updateSessionActiveFlags(active.id)
+            }
+            return
+        }
+
+        if (active.isTorTab && !isTorConnected) {
+            onTorPending?.invoke(active)
+            return
+        }
+
+        val session = ensureSession(active)
+        val restoredState = restoreTabSessionOrLoad(active, session)
+        _state.value = _state.value.copy(
+            tabs = _state.value.tabs.map { t ->
+                if (t.id == active.id) {
+                    t.copy(
+                        isHibernated = false,
+                        isSoftFrozen = false,
+                        pendingSerializedState = null,
+                        savedState = restoredState ?: t.savedState,
+                    )
+                } else {
+                    t
+                }
+            },
+            activeSession = session,
+            isAtTop = (scrollYByTab[active.id] ?: 0) <= 2,
+        )
+        updateSessionActiveFlags(active.id)
+    }
+
+    private fun restoreTabSessionOrLoad(
+        tab: BrowserTab,
+        session: GeckoSession,
+    ): GeckoSession.SessionState? {
+        val existingSaved = tab.savedState
+        if (existingSaved != null) {
+            session.restoreState(existingSaved)
+            return existingSaved
+        }
+        val serialized = tab.pendingSerializedState
+        if (!serialized.isNullOrBlank()) {
+            val parsed = runCatching {
+                GeckoSession.SessionState.fromString(serialized)
+            }.getOrNull()
+            if (parsed != null) {
+                session.restoreState(parsed)
+                return parsed
+            }
+        }
+        session.loadUri(tab.url)
+        return null
     }
 
     fun openNewTab(
@@ -119,6 +241,7 @@ class TabManager(
         } else {
             _state.value = _state.value.copy(tabs = updatedTabs)
         }
+        scheduleSave()
         return tab.id
     }
 
@@ -131,6 +254,8 @@ class TabManager(
             softFreezeOrHibernateExcept(tabId, currentTabs, hard = false)
         }
 
+        var restoredState: GeckoSession.SessionState? = target.savedState
+        var consumedPending = false
         val session = if (target.isHome || deferLoad) {
             if (deferLoad) {
                 sessions.remove(tabId)?.let { runCatching { it.close() } }
@@ -142,11 +267,8 @@ class TabManager(
                 existing
             } else {
                 val created = ensureSession(target)
-                if (target.savedState != null) {
-                    created.restoreState(target.savedState)
-                } else {
-                    created.loadUri(target.url)
-                }
+                restoredState = restoreTabSessionOrLoad(target, created)
+                consumedPending = true
                 created
             }
         }
@@ -155,7 +277,12 @@ class TabManager(
         _state.value = _state.value.copy(
             tabs = _state.value.tabs.map { t ->
                 when {
-                    t.id == tabId -> t.copy(isHibernated = false, isSoftFrozen = false)
+                    t.id == tabId -> t.copy(
+                        isHibernated = false,
+                        isSoftFrozen = false,
+                        savedState = restoredState ?: t.savedState,
+                        pendingSerializedState = if (consumedPending) null else t.pendingSerializedState,
+                    )
                     else -> markIfHibernated(t)
                 }
             },
@@ -166,6 +293,7 @@ class TabManager(
             pendingPrompt = null,
         )
         updateSessionActiveFlags(tabId)
+        scheduleSave()
     }
 
     fun closeTab(tabId: String) {
@@ -196,6 +324,8 @@ class TabManager(
         _state.value = _state.value.copy(tabs = remaining)
         if (wasActive) {
             selectTab(remaining.last().id)
+        } else {
+            scheduleSave()
         }
     }
 
@@ -210,12 +340,22 @@ class TabManager(
         }
         sessions.clear()
         scrollYByTab.clear()
-        _state.value = TabsUiState()
-        openNewTab(url = UrlHelper.HOME_URL, switchTo = true)
+        val homeTab = BrowserTab(
+            url = UrlHelper.HOME_URL,
+            title = UrlHelper.displayTitleFor(UrlHelper.HOME_URL, null),
+        )
+        scrollYByTab[homeTab.id] = 0
+        _state.value = TabsUiState(
+            tabs = listOf(homeTab),
+            activeTabId = homeTab.id,
+            activeSession = null,
+        )
+        tabStateStore?.clear()
     }
 
     fun setTabTorMode(tabId: String, isTor: Boolean) {
         updateTab(tabId) { it.copy(isTorTab = isTor) }
+        scheduleSave()
     }
 
     fun clearAllTorFlags() {
@@ -224,6 +364,7 @@ class TabManager(
         _state.value = current.copy(
             tabs = current.tabs.map { if (it.isTorTab) it.copy(isTorTab = false) else it }
         )
+        scheduleSave()
     }
 
     fun isActiveTabTor(): Boolean = _state.value.activeTab?.isTorTab == true
@@ -250,9 +391,11 @@ class TabManager(
                         isHibernated = false,
                         isPdfHint = false,
                         savedState = null,
+                        pendingSerializedState = null,
                     )
                 }
             }
+            scheduleSave()
             return
         }
 
@@ -274,6 +417,8 @@ class TabManager(
                     isPdfHint = false,
                     isLoading = true,
                     progress = 10,
+                    savedState = null,
+                    pendingSerializedState = null,
                 )
             } else {
                 tab
@@ -287,6 +432,7 @@ class TabManager(
         )
         session.setActive(isActive)
         session.loadUri(targetUrl)
+        scheduleSave()
     }
 
     fun navigateActiveTab(input: String) {
@@ -322,6 +468,7 @@ class TabManager(
                 isHibernated = false,
                 isPdfHint = false,
                 savedState = null,
+                pendingSerializedState = null,
             )
         }
         _state.value = _state.value.copy(
@@ -330,6 +477,7 @@ class TabManager(
             isAtTop = true,
             pendingPrompt = null,
         )
+        scheduleSave()
     }
 
     fun exitFullscreen() {
@@ -381,6 +529,7 @@ class TabManager(
         val active = _state.value.activeTab ?: return
         val nextDesktop = !active.isDesktopMode
         updateTab(active.id) { it.copy(isDesktopMode = nextDesktop) }
+        scheduleSave()
         val session = sessions[active.id] ?: return
         session.settings.userAgentMode = if (nextDesktop) {
             GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
@@ -442,19 +591,27 @@ class TabManager(
                 isSoftFrozen = if (next) false else tab.isSoftFrozen,
             )
         }
+        scheduleSave()
     }
 
     fun hibernateTab(tabId: String): Boolean {
         if (tabId == _state.value.activeTabId) return false
         val tab = _state.value.tabs.firstOrNull { it.id == tabId } ?: return false
         if (isProtectedFromSleep(tab)) return false
-        val session = sessions[tabId] ?: return false
-        // Мягкая заморозка БЕЗ перезагрузки страницы и потери несохранённых данных
+        val session = sessions.remove(tabId) ?: return false
         runCatching {
             session.setActive(false)
-            session.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
+            session.close()
         }
-        updateTab(tabId) { it.copy(isSoftFrozen = !it.isHome, isLoading = false, progress = 0) }
+        updateTab(tabId) {
+            it.copy(
+                isHibernated = !it.isHome,
+                isSoftFrozen = false,
+                isLoading = false,
+                progress = 0,
+            )
+        }
+        scheduleSave()
         return true
     }
 
@@ -462,6 +619,46 @@ class TabManager(
         if (!isRuntimeInitialized()) return 0
         val activeId = _state.value.activeTabId
         return softFreezeOrHibernateExcept(activeId, _state.value.tabs, hard = true)
+    }
+
+    fun onAppBackgrounded() {
+        if (isRuntimeInitialized()) {
+            val activeId = _state.value.activeTabId
+            softFreezeOrHibernateExcept(activeId, _state.value.tabs, hard = true)
+            val activeTab = _state.value.activeTab
+            val activeSession = _state.value.activeSession ?: sessions[activeId]
+            if (activeSession != null &&
+                activeSession.isOpen &&
+                activeTab != null &&
+                !activeTab.isHome &&
+                !isAudioActive() &&
+                !isProtectedFromSleep(activeTab)
+            ) {
+                runCatching {
+                    activeSession.setActive(false)
+                    activeSession.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
+                }
+            }
+        }
+        tabStateStore?.flushNow(_state.value.tabs, _state.value.activeTabId)
+    }
+
+    fun onAppForegrounded() {
+        if (!isRuntimeInitialized()) return
+        val activeId = _state.value.activeTabId
+        val activeTab = _state.value.activeTab
+        val activeSession = _state.value.activeSession ?: sessions[activeId]
+        if (activeSession != null &&
+            activeSession.isOpen &&
+            activeTab != null &&
+            !activeTab.isHome
+        ) {
+            runCatching {
+                activeSession.setActive(true)
+                activeSession.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+            }
+        }
+        updateSessionActiveFlags(activeId)
     }
 
     fun dismissPrompt() {
@@ -488,13 +685,12 @@ class TabManager(
 
     private fun softFreezeOrHibernateExcept(keepTabId: String, tabs: List<BrowserTab>, hard: Boolean): Int {
         var count = 0
-        // Держим до 2 последних фоновых вкладок в мягкой заморозке (живой DOM + формы + лёгкое TCP/WS без перезагрузки!),
-        // а при переполнении или явной глубокой очистке выгружаем старые (кроме «Всегда активных»).
-        val maxSoftFrozen = if (hard) 1 else 2
         var keptSoft = 0
         for (tab in tabs.asReversed()) {
             if (tab.id == keepTabId || tab.isHome) continue
-            if (isProtectedFromSleep(tab)) continue
+            val protectedTab = isProtectedFromSleep(tab)
+            if (protectedTab) continue
+            val maxSoftFrozen = if (hard || !protectedTab) 0 else 1
             val s = sessions[tab.id] ?: continue
             if (keptSoft < maxSoftFrozen && s.isOpen) {
                 runCatching {
@@ -518,6 +714,7 @@ class TabManager(
                     if (t.id == keepTabId) t else markIfHibernated(t)
                 }
             )
+            scheduleSave()
         }
         return count
     }
@@ -555,7 +752,7 @@ class TabManager(
         val sessionSettings = GeckoSessionSettings.Builder()
             .usePrivateMode(tab.isPrivate)
             .useTrackingProtection(settings.current.trackerBlockerEnabled)
-            .suspendMediaWhenInactive(false)
+            .suspendMediaWhenInactive(!isProtectedFromSleep(tab))
             .userAgentMode(
                 if (tab.isDesktopMode) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
                 else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
@@ -595,6 +792,9 @@ class TabManager(
                         title = UrlHelper.displayTitleFor(url, it.title),
                         isPdfHint = if (it.url == url) it.isPdfHint else false,
                     )
+                }
+                if (prevUrl != url) {
+                    scheduleSave()
                 }
             }
 
@@ -649,7 +849,7 @@ class TabManager(
                     GeckoSessionSettings.Builder()
                         .usePrivateMode(childPrivate)
                         .useTrackingProtection(settings.current.trackerBlockerEnabled)
-                        .suspendMediaWhenInactive(false)
+                        .suspendMediaWhenInactive(!isProtectedFromSleep(newTab))
                         .build()
                 )
                 dismissPendingPromptInternal()
@@ -664,6 +864,8 @@ class TabManager(
                     isAtTop = true,
                     pendingPrompt = null,
                 )
+                updateSessionActiveFlags(newTab.id)
+                scheduleSave()
                 return GeckoResult.fromValue(newSession)
             }
         }
@@ -709,7 +911,13 @@ class TabManager(
             ) {
                 // Never cache private tab session state
                 if (!isPrivateTab) {
-                    updateTab(tabId) { it.copy(savedState = sessionState) }
+                    updateTab(tabId) {
+                        it.copy(
+                            savedState = sessionState,
+                            pendingSerializedState = null,
+                        )
+                    }
+                    scheduleSave()
                 }
             }
         }
@@ -718,6 +926,7 @@ class TabManager(
             override fun onTitleChange(session: GeckoSession, title: String?) {
                 if (!title.isNullOrBlank()) {
                     updateTab(tabId) { it.copy(title = title.trim()) }
+                    scheduleSave()
                 }
             }
 
@@ -730,11 +939,13 @@ class TabManager(
             override fun onCrash(session: GeckoSession) {
                 sessions.remove(tabId)
                 updateTab(tabId) { it.copy(isHibernated = true, isLoading = false) }
+                scheduleSave()
             }
 
             override fun onKill(session: GeckoSession) {
                 sessions.remove(tabId)
                 updateTab(tabId) { it.copy(isHibernated = true, isLoading = false) }
+                scheduleSave()
             }
         }
 
@@ -883,5 +1094,9 @@ class TabManager(
         val current = _state.value
         val nextTabs = current.tabs.map { if (it.id == tabId) transform(it) else it }
         _state.value = current.copy(tabs = nextTabs)
+    }
+
+    private fun scheduleSave() {
+        tabStateStore?.saveAsync(_state.value.tabs, _state.value.activeTabId)
     }
 }

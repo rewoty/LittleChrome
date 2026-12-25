@@ -1,8 +1,8 @@
 // LittleChrome Full-Page Fast Translator — Background Worker (Android GeckoView)
 // 4-lane parallel POST batched Google Translate (`clients5.google.com/translate_a/t`)
-// with automatic half-split retry & bounded 5,000-entry LRU cache (zero 80MB WASM RAM).
+// with automatic half-split retry & lightweight 500-entry JS fallback LRU (Rust holds 5,000).
 
-const MAX_CACHE = 5000;
+const MAX_CACHE = 500;
 const cache = new Map();
 const NATIVE_PLAN_TIMEOUT_MS = 250;
 

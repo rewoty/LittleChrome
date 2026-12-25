@@ -164,4 +164,19 @@ class UrlHelperTest {
         assertEquals("2 мин", BrowserSettingsState.formatIntervalRu(120))
         assertEquals("1 ч", BrowserSettingsState.formatIntervalRu(3600))
     }
+
+    @Test
+    fun homeUrlHostAndTitleHelpersBehaveConsistently() {
+        assertTrue(UrlHelper.isHomeUrl(null))
+        assertTrue(UrlHelper.isHomeUrl(""))
+        assertTrue(UrlHelper.isHomeUrl(UrlHelper.HOME_URL))
+        assertTrue(UrlHelper.isHomeUrl("about:blank"))
+        assertFalse(UrlHelper.isHomeUrl("https://lens.google.com/search?p=abc"))
+
+        assertEquals("lens.google.com", UrlHelper.extractHost("https://lens.google.com/search?p=abc"))
+        assertEquals("example.org", UrlHelper.extractHost("https://www.example.org/test"))
+        assertEquals("Новая вкладка", UrlHelper.displayTitleFor(UrlHelper.HOME_URL, "Ignored"))
+        assertEquals("Example", UrlHelper.displayTitleFor("https://example.org", "  Example  "))
+        assertEquals("example.org", UrlHelper.displayTitleFor("https://www.example.org", null))
+    }
 }

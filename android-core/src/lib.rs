@@ -38,7 +38,7 @@ pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_n
     _class: JClass,
 ) -> jstring {
     let ver = format!(
-        "littlechrome-rust-core/1.1.8 (rules={})",
+        "littlechrome-rust-core/1.1.9 (rules={})",
         filter::blocked_domain_count()
     );
     new_jstring(&mut env, &ver)
@@ -200,6 +200,18 @@ pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_n
         Err(_) => ACTION_NONE,
     };
     action as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeGovernorNotifyLifecycle(
+    _env: JNIEnv,
+    _class: JClass,
+    event: jint,
+) {
+    let gov = ANDROID_GOVERNOR.get_or_init(|| Mutex::new(AndroidMemoryGovernor::new()));
+    if let Ok(mut guard) = gov.lock() {
+        guard.notify_lifecycle(event as i32);
+    }
 }
 
 #[no_mangle]

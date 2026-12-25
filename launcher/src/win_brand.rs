@@ -697,6 +697,239 @@ pub fn sync_all_muicache_names(project_root: &Path, current_exe: &Path, firefox_
 }
 
 #[cfg(target_os = "windows")]
+fn read_shortcut_target_path(lnk_path: &Path) -> Option<std::path::PathBuf> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct IShellLinkWReadVtbl {
+        query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_path: unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut c_void, u32) -> i32,
+    }
+
+    #[repr(C)]
+    struct IPersistFileReadVtbl {
+        query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_class_id: *const c_void,
+        is_dirty: *const c_void,
+        load: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32,
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            p_unk_outer: *mut c_void,
+            dw_cls_context: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    const CLSCTX_INPROC_SERVER: u32 = 1;
+    const STGM_READ: u32 = 0;
+    const SLGP_RAWPATH: u32 = 4;
+    const CLSID_SHELL_LINK: Guid = Guid {
+        data1: 0x0002_1401,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    const IID_SHELL_LINK_W: Guid = Guid {
+        data1: 0x0002_14F9,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    const IID_PERSIST_FILE: Guid = Guid {
+        data1: 0x0000_010B,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+
+    let mut w_lnk: Vec<u16> = lnk_path.to_string_lossy().encode_utf16().collect();
+    w_lnk.push(0);
+
+    unsafe {
+        let mut raw_sl: *mut c_void = std::ptr::null_mut();
+        if CoCreateInstance(
+            &CLSID_SHELL_LINK,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_SHELL_LINK_W,
+            &mut raw_sl,
+        ) < 0
+            || raw_sl.is_null()
+        {
+            return None;
+        }
+        let sl_vtbl = *(raw_sl as *const *const IShellLinkWReadVtbl);
+        let mut raw_pf: *mut c_void = std::ptr::null_mut();
+        let mut result: Option<std::path::PathBuf> = None;
+        if ((*sl_vtbl).query_interface)(raw_sl, &IID_PERSIST_FILE, &mut raw_pf) >= 0 && !raw_pf.is_null()
+        {
+            let pf_vtbl = *(raw_pf as *const *const IPersistFileReadVtbl);
+            if ((*pf_vtbl).load)(raw_pf, w_lnk.as_ptr(), STGM_READ) >= 0 {
+                let mut buf = [0u16; 1024];
+                let mut got = false;
+                if ((*sl_vtbl).get_path)(
+                    raw_sl,
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                    std::ptr::null_mut(),
+                    SLGP_RAWPATH,
+                ) >= 0
+                {
+                    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    if len > 0 {
+                        result = Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+                        got = true;
+                    }
+                }
+                if !got {
+                    buf.fill(0);
+                    if ((*sl_vtbl).get_path)(
+                        raw_sl,
+                        buf.as_mut_ptr(),
+                        buf.len() as i32,
+                        std::ptr::null_mut(),
+                        0,
+                    ) >= 0
+                    {
+                        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                        if len > 0 {
+                            result =
+                                Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+                        }
+                    }
+                }
+            }
+            let _ = ((*pf_vtbl).release)(raw_pf);
+        }
+        let _ = ((*sl_vtbl).release)(raw_sl);
+        result
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn normalize_win_path_for_prefix(p: &Path, append_sep: bool) -> String {
+    let raw = p.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut s = stripped.replace('/', "\\").to_ascii_lowercase();
+    while s.ends_with('\\') {
+        s.pop();
+    }
+    if append_sep && !s.is_empty() {
+        s.push('\\');
+    }
+    s
+}
+
+/// Удаляет устаревшие ярлыки `Firefox*.lnk` в каталоге `programs_dir` (корень + прямые подпапки),
+/// ТОЛЬКО если их `TargetPath` указывает внутрь `project_root\runtime\`.
+/// Никогда не затрагивает сторонний системный Firefox вне `project_root`!
+#[cfg(target_os = "windows")]
+pub(crate) fn remove_stale_runtime_firefox_shortcuts_in(
+    programs_dir: &Path,
+    project_root: &Path,
+) -> usize {
+    if !programs_dir.is_dir() {
+        return 0;
+    }
+    init_com_for_thread();
+    let runtime_dir = project_root.join("runtime");
+    let mut runtime_prefixes = vec![normalize_win_path_for_prefix(&runtime_dir, true)];
+    if let Ok(canon) = std::fs::canonicalize(&runtime_dir) {
+        let cp = normalize_win_path_for_prefix(&canon, true);
+        if !runtime_prefixes.contains(&cp) {
+            runtime_prefixes.push(cp);
+        }
+    }
+
+    let mut scan_dirs = vec![programs_dir.to_path_buf()];
+    if let Ok(rd) = std::fs::read_dir(programs_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                scan_dirs.push(p);
+            }
+        }
+    }
+
+    let mut removed = 0usize;
+    for dir in scan_dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_lnk = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map_or(false, |e| e.eq_ignore_ascii_case("lnk"));
+            if !is_lnk {
+                continue;
+            }
+            let name_lc = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !name_lc.contains("firefox") {
+                continue;
+            }
+            let Some(target) = read_shortcut_target_path(&path) else {
+                continue;
+            };
+            let target_raw = normalize_win_path_for_prefix(&target, false);
+            let target_canon = std::fs::canonicalize(&target)
+                .ok()
+                .map(|c| normalize_win_path_for_prefix(&c, false));
+            let points_into_runtime = runtime_prefixes.iter().any(|pref| {
+                target_raw.starts_with(pref)
+                    || target_canon
+                        .as_ref()
+                        .map_or(false, |tc| tc.starts_with(pref))
+            });
+            if points_into_runtime && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Сканирует `%APPDATA%\Microsoft\Windows\Start Menu\Programs` (корень и прямые подпапки) и удаляет
+/// устаревшие ярлыки `Firefox*.lnk`, указывающие на `project_root\runtime\*` (перебивающие `MuiCache`
+/// в Диспетчере задач Windows 11). Никогда не трогает ярлыки стороннего Firefox!
+#[cfg(target_os = "windows")]
+pub fn remove_stale_runtime_firefox_shortcuts(project_root: &Path) {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let programs_dir = std::path::PathBuf::from(appdata)
+            .join(r"Microsoft\Windows\Start Menu\Programs");
+        let _ = remove_stale_runtime_firefox_shortcuts_in(&programs_dir, project_root);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn remove_stale_runtime_firefox_shortcuts(_project_root: &Path) {}
+
+#[cfg(target_os = "windows")]
 pub fn ensure_start_menu_shortcut(target_exe: &Path, working_dir: &Path, ico_path: &Path) {
     if let Ok(appdata) = std::env::var("APPDATA") {
         let lnk = std::path::PathBuf::from(appdata)
@@ -895,7 +1128,9 @@ pub fn register_windows_default_browser(
     };
     set_reg_sz(uninst, Some("UninstallString"), &uninst_cmd)?;
 
-    // 4. Ярлык в Меню «Пуск» с AppUserModelID = LittleChrome.Browser + MuiCache
+    // 4. Очистка устаревших Firefox*.lnk на наш runtime + ярлык в Меню «Пуск» с AUMID = LittleChrome.Browser + MuiCache
+    init_com_for_thread();
+    remove_stale_runtime_firefox_shortcuts(install_dir);
     ensure_start_menu_shortcut(exe_path, install_dir, ico_path);
     sync_all_muicache_names(install_dir, exe_path, None);
 
@@ -1183,12 +1418,14 @@ pub fn patch_exe_brand_resources(_exe_path: &Path, _ico_path: &Path) -> Result<(
     Ok(())
 }
 
+pub const BRANDED_VISIBLE_TARGET_HITS: u8 = 3;
+
 pub fn all_windows_branded(seen: &std::collections::HashMap<usize, (u8, bool)>) -> bool {
     let mut has_visible = false;
     for &(hits, is_visible) in seen.values() {
         if is_visible {
             has_visible = true;
-            if hits < 4 {
+            if hits < BRANDED_VISIBLE_TARGET_HITS {
                 return false;
             }
         } else if hits < 1 {
@@ -1245,6 +1482,7 @@ pub fn rebrand_browser_windows(
         }
 
         let is_visible = IsWindowVisible(hwnd) != 0;
+        let mut title_drifted = false;
         if is_visible {
             let len = GetWindowTextLengthW(hwnd);
             if len > 0 && len <= 2048 {
@@ -1253,6 +1491,7 @@ pub fn rebrand_browser_windows(
                 if copied > 0 {
                     let title = String::from_utf16_lossy(&buf[..copied as usize]);
                     if let Some(new_title) = rewrite_window_title(&title) {
+                        title_drifted = true;
                         let mut wide: Vec<u16> = new_title.encode_utf16().collect();
                         wide.push(0);
                         SetWindowTextW(hwnd, wide.as_ptr());
@@ -1262,19 +1501,21 @@ pub fn rebrand_browser_windows(
         }
 
         // Применяем иконку и AppUserModelID/RelaunchCommand даже до первого кадра показа окна,
-        // а затем ПРОВЕРЯЕМ на каждом проходе, не перезаписал ли Firefox AUMID обратно на "Firefox Developer Edition"!
+        // а после достижения BRANDED_VISIBLE_TARGET_HITS пропускаем лишние COM/иконочные вызовы,
+        // пока заголовок окна не сбился обратно на сторонний брендинг.
         if lparam != 0 {
             let ctx = &mut *(lparam as *mut EnumCtx);
             let key = hwnd as usize;
             let entry = ctx.seen.entry(key).or_insert((0, is_visible));
             entry.1 = is_visible;
-            let target_hits: u8 = if is_visible { 4 } else { 1 };
-            let aumid_drifted = is_visible
-                && ctx
-                    .identity
-                    .map_or(false, |id| !window_has_expected_app_id(hwnd, &id.app_id));
-            if entry.0 < target_hits || aumid_drifted {
-                if entry.0 < target_hits {
+            let target_hits: u8 = if is_visible {
+                BRANDED_VISIBLE_TARGET_HITS
+            } else {
+                1
+            };
+            let needs_initial_brand = entry.0 < target_hits;
+            if needs_initial_brand || title_drifted {
+                if needs_initial_brand {
                     entry.0 += 1;
                 }
                 if !ctx.small_icon.is_null() {
@@ -1284,7 +1525,9 @@ pub fn rebrand_browser_windows(
                     SendNotifyMessageW(hwnd, WM_SETICON, ICON_BIG, ctx.big_icon as LPARAM);
                 }
                 if let Some(id) = ctx.identity {
-                    apply_window_taskbar_identity(hwnd, id);
+                    if needs_initial_brand || !window_has_expected_app_id(hwnd, &id.app_id) {
+                        apply_window_taskbar_identity(hwnd, id);
+                    }
                 }
             }
         }
@@ -2002,12 +2245,12 @@ mod tests {
         seen.insert(1usize, (1u8, false));
         assert!(!all_windows_branded(&seen));
 
-        // Visible window with < 4 hits: still false
-        seen.insert(2usize, (3u8, true));
+        // Visible window with < BRANDED_VISIBLE_TARGET_HITS hits: still false
+        seen.insert(2usize, (BRANDED_VISIBLE_TARGET_HITS - 1, true));
         assert!(!all_windows_branded(&seen));
 
-        // Visible window hits 4 while hidden window stays capped at 1 -> true!
-        seen.insert(2usize, (4u8, true));
+        // Visible window hits BRANDED_VISIBLE_TARGET_HITS while hidden window stays capped at 1 -> true!
+        seen.insert(2usize, (BRANDED_VISIBLE_TARGET_HITS, true));
         assert!(all_windows_branded(&seen));
 
         // Second hidden window unbranded -> false
@@ -2050,5 +2293,63 @@ mod tests {
             assert_eq!(std::mem::size_of::<win_detach::ProcessEntry32W>(), 568);
         }
         assert!(win_detach::parent_process_name().is_some());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_remove_stale_runtime_firefox_shortcuts_safety() {
+        init_com_for_thread();
+        let base = std::env::temp_dir().join(format!(
+            "lc_stale_lnk_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let project_root = base.join("LittleChrome");
+        let runtime_dir = project_root.join("runtime");
+        let external_dir = base.join("ExternalFirefox");
+        let programs_dir = base.join("Programs");
+        let sub_dir = programs_dir.join("Mozilla");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let rt_ff = runtime_dir.join("firefox.exe");
+        let rt_priv = runtime_dir.join("private_browsing.exe");
+        let ext_ff = external_dir.join("firefox.exe");
+        let dummy_ico = project_root.join("icon.ico");
+        std::fs::write(&rt_ff, b"rt").unwrap();
+        std::fs::write(&rt_priv, b"priv").unwrap();
+        std::fs::write(&ext_ff, b"ext").unwrap();
+        std::fs::write(&dummy_ico, b"").unwrap();
+
+        let stale_top = programs_dir.join("Firefox Developer Edition.lnk");
+        let stale_sub = sub_dir.join("Приватный просмотр Firefox Developer Edition.lnk");
+        let external_lnk = programs_dir.join("Firefox.lnk");
+        let lc_lnk = programs_dir.join("LittleChrome.lnk");
+
+        create_branded_shortcut(&stale_top, &rt_ff, &runtime_dir, &dummy_ico, "FF.Dev", "FF")
+            .unwrap();
+        create_branded_shortcut(&stale_sub, &rt_priv, &runtime_dir, &dummy_ico, "FF.Priv", "FF")
+            .unwrap();
+        create_branded_shortcut(&external_lnk, &ext_ff, &external_dir, &dummy_ico, "FF.Ext", "FF")
+            .unwrap();
+        create_branded_shortcut(
+            &lc_lnk,
+            &rt_ff,
+            &project_root,
+            &dummy_ico,
+            "LittleChrome.Browser",
+            "LittleChrome",
+        )
+        .unwrap();
+
+        let removed = remove_stale_runtime_firefox_shortcuts_in(&programs_dir, &project_root);
+        assert_eq!(removed, 2, "Must remove exactly the 2 Firefox*.lnk targeting project_root\\runtime");
+        assert!(!stale_top.exists(), "Top-level stale runtime Firefox*.lnk must be removed");
+        assert!(!stale_sub.exists(), "Subfolder stale runtime Firefox*.lnk must be removed");
+        assert!(external_lnk.exists(), "External standalone Firefox.lnk must NEVER be removed");
+        assert!(lc_lnk.exists(), "LittleChrome.lnk must NEVER be removed");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -472,22 +472,24 @@
   });
 
   // Читаем конфиг напрямую из browser.storage.local без пробуждения background-скрипта на каждой странице
-  browser.storage.local.get("translateConfig").then(async (res) => {
-    const cfg = (res && res.translateConfig) || { autoTranslate: false, targetLang: "ru" };
-    const auto = typeof cfg.autoTranslate === "boolean" ? cfg.autoTranslate : false;
-    const lang = cfg.targetLang || "ru";
-    if (!auto || isAutoTranslateExcludedHost(location.hostname)) return;
-    const status = await runTranslate(lang, false);
-    // Если SPA ещё не успела отрендерить контент при document_idle — проверяем ещё раз после гидрации
-    if (status === "retry_later") {
-      setTimeout(async () => {
-        if (!isTranslated) {
-          const st2 = await runTranslate(lang, false);
-          if (st2 === "retry_later") {
-            setTimeout(() => { if (!isTranslated) runTranslate(lang, false); }, 1600);
+  if (!isAutoTranslateExcludedHost(location.hostname)) {
+    browser.storage.local.get("translateConfig").then(async (res) => {
+      const cfg = (res && res.translateConfig) || { autoTranslate: false, targetLang: "ru" };
+      const auto = typeof cfg.autoTranslate === "boolean" ? cfg.autoTranslate : false;
+      const lang = cfg.targetLang || "ru";
+      if (!auto) return;
+      const status = await runTranslate(lang, false);
+      // Если SPA ещё не успела отрендерить контент при document_idle — проверяем ещё раз после гидрации
+      if (status === "retry_later") {
+        setTimeout(async () => {
+          if (!isTranslated) {
+            const st2 = await runTranslate(lang, false);
+            if (st2 === "retry_later") {
+              setTimeout(() => { if (!isTranslated) runTranslate(lang, false); }, 1600);
+            }
           }
-        }
-      }, 1200);
-    }
-  }).catch(() => {});
+        }, 1200);
+      }
+    }).catch(() => {});
+  }
 })();

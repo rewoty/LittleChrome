@@ -9,11 +9,14 @@ import android.util.Log
 import com.littlechrome.browser.engine.AppUpdater
 import com.littlechrome.browser.engine.BrowserSettings
 import com.littlechrome.browser.engine.BrowserSettingsState
+import com.littlechrome.browser.engine.LensUploader
 import com.littlechrome.browser.engine.LittleChromeNative
 import com.littlechrome.browser.engine.MemoryMonitor
 import com.littlechrome.browser.engine.TabManager
+import com.littlechrome.browser.engine.TabStateStore
 import com.littlechrome.browser.engine.TorEngine
 import com.littlechrome.browser.engine.TorPhase
+import com.littlechrome.browser.engine.UrlHelper
 import com.littlechrome.browser.vault.VaultManager
 import org.json.JSONObject
 import org.mozilla.geckoview.ContentBlocking
@@ -46,6 +49,9 @@ class LittleChromeApp : Application() {
     lateinit var tabManager: TabManager
         private set
 
+    lateinit var tabStateStore: TabStateStore
+        private set
+
     private val runtimeLock = Any()
 
     @Volatile
@@ -61,6 +67,15 @@ class LittleChromeApp : Application() {
 
     @Volatile
     private var translatePort: WebExtension.Port? = null
+
+    @Volatile
+    private var translatorInstallRequested: Boolean = false
+
+    @Volatile
+    private var lazyTranslatorScheduled: Boolean = false
+
+    @Volatile
+    private var pendingTranslateLang: String? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val translateExecutor = Executors.newSingleThreadExecutor { runnable ->
@@ -102,13 +117,19 @@ class LittleChromeApp : Application() {
             },
         )
 
+        tabStateStore = TabStateStore(this)
         tabManager = TabManager(
             runtimeProvider = ::getOrCreateGeckoRuntime,
             isRuntimeInitialized = { isGeckoInitialized },
             settings = settings,
+            tabStateStore = tabStateStore,
+            isAudioActive = { memoryMonitor.isAudioActive() },
         )
 
-        // Compact native allocator shortly after cold start to keep Home tab RAM minimal.
+        // Clean up any stale Lens temp captures & compact native allocator after cold start.
+        translateExecutor.execute {
+            LensUploader.cleanupStaleTempFiles(cacheDir)
+        }
         mainHandler.postDelayed(
             {
                 translateExecutor.execute {
@@ -127,13 +148,14 @@ class LittleChromeApp : Application() {
             val geckoConfigFile = memoryMonitor.ensureGeckoConfigFile(currentSettings)
 
             val cbSettings = ContentBlocking.Settings.Builder()
-                .antiTracking(ContentBlocking.AntiTracking.DEFAULT)
-                .safeBrowsing(ContentBlocking.SafeBrowsing.DEFAULT)
+                // Rust filter.rs already blocks trackers in TabManager with 0 MB overhead;
+                // disabling Gecko's duplicate Shavar/SafeBrowsing URL-classifier tables saves 35-55 MB RAM!
+                .antiTracking(ContentBlocking.AntiTracking.NONE)
+                .safeBrowsing(ContentBlocking.SafeBrowsing.NONE)
                 .cookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS)
                 // RAM-only partitioned cookies in Incognito (zero disk trace, keeps VK/video players working!)
                 .cookieBehaviorPrivateMode(ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS)
-                .enhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.DEFAULT)
-                .enhancedTrackingProtectionCategory(ContentBlocking.EtpCategory.STANDARD)
+                .enhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.NONE)
                 .strictSocialTrackingProtection(false)
                 .build()
 
@@ -165,9 +187,60 @@ class LittleChromeApp : Application() {
             memoryMonitor.applyNetworkAndPrivacyRuntime(currentSettings, runtime)
 
             _geckoRuntime = runtime
-            installFastTranslatorExtension(runtime)
             return runtime
         }
+    }
+
+    fun scheduleLazyTranslatorOnPageLoad(tabUrl: String, tabTitle: String) {
+        if (!mainProcess || translatorInstallRequested || lazyTranslatorScheduled) return
+        if (!settings.current.autoTranslateEnabled) return
+        if (UrlHelper.isHomeUrl(tabUrl)) return
+        val runtime = _geckoRuntime ?: return
+
+        val host = UrlHelper.extractHost(tabUrl).lowercase()
+        if (isAutoTranslateExcludedHost(host)) return
+
+        val targetLang = settings.current.translateTargetLang.lowercase()
+        if ((targetLang == "ru" || targetLang == "uk" || targetLang == "be") &&
+            isPredominantlyCyrillic(tabTitle)
+        ) {
+            return
+        }
+
+        lazyTranslatorScheduled = true
+        mainHandler.postDelayed(
+            {
+                if (_geckoRuntime === runtime &&
+                    settings.current.autoTranslateEnabled &&
+                    !translatorInstallRequested
+                ) {
+                    installFastTranslatorExtension(runtime)
+                }
+            },
+            4_000L,
+        )
+    }
+
+    private fun isAutoTranslateExcludedHost(host: String): Boolean {
+        if (host.isEmpty()) return false
+        return AUTO_TRANSLATE_EXCLUDED_HOSTS.any { excluded ->
+            host == excluded || host.endsWith(".$excluded")
+        }
+    }
+
+    private fun isPredominantlyCyrillic(text: String): Boolean {
+        var cyr = 0
+        var letters = 0
+        for (ch in text) {
+            when {
+                ch in '\u0400'..'\u04FF' -> {
+                    cyr++
+                    letters++
+                }
+                ch.isLetter() -> letters++
+            }
+        }
+        return letters >= 12 && cyr * 2 >= letters
     }
 
     private fun resolveGeckoColorScheme(themeMode: String): Int = when (themeMode) {
@@ -200,7 +273,13 @@ class LittleChromeApp : Application() {
     }
 
     fun pushTranslatorConfig(autoTranslate: Boolean, targetLang: String) {
-        val port = translatePort ?: return
+        val port = translatePort
+        if (port == null) {
+            if (autoTranslate) {
+                _geckoRuntime?.let { installFastTranslatorExtension(it) }
+            }
+            return
+        }
         runCatching {
             port.postMessage(
                 JSONObject().apply {
@@ -213,7 +292,12 @@ class LittleChromeApp : Application() {
     }
 
     fun triggerTranslatePage(targetLang: String = settings.current.translateTargetLang) {
-        val port = translatePort ?: return
+        val port = translatePort
+        if (port == null) {
+            pendingTranslateLang = targetLang
+            _geckoRuntime?.let { installFastTranslatorExtension(it) }
+            return
+        }
         runCatching {
             port.postMessage(
                 JSONObject().apply {
@@ -256,6 +340,8 @@ class LittleChromeApp : Application() {
     }
 
     private fun installFastTranslatorExtension(runtime: GeckoRuntime) {
+        if (translatorInstallRequested) return
+        translatorInstallRequested = true
         runCatching {
             runtime.webExtensionController
                 .ensureBuiltIn(
@@ -330,12 +416,18 @@ class LittleChromeApp : Application() {
                                         settings.current.autoTranslateEnabled,
                                         settings.current.translateTargetLang,
                                     )
+                                    val queuedLang = pendingTranslateLang
+                                    if (queuedLang != null) {
+                                        pendingTranslateLang = null
+                                        triggerTranslatePage(queuedLang)
+                                    }
                                 }
                             },
                             "littlechrome_translate",
                         )
                     },
                     { err ->
+                        translatorInstallRequested = false
                         Log.w("LittleChrome", "Translator extension load skipped: $err")
                     },
                 )
@@ -383,12 +475,31 @@ class LittleChromeApp : Application() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (!mainProcess) return
+        if (!mainProcess) {
+            // Also purge Scudo/bionic native pages inside GeckoView child processes (:tab0)
+            // where the majority of browser RAM resides!
+            if (level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+            ) {
+                runCatching { LittleChromeNative.reclaimNativeHeap() }
+            }
+            return
+        }
+        if (level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            if (::tabManager.isInitialized) {
+                tabManager.onAppBackgrounded()
+            }
+            LittleChromeNative.governorNotifyLifecycle(LittleChromeNative.LIFECYCLE_BACKGROUND)
+            translateExecutor.execute {
+                LittleChromeNative.reclaimNativeHeap()
+            }
+            return
+        }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && ::tabManager.isInitialized) {
             tabManager.hibernateInactiveTabs()
         }
-        if (level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
             level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
         ) {
             translateExecutor.execute {
@@ -402,5 +513,17 @@ class LittleChromeApp : Application() {
             torEngine.stop()
         }
         super.onTerminate()
+    }
+
+    companion object {
+        private val AUTO_TRANSLATE_EXCLUDED_HOSTS = listOf(
+            "spotify.com",
+            "music.youtube.com",
+            "soundcloud.com",
+            "music.apple.com",
+            "deezer.com",
+            "tidal.com",
+            "music.yandex.ru",
+        )
     }
 }

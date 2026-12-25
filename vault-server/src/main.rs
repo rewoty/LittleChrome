@@ -207,6 +207,7 @@ pub fn build_router_full(
         )
         .route("/api/system/cursor", get(routes::cursor_pos))
         .route("/api/engine/memory", get(routes::engine_memory))
+        .route("/api/engine/status", get(routes::engine_status))
         .route("/api/engine/purge", post(routes::engine_purge))
         .route("/api/engine/context", post(routes::engine_context))
         .route(
@@ -326,7 +327,7 @@ fn spawn_test_perf_logger(governor: engine::MemoryGovernor, path: PathBuf) {
     };
     let _ = writeln!(
         file,
-        "ts_ms,elapsed_ms,total_priv_ws_mb,trimmable_mb,protected_mb,parent_mb,tab_mb,gpu_mb,utility_mb,gmp_mb,total_cpu_pct,parent_cpu_pct,tab_cpu_pct,gpu_cpu_pct,proc_count,parent_faults_s,tab_faults_s"
+        "ts_ms,elapsed_ms,total_priv_ws_mb,trimmable_mb,protected_mb,parent_mb,tab_mb,gpu_mb,utility_mb,gmp_mb,total_cpu_pct,parent_cpu_pct,tab_cpu_pct,gpu_cpu_pct,proc_count,parent_faults_s,tab_faults_s,cpu_cap_pct"
     );
     let _ = file.flush();
 
@@ -353,6 +354,7 @@ fn spawn_test_perf_logger(governor: engine::MemoryGovernor, path: PathBuf) {
 
             let sample = tokio::task::spawn_blocking(move || {
                 let snap = gov.scan_memory();
+                let status = gov.status();
                 let procs = snap.processes.as_deref().unwrap_or(&[]);
                 let mut cpus: Vec<(u32, Option<u64>)> = Vec::with_capacity(procs.len());
                 for p in procs {
@@ -362,11 +364,11 @@ fn spawn_test_perf_logger(governor: engine::MemoryGovernor, path: PathBuf) {
                     let ct = None;
                     cpus.push((p.pid, ct));
                 }
-                (snap, cpus)
+                (snap, status, cpus)
             })
             .await;
 
-            let Ok((snap, cpus)) = sample else {
+            let Ok((snap, status, cpus)) = sample else {
                 continue;
             };
             let procs = snap.processes.as_deref().unwrap_or(&[]);
@@ -414,7 +416,7 @@ fn spawn_test_perf_logger(governor: engine::MemoryGovernor, path: PathBuf) {
                     }
                     engine::ProcessRole::Utility => {
                         utility_b += b;
-                        if p.sub_role.as_deref().map(|s| s.contains("audio")).unwrap_or(false) {
+                        if engine::is_audio_or_media_utility(p.sub_role.as_deref()) {
                             protected_b += b;
                         } else {
                             trimmable_b += b;
@@ -474,7 +476,7 @@ fn spawn_test_perf_logger(governor: engine::MemoryGovernor, path: PathBuf) {
 
             let _ = writeln!(
                 file,
-                "{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{:.1},{:.1}",
+                "{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{:.1},{:.1},{:.2}",
                 ts_ms,
                 elapsed_ms,
                 to_mb(snap.private_ws_bytes),
@@ -492,6 +494,7 @@ fn spawn_test_perf_logger(governor: engine::MemoryGovernor, path: PathBuf) {
                 snap.process_count,
                 parent_faults as f64 / dt_secs,
                 tab_faults as f64 / dt_secs,
+                if status.cpu_cap_active { status.cpu_cap_rate_pct } else { 0.0 },
             );
             let _ = file.flush();
         }
@@ -526,6 +529,31 @@ fn main() {
         .build()
         .expect("Не удалось инициализировать Tokio runtime");
     runtime.block_on(async_main());
+}
+
+async fn wait_governor_tick_or_wake(
+    governor: &engine::MemoryGovernor,
+    governor_wake: &Notify,
+    wait: std::time::Duration,
+) {
+    let tick_deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= tick_deadline {
+            break;
+        }
+        let remaining = tick_deadline.saturating_duration_since(now);
+        let step = if governor.is_cpu_throttled_foreground() {
+            let _ = governor.lift_cpu_cap_if_active_input();
+            remaining.min(std::time::Duration::from_millis(50))
+        } else {
+            remaining.min(std::time::Duration::from_millis(250))
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(step) => {}
+            _ = governor_wake.notified() => break,
+        }
+    }
 }
 
 async fn async_main() {
@@ -587,31 +615,31 @@ async fn async_main() {
     println!("[vault-server] LittleChrome Менеджер паролей запущен: http://{addr}");
     println!("[vault-server] База данных: {}", cfg.db_path.display());
 
-    // Однократный мягкий самосброс после инициализации SQLite/роутера (t=0 и t=+500мс);
-    // дальнейший редкий контроль (> 8 МБ раз в 120с) выполняет MemoryGovernor без трэшинга.
+    // Однократный мягкий самосброс после инициализации SQLite/роутера (t=0);
+    // дальнейший редкий контроль (> 12 МБ раз в 300с) выполняет MemoryGovernor без само-рефолтов.
     trim_db.shrink_memory();
     let _ = engine::trim_current_process_working_set();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let _ = tokio::task::spawn_blocking(move || {
-            trim_db.shrink_memory();
-            let _ = engine::trim_current_process_working_set();
-        })
-        .await;
-    });
 
     // Адаптивный фоновый Rust-губернатор памяти Gecko (`littlechrome-engine`):
-    // в покое тикает каждые 3с, при > 125 МБ каждые 500 мс, при разворачивании из трея — каждые 250 мс
-    // с мгновенным пробуждением по Notify (удерживает активные медиа-вкладки в компактных рамках даже после трея).
+    // в покое тикает по recommended_tick_interval(), при разворачивании из трея / смене вкладки
+    // мгновенно пробуждается по Notify, а при активном CPU-ограничении на переднем плане
+    // опрашивает GetLastInputInfo() каждые 50 мс для снятия лимита без лишних полных сканов tick().
     tokio::spawn(async move {
+        let mut last_logged_cpu_cap_pct: f64 = -1.0;
         loop {
             let wait = governor.recommended_tick_interval();
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = governor_wake.notified() => {}
-            }
+            wait_governor_tick_or_wake(&governor, &governor_wake, wait).await;
             let gov = governor.clone();
             if let Ok(report) = tokio::task::spawn_blocking(move || gov.tick()).await {
+                if report.cpu_cap_active
+                    && (report.cpu_cap_rate_pct - last_logged_cpu_cap_pct).abs() > 0.005
+                {
+                    last_logged_cpu_cap_pct = report.cpu_cap_rate_pct;
+                    println!(
+                        "[vault-server] cpu_cap_rate -> {:.2}%",
+                        report.cpu_cap_rate_pct
+                    );
+                }
                 if report.request_soft_gc {
                     gov_cmd_tx.send_modify(|cmd| {
                         cmd.seq = cmd.seq.saturating_add(1);
@@ -1613,5 +1641,182 @@ mod tests {
         assert_eq!(uj["progress_pct"], 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_engine_status_and_context_input_lift_wake_contract() {
+        let db = Database::open_in_memory().unwrap();
+        let governor = engine::MemoryGovernor::new();
+        let governor_wake = Arc::new(Notify::new());
+        let app = build_router_with_governor(
+            db,
+            std::env::temp_dir().join("lc_test_engine_status_ctx.json"),
+            governor.clone(),
+            governor_wake.clone(),
+        );
+
+        // 1. GET /api/engine/status returns valid governor status JSON with no-store
+        let status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/engine/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        assert_eq!(
+            status_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let status_bytes = axum::body::to_bytes(status_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let status_json: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(status_json["ok"], true);
+        assert_eq!(status_json["engine"], "littlechrome-rust-engine");
+        assert!(status_json["cpu_cap_active"].is_boolean());
+        assert!(status_json["cpu_cap_rate_pct"].is_f64());
+        assert!(status_json["cpu_cap_rate_raw"].is_u64());
+
+        // 2. Non-waking foreground context (same active_tab_pid, !minimized) runs
+        // lift_cpu_cap_if_active_input() safely and must NOT trigger governor_wake
+        let steady_ctx = serde_json::json!({
+            "parent_pid": 1111,
+            "active_tab_pid": 2222,
+            "audible_pids": [],
+            "dragging": false,
+            "focused": true,
+            "minimized": false,
+            "just_restored": false
+        });
+        let resp1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/engine/context")
+                    .header("content-type", "application/json")
+                    .body(Body::from(steady_ctx.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        // Drain any initial notification if parent_pid was newly set; repeated steady post must not notify
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            governor_wake.notified(),
+        )
+        .await;
+
+        let resp2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/engine/context")
+                    .header("content-type", "application/json")
+                    .body(Body::from(steady_ctx.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(25),
+                governor_wake.notified(),
+            )
+            .await
+            .is_err(),
+            "unchanged foreground context must not trigger full governor tick via governor_wake"
+        );
+        assert!(!governor.is_cpu_throttled_foreground());
+        assert!(!governor.lift_cpu_cap_if_active_input());
+
+        // 3. Minimize -> foreground restore MUST wake governor_wake and keep foreground uncapped
+        let min_ctx = serde_json::json!({
+            "parent_pid": 1111,
+            "active_tab_pid": 2222,
+            "audible_pids": [],
+            "dragging": false,
+            "focused": false,
+            "minimized": true,
+            "just_restored": false
+        });
+        let min_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/engine/context")
+                    .header("content-type", "application/json")
+                    .body(Body::from(min_ctx.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(min_resp.status(), StatusCode::OK);
+
+        let restore_ctx = serde_json::json!({
+            "parent_pid": 1111,
+            "active_tab_pid": 2222,
+            "audible_pids": [],
+            "dragging": false,
+            "focused": true,
+            "minimized": false,
+            "just_restored": true
+        });
+        let restore_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/engine/context")
+                    .header("content-type", "application/json")
+                    .body(Body::from(restore_ctx.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restore_resp.status(), StatusCode::OK);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                governor_wake.notified(),
+            )
+            .await
+            .is_ok(),
+            "foreground restore must wake governor_wake"
+        );
+        assert!(!governor.is_cpu_throttled_foreground());
+    }
+
+    #[tokio::test]
+    async fn test_wait_governor_tick_or_wake_responds_to_notify() {
+        let governor = engine::MemoryGovernor::new();
+        let governor_wake = Arc::new(Notify::new());
+        let wake_clone = governor_wake.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            wake_clone.notify_one();
+        });
+        let started = tokio::time::Instant::now();
+        wait_governor_tick_or_wake(
+            &governor,
+            &governor_wake,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "wait_governor_tick_or_wake must wake immediately on governor_wake.notify_one()"
+        );
     }
 }

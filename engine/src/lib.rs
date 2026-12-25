@@ -43,9 +43,10 @@ pub use android_governor::{
 pub use classifier::{ClassifiedProcess, ProcessRole};
 #[cfg(windows)]
 pub use governor::{
-    trim_current_process_working_set, BrowserContext, EngineMemorySnapshot, EnginePurgeResult,
-    MemoryGovernor, ProcMemInfo, PurgeMode, TickReport, MEMORY_PRIORITY_BELOW_NORMAL,
-    MEMORY_PRIORITY_LOW, MEMORY_PRIORITY_MEDIUM, MEMORY_PRIORITY_NORMAL, MEMORY_PRIORITY_VERY_LOW,
+    is_audio_or_media_utility, trim_current_process_working_set, BrowserContext,
+    EngineMemorySnapshot, EnginePurgeResult, EngineStatus, MemoryGovernor, ProcMemInfo, PurgeMode,
+    TickReport, MEMORY_PRIORITY_BELOW_NORMAL, MEMORY_PRIORITY_LOW, MEMORY_PRIORITY_MEDIUM,
+    MEMORY_PRIORITY_NORMAL, MEMORY_PRIORITY_VERY_LOW,
 };
 #[cfg(windows)]
 pub use metrics::{

@@ -11,6 +11,9 @@ object LittleChromeNative {
     const val GOVERNOR_ACTION_DEEP_CLEAN = 2
     const val GOVERNOR_ACTION_HEAP_MINIMIZE = 4
 
+    const val LIFECYCLE_FOREGROUND_RETURN = 0
+    const val LIFECYCLE_BACKGROUND = 1
+
     @Volatile
     var isLoaded: Boolean = false
         private set
@@ -58,6 +61,9 @@ object LittleChromeNative {
         activeTabs: Int,
         hasAudibleMedia: Boolean,
     ): Int
+
+    @JvmStatic
+    external fun nativeGovernorNotifyLifecycle(event: Int)
 
     @JvmStatic
     private external fun nativeTranslatePlanBatch(textsJson: String, targetLang: String): String
@@ -178,6 +184,11 @@ object LittleChromeNative {
         } else {
             GOVERNOR_ACTION_NONE
         }
+
+    fun governorNotifyLifecycle(event: Int) {
+        if (!isLoaded) return
+        runCatching { nativeGovernorNotifyLifecycle(event) }
+    }
 
     fun translatePlanBatch(textsJson: String, targetLang: String): String? =
         if (isLoaded) {

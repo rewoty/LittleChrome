@@ -268,6 +268,12 @@ pub async fn engine_memory(
     ([(header::CACHE_CONTROL, "no-store")], Json(snap))
 }
 
+/// Статус динамического контроллера `JobObjectCpuRateControlInformation` и Rust-губернатора.
+pub async fn engine_status(State(state): State<AppState>) -> impl IntoResponse {
+    let status = state.governor.status();
+    ([(header::CACHE_CONTROL, "no-store")], Json(status))
+}
+
 /// Нативное Rust-сжатие памяти Gecko (ProcessMemoryPriority + EcoQoS + K32EmptyWorkingSet).
 /// Поддерживает режимы `all`, `background`, `post_load`, `tray_minimize`, `tray_restore`.
 pub async fn engine_purge(
@@ -297,8 +303,13 @@ pub async fn engine_context(
     State(state): State<AppState>,
     Json(ctx): Json<engine::BrowserContext>,
 ) -> impl IntoResponse {
-    let lifted_restore = !ctx.minimized && (ctx.just_restored || ctx.focused);
-    if state.governor.update_context(ctx) {
+    let not_minimized = !ctx.minimized;
+    let lifted_restore = not_minimized && (ctx.just_restored || ctx.focused);
+    let wake_now = state.governor.update_context(ctx);
+    if not_minimized {
+        let _ = state.governor.lift_cpu_cap_if_active_input();
+    }
+    if wake_now {
         if lifted_restore {
             let gov = state.governor.clone();
             let _ = tokio::task::spawn_blocking(move || gov.lift_foreground_controls()).await;

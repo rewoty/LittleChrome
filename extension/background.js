@@ -57,12 +57,26 @@ async function clearPersistedLocalSession() {
   }).catch(() => {});
 }
 
+let ensureVaultPromise = null;
+let defaultVaultChecked = false;
+
+function isNonVaultHttpUrl(url) {
+  return Boolean(
+    url &&
+    /^https?:\/\//i.test(url) &&
+    !VaultDomain.isVaultServerUrl(url, state.serverUrl)
+  );
+}
+
 async function ensureDefaultLocalVaultIfEmpty() {
   try {
     const resp = await fetch(`${state.serverUrl}/api/auth/has-users`, { cache: "no-store" });
     if (!resp.ok) return false;
     const data = await resp.json().catch(() => ({}));
-    if (data.has_users) return false;
+    if (data.has_users) {
+      defaultVaultChecked = true;
+      return false;
+    }
 
     const autoEmail = "local@littlechrome.local";
     const autoPass = VaultCrypto.generatePassword(32);
@@ -72,10 +86,36 @@ async function ensureDefaultLocalVaultIfEmpty() {
       serverUrl: state.serverUrl,
       isRegister: true,
     });
-    return Boolean(res && res.ok);
+    const ok = Boolean(res && res.ok);
+    if (ok) defaultVaultChecked = true;
+    return ok;
   } catch {
     return false;
   }
+}
+
+async function ensureDefaultLocalVaultLazy() {
+  if (state.encryptionKey && state.token) return true;
+  if (defaultVaultChecked) return false;
+  if (ensureVaultPromise) return ensureVaultPromise;
+  ensureVaultPromise = (async () => {
+    try {
+      await initStoragePromise;
+      if (state.encryptionKey && state.token) {
+        defaultVaultChecked = true;
+        return true;
+      }
+      if (defaultVaultChecked) return false;
+      const ok = await ensureDefaultLocalVaultIfEmpty();
+      if (ok) {
+        updateAllTabBadges();
+      }
+      return ok;
+    } finally {
+      ensureVaultPromise = null;
+    }
+  })();
+  return ensureVaultPromise;
 }
 
 async function initStorage() {
@@ -126,9 +166,6 @@ async function initStorage() {
     }
   }
 
-  if (!restored) {
-    await ensureDefaultLocalVaultIfEmpty();
-  }
   updateAllTabBadges();
 }
 
@@ -466,6 +503,10 @@ async function commitPendingSave(payload, tabId) {
 }
 
 browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const navUrl = changeInfo.url || (tab && tab.url) || "";
+  if ((changeInfo.url || changeInfo.status === "loading" || changeInfo.status === "complete") && isNonVaultHttpUrl(navUrl)) {
+    ensureDefaultLocalVaultLazy();
+  }
   if (changeInfo.url || changeInfo.status === "complete") {
     updateBadgeForTab(tabId, tab.url);
   }
@@ -493,7 +534,10 @@ browser.runtime.onMessage.addListener((msg, sender) => {
 
   switch (msg.type) {
     case "GET_STATUS":
-      return Promise.resolve(getPublicStatus());
+      return (async () => {
+        await ensureDefaultLocalVaultLazy();
+        return getPublicStatus();
+      })();
 
     case "LOGIN":
       return handleLogin({ ...msg, isRegister: false });
@@ -551,32 +595,39 @@ browser.runtime.onMessage.addListener((msg, sender) => {
           items: [],
         });
       }
-      const unlocked = Boolean(state.encryptionKey && state.token);
-      const items = unlocked ? VaultDomain.matchItems(state.vault.items, url) : [];
-      const host = VaultDomain.getHost(url);
-      const hasDomainHint = Boolean(
-        (unlocked && items.length > 0) ||
-        (host && state.knownHosts.has(host))
-      );
-      return Promise.resolve({ isVaultPage: false, unlocked, items, hasDomainHint });
+      return (async () => {
+        if (/^https?:\/\//i.test(url)) {
+          await ensureDefaultLocalVaultLazy();
+        }
+        const unlocked = Boolean(state.encryptionKey && state.token);
+        const items = unlocked ? VaultDomain.matchItems(state.vault.items, url) : [];
+        const host = VaultDomain.getHost(url);
+        const hasDomainHint = Boolean(
+          (unlocked && items.length > 0) ||
+          (host && state.knownHosts.has(host))
+        );
+        return { isVaultPage: false, unlocked, items, hasDomainHint };
+      })();
     }
 
-    case "SEARCH_ITEMS": {
-      if (!state.encryptionKey || !state.token) {
-        return Promise.resolve({ items: [] });
-      }
-      const q = String(msg.query || "").trim().toLowerCase();
-      const active = (state.vault.items || []).filter((it) => !it.deleted);
-      const filtered = q
-        ? active.filter(
-            (it) =>
-              (it.name || "").toLowerCase().includes(q) ||
-              (it.url || "").toLowerCase().includes(q) ||
-              (it.username || "").toLowerCase().includes(q)
-          )
-        : active.slice(0, 30);
-      return Promise.resolve({ items: filtered });
-    }
+    case "SEARCH_ITEMS":
+      return (async () => {
+        await ensureDefaultLocalVaultLazy();
+        if (!state.encryptionKey || !state.token) {
+          return { items: [] };
+        }
+        const q = String(msg.query || "").trim().toLowerCase();
+        const active = (state.vault.items || []).filter((it) => !it.deleted);
+        const filtered = q
+          ? active.filter(
+              (it) =>
+                (it.name || "").toLowerCase().includes(q) ||
+                (it.url || "").toLowerCase().includes(q) ||
+                (it.username || "").toLowerCase().includes(q)
+            )
+          : active.slice(0, 30);
+        return { items: filtered };
+      })();
 
     case "RECORD_USERNAME": {
       const origin = msg.origin;
@@ -588,7 +639,10 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     }
 
     case "CAPTURE_CREDENTIALS":
-      return Promise.resolve(handleCaptureCredentials(msg, sender));
+      return (async () => {
+        await ensureDefaultLocalVaultLazy();
+        return handleCaptureCredentials(msg, sender);
+      })();
 
     case "GET_PENDING_SAVE": {
       if (tabId == null) return Promise.resolve({ pending: null });
@@ -619,12 +673,19 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       })();
 
     case "GENERATE_PASSWORD":
-      return Promise.resolve({
-        password: VaultCrypto.generatePassword(msg.length || 18),
-      });
+      return (async () => {
+        await ensureDefaultLocalVaultLazy();
+        return {
+          password: VaultCrypto.generatePassword(msg.length || 18),
+        };
+      })();
 
     case "OPEN_WEB_VAULT":
-      return browser.tabs.create({ url: state.serverUrl }).then(() => ({ ok: true }));
+      return (async () => {
+        await ensureDefaultLocalVaultLazy();
+        await browser.tabs.create({ url: state.serverUrl });
+        return { ok: true };
+      })();
 
     case "GET_GOOGLE_STATUS":
       return (async () => {
@@ -957,7 +1018,7 @@ async function startCommandSyncLoop() {
   }
 }
 
-initStorage();
+const initStoragePromise = initStorage();
 startCommandSyncLoop();
 LiteBlocker.init();
 
