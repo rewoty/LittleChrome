@@ -537,6 +537,422 @@ mod winhttp_client {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod explorer_com {
+    use std::ffi::c_void;
+    use std::path::Path;
+
+    const CLSCTX_LOCAL_SERVER: u32 = 0x4;
+    const SWC_DESKTOP: i32 = 8;
+    const SWFO_NEEDDISPATCH: i32 = 1;
+    const SVGIO_BACKGROUND: u32 = 0;
+    const VT_EMPTY: u16 = 0;
+    const VT_I4: u16 = 3;
+    const VT_BSTR: u16 = 8;
+    const SW_SHOWNORMAL: usize = 1;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct ComVariant {
+        pub vt: u16,
+        pub r1: u16,
+        pub r2: u16,
+        pub r3: u16,
+        pub val1: usize,
+        pub val2: usize,
+    }
+
+    #[repr(C)]
+    struct IUnknownVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    #[repr(C)]
+    struct IShellWindowsVtbl {
+        unk: IUnknownVtbl,
+        _disp: [*const c_void; 4],
+        _methods: [*const c_void; 8],
+        find_window_sw: unsafe extern "system" fn(
+            *mut c_void,
+            *mut ComVariant,
+            *mut ComVariant,
+            i32,
+            *mut i32,
+            i32,
+            *mut *mut c_void,
+        ) -> i32,
+    }
+
+    #[repr(C)]
+    struct IServiceProviderVtbl {
+        unk: IUnknownVtbl,
+        query_service: unsafe extern "system" fn(
+            *mut c_void,
+            *const Guid,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> i32,
+    }
+
+    #[repr(C)]
+    struct IShellBrowserVtbl {
+        unk: IUnknownVtbl,
+        _ole_win: [*const c_void; 2],
+        _methods: [*const c_void; 10],
+        query_active_shell_view: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32,
+    }
+
+    #[repr(C)]
+    struct IShellViewVtbl {
+        unk: IUnknownVtbl,
+        _ole_win: [*const c_void; 2],
+        _methods: [*const c_void; 10],
+        get_item_object:
+            unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> i32,
+    }
+
+    #[repr(C)]
+    struct IShellFolderViewDualVtbl {
+        unk: IUnknownVtbl,
+        _disp: [*const c_void; 4],
+        get_application: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32,
+    }
+
+    #[repr(C)]
+    struct IShellDispatch2Vtbl {
+        unk: IUnknownVtbl,
+        _disp: [*const c_void; 4],
+        _shell_disp: [*const c_void; 23],
+        _is_restricted: *const c_void,
+        shell_execute: unsafe extern "system" fn(
+            *mut c_void,
+            *mut u16,
+            ComVariant,
+            ComVariant,
+            ComVariant,
+            ComVariant,
+        ) -> i32,
+    }
+
+    // CLSID_ShellWindows = {9BA05972-F6A8-11CF-A442-00A0C90A8F39}
+    const CLSID_SHELL_WINDOWS: Guid = Guid {
+        data1: 0x9BA0_5972,
+        data2: 0xF6A8,
+        data3: 0x11CF,
+        data4: [0xA4, 0x42, 0x00, 0xA0, 0xC9, 0x0A, 0x8F, 0x39],
+    };
+    // IID_IShellWindows = {85CB6900-4D95-11CF-960C-0080C7F4EE85}
+    const IID_SHELL_WINDOWS: Guid = Guid {
+        data1: 0x85CB_6900,
+        data2: 0x4D95,
+        data3: 0x11CF,
+        data4: [0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85],
+    };
+    // IID_IDispatch = {00020400-0000-0000-C000-000000000046}
+    const IID_IDISPATCH: Guid = Guid {
+        data1: 0x0002_0400,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    // IID_IServiceProvider = {6D5140C1-7436-11CE-8034-00AA006009FA}
+    const IID_SERVICE_PROVIDER: Guid = Guid {
+        data1: 0x6D51_40C1,
+        data2: 0x7436,
+        data3: 0x11CE,
+        data4: [0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA],
+    };
+    // SID_STopLevelBrowser = {4C96BE40-915C-11CF-99D3-00AA004AE837}
+    const SID_TOP_LEVEL_BROWSER: Guid = Guid {
+        data1: 0x4C96_BE40,
+        data2: 0x915C,
+        data3: 0x11CF,
+        data4: [0x99, 0xD3, 0x00, 0xAA, 0x00, 0x4A, 0xE8, 0x37],
+    };
+    // IID_IShellBrowser = {000214E2-0000-0000-C000-000000000046}
+    const IID_SHELL_BROWSER: Guid = Guid {
+        data1: 0x0002_14E2,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    // IID_IShellFolderViewDual = {E7A1AF80-4D96-11CF-960C-0080C7F4EE85}
+    const IID_SHELL_FOLDER_VIEW_DUAL: Guid = Guid {
+        data1: 0xE7A1_AF80,
+        data2: 0x4D96,
+        data3: 0x11CF,
+        data4: [0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85],
+    };
+    // IID_IShellDispatch2 = {A4C6892C-3BA9-11D2-9DEA-00C04FB16162}
+    const IID_SHELL_DISPATCH2: Guid = Guid {
+        data1: 0xA4C6_892C,
+        data2: 0x3BA9,
+        data3: 0x11D2,
+        data4: [0x9D, 0xEA, 0x00, 0xC0, 0x4F, 0xB1, 0x61, 0x62],
+    };
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, co_init: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            p_unk_outer: *mut c_void,
+            dw_cls_context: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "oleaut32")]
+    extern "system" {
+        fn SysAllocString(psz: *const u16) -> *mut u16;
+        fn SysFreeString(bstr: *mut u16);
+    }
+
+    struct ComInitGuard(bool);
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    unsafe fn release_com(ptr: *mut c_void) {
+        if !ptr.is_null() {
+            let vtbl = *(ptr as *const *const IUnknownVtbl);
+            let _ = ((*vtbl).release)(ptr);
+        }
+    }
+
+    fn alloc_bstr(s: &str) -> *mut u16 {
+        let mut wide: Vec<u16> = s.encode_utf16().collect();
+        wide.push(0);
+        unsafe { SysAllocString(wide.as_ptr()) }
+    }
+
+    pub fn try_shell_execute(exe_path: &Path, args_str: &str) -> bool {
+        let raw_file = exe_path.to_string_lossy();
+        let file_str = raw_file.strip_prefix(r"\\?\").unwrap_or(&raw_file).to_string();
+        let dir_str = exe_path
+            .parent()
+            .map(|p| {
+                let raw = p.to_string_lossy();
+                raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+            })
+            .unwrap_or_default();
+
+        unsafe {
+            let hr_co = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+            let _com_guard = ComInitGuard(hr_co == 0 || hr_co == 1);
+
+            let mut p_shell_windows: *mut c_void = std::ptr::null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_SHELL_WINDOWS,
+                std::ptr::null_mut(),
+                CLSCTX_LOCAL_SERVER,
+                &IID_SHELL_WINDOWS,
+                &mut p_shell_windows,
+            );
+            if hr < 0 || p_shell_windows.is_null() {
+                return false;
+            }
+
+            let mut v_empty1 = ComVariant {
+                vt: VT_EMPTY,
+                ..Default::default()
+            };
+            let mut v_empty2 = ComVariant {
+                vt: VT_EMPTY,
+                ..Default::default()
+            };
+            let mut hwnd: i32 = 0;
+            let mut p_disp_browser: *mut c_void = std::ptr::null_mut();
+            let sw_vtbl = *(p_shell_windows as *const *const IShellWindowsVtbl);
+            let hr_find = ((*sw_vtbl).find_window_sw)(
+                p_shell_windows,
+                &mut v_empty1,
+                &mut v_empty2,
+                SWC_DESKTOP,
+                &mut hwnd,
+                SWFO_NEEDDISPATCH,
+                &mut p_disp_browser,
+            );
+            release_com(p_shell_windows);
+            if hr_find < 0 || p_disp_browser.is_null() {
+                return false;
+            }
+
+            let mut p_sp: *mut c_void = std::ptr::null_mut();
+            let disp_vtbl = *(p_disp_browser as *const *const IUnknownVtbl);
+            let hr_sp = ((*disp_vtbl).query_interface)(
+                p_disp_browser,
+                &IID_SERVICE_PROVIDER,
+                &mut p_sp,
+            );
+            release_com(p_disp_browser);
+            if hr_sp < 0 || p_sp.is_null() {
+                return false;
+            }
+
+            let mut p_browser: *mut c_void = std::ptr::null_mut();
+            let sp_vtbl = *(p_sp as *const *const IServiceProviderVtbl);
+            let hr_sb = ((*sp_vtbl).query_service)(
+                p_sp,
+                &SID_TOP_LEVEL_BROWSER,
+                &IID_SHELL_BROWSER,
+                &mut p_browser,
+            );
+            release_com(p_sp);
+            if hr_sb < 0 || p_browser.is_null() {
+                return false;
+            }
+
+            let mut p_view: *mut c_void = std::ptr::null_mut();
+            let sb_vtbl = *(p_browser as *const *const IShellBrowserVtbl);
+            let hr_sv = ((*sb_vtbl).query_active_shell_view)(p_browser, &mut p_view);
+            release_com(p_browser);
+            if hr_sv < 0 || p_view.is_null() {
+                return false;
+            }
+
+            let mut p_disp_view: *mut c_void = std::ptr::null_mut();
+            let sv_vtbl = *(p_view as *const *const IShellViewVtbl);
+            let hr_item = ((*sv_vtbl).get_item_object)(
+                p_view,
+                SVGIO_BACKGROUND,
+                &IID_IDISPATCH,
+                &mut p_disp_view,
+            );
+            release_com(p_view);
+            if hr_item < 0 || p_disp_view.is_null() {
+                return false;
+            }
+
+            let mut p_folder_view: *mut c_void = std::ptr::null_mut();
+            let dv_vtbl = *(p_disp_view as *const *const IUnknownVtbl);
+            let hr_fv = ((*dv_vtbl).query_interface)(
+                p_disp_view,
+                &IID_SHELL_FOLDER_VIEW_DUAL,
+                &mut p_folder_view,
+            );
+            release_com(p_disp_view);
+            if hr_fv < 0 || p_folder_view.is_null() {
+                return false;
+            }
+
+            let mut p_disp_app: *mut c_void = std::ptr::null_mut();
+            let fv_vtbl = *(p_folder_view as *const *const IShellFolderViewDualVtbl);
+            let hr_app = ((*fv_vtbl).get_application)(p_folder_view, &mut p_disp_app);
+            release_com(p_folder_view);
+            if hr_app < 0 || p_disp_app.is_null() {
+                return false;
+            }
+
+            let mut p_dispatch2: *mut c_void = std::ptr::null_mut();
+            let da_vtbl = *(p_disp_app as *const *const IUnknownVtbl);
+            let hr_d2 = ((*da_vtbl).query_interface)(
+                p_disp_app,
+                &IID_SHELL_DISPATCH2,
+                &mut p_dispatch2,
+            );
+            release_com(p_disp_app);
+            if hr_d2 < 0 || p_dispatch2.is_null() {
+                return false;
+            }
+
+            let bstr_file = alloc_bstr(&file_str);
+            let bstr_args = alloc_bstr(args_str);
+            let bstr_dir = alloc_bstr(&dir_str);
+            let bstr_op = alloc_bstr("open");
+
+            let v_args = ComVariant {
+                vt: VT_BSTR,
+                val1: bstr_args as usize,
+                ..Default::default()
+            };
+            let v_dir = ComVariant {
+                vt: VT_BSTR,
+                val1: bstr_dir as usize,
+                ..Default::default()
+            };
+            let v_op = ComVariant {
+                vt: VT_BSTR,
+                val1: bstr_op as usize,
+                ..Default::default()
+            };
+            let v_show = ComVariant {
+                vt: VT_I4,
+                val1: SW_SHOWNORMAL,
+                ..Default::default()
+            };
+
+            let d2_vtbl = *(p_dispatch2 as *const *const IShellDispatch2Vtbl);
+            let hr_exec =
+                ((*d2_vtbl).shell_execute)(p_dispatch2, bstr_file, v_args, v_dir, v_op, v_show);
+
+            if !bstr_file.is_null() {
+                SysFreeString(bstr_file);
+            }
+            if !bstr_args.is_null() {
+                SysFreeString(bstr_args);
+            }
+            if !bstr_dir.is_null() {
+                SysFreeString(bstr_dir);
+            }
+            if !bstr_op.is_null() {
+                SysFreeString(bstr_op);
+            }
+            release_com(p_dispatch2);
+
+            hr_exec >= 0
+        }
+    }
+}
+
+fn watch_spawned_child_briefly(
+    mut child: std::process::Child,
+    max_wait: Duration,
+) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "Установщик обновления завершился с ошибкой (код {:?})",
+                    status.code()
+                ));
+            }
+            Ok(None) => {
+                if start.elapsed() >= max_wait {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
 fn spawn_installer_detached(installer_path: &Path) -> Result<(), String> {
     use std::process::{Command, Stdio};
 
@@ -546,7 +962,9 @@ fn spawn_installer_detached(installer_path: &Path) -> Result<(), String> {
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const WATCH_WINDOW: Duration = Duration::from_millis(500);
 
+        // 1. Основной путь: отвязанный процесс с breakaway из Job Object vault-server
         let mut cmd = Command::new(installer_path);
         cmd.arg("--silent")
             .arg("--relaunch")
@@ -557,11 +975,17 @@ fn spawn_installer_detached(installer_path: &Path) -> Result<(), String> {
                 CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
             );
 
-        if cmd.spawn().is_ok() {
+        if let Ok(child) = cmd.spawn() {
+            return watch_spawned_child_briefly(child, WATCH_WINDOW);
+        }
+
+        // 2. Если родительский Job Object запрещает breakaway — делегируем запуск Explorer COM
+        //    (IShellDispatch2::ShellExecute), чтобы установщик жил под explorer.exe вне нашего Job Object!
+        if explorer_com::try_shell_execute(installer_path, "--silent --relaunch") {
             return Ok(());
         }
 
-        // Fallback, если текущий Job Object запрещает breakaway
+        // 3. Последний резервный путь (если Explorer COM недоступен)
         let mut fallback = Command::new(installer_path);
         fallback
             .arg("--silent")
@@ -570,10 +994,10 @@ fn spawn_installer_detached(installer_path: &Path) -> Result<(), String> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
-        fallback
+        let child = fallback
             .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Не удалось запустить установщик обновления: {e}"))
+            .map_err(|e| format!("Не удалось запустить установщик обновления: {e}"))?;
+        watch_spawned_child_briefly(child, WATCH_WINDOW)
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -616,11 +1040,11 @@ impl UpdateManager {
     }
 
     pub fn current_status(&self) -> UpdateStatusResponse {
-        let pct = self.progress_pct.load(AtomicOrdering::Relaxed);
         let guard = match self.inner.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        let pct = self.progress_pct.load(AtomicOrdering::Acquire);
         UpdateStatusResponse {
             ok: guard.status != "error",
             status: guard.status.clone(),
@@ -637,16 +1061,17 @@ impl UpdateManager {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
                 };
+                let pct = self.progress_pct.load(AtomicOrdering::Acquire);
                 guard.cached_release.as_ref().and_then(|(ts, rel)| {
                     if ts.elapsed() < CHECK_CACHE_TTL {
-                        Some((rel.clone(), guard.status.clone(), guard.error.clone()))
+                        Some((rel.clone(), guard.status.clone(), guard.error.clone(), pct))
                     } else {
                         None
                     }
                 })
             };
-            if let Some((rel, status, err)) = cached {
-                return self.build_check_response(Ok(rel), status, err);
+            if let Some((rel, status, err, pct)) = cached {
+                return self.build_check_response(Ok(rel), status, err, pct);
             }
         }
 
@@ -656,7 +1081,7 @@ impl UpdateManager {
         )
         .and_then(|body| parse_github_release_json(&body));
 
-        let (status, err) = {
+        let (status, err, pct) = {
             let mut guard = match self.inner.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
@@ -665,10 +1090,11 @@ impl UpdateManager {
                 guard.cached_release = Some((Instant::now(), rel.clone()));
                 guard.latest_version = rel.latest_version.clone();
             }
-            (guard.status.clone(), guard.error.clone())
+            let pct = self.progress_pct.load(AtomicOrdering::Acquire);
+            (guard.status.clone(), guard.error.clone(), pct)
         };
 
-        self.build_check_response(fetched, status, err)
+        self.build_check_response(fetched, status, err, pct)
     }
 
     fn build_check_response(
@@ -676,8 +1102,8 @@ impl UpdateManager {
         res: Result<ReleaseInfo, String>,
         status: String,
         state_err: Option<String>,
+        progress_pct: u8,
     ) -> UpdateCheckResponse {
-        let progress_pct = self.progress_pct.load(AtomicOrdering::Relaxed);
         match res {
             Ok(rel) => {
                 let update_available =
@@ -787,16 +1213,7 @@ impl UpdateManager {
             };
         }
 
-        {
-            let mut guard = match self.inner.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            guard.status = "downloading".to_string();
-            guard.latest_version = release.latest_version.clone();
-            guard.error = None;
-        }
-        self.progress_pct.store(0, AtomicOrdering::Relaxed);
+        self.set_downloading(&release.latest_version);
 
         let mgr = self.clone();
         std::thread::spawn(move || {
@@ -806,6 +1223,27 @@ impl UpdateManager {
         self.current_status()
     }
 
+    fn set_downloading(&self, latest_version: &str) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.status = "downloading".to_string();
+        guard.latest_version = latest_version.to_string();
+        guard.error = None;
+        self.progress_pct.store(0, AtomicOrdering::Release);
+    }
+
+    fn set_installing(&self) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.status = "installing".to_string();
+        guard.error = None;
+        self.progress_pct.store(100, AtomicOrdering::Release);
+    }
+
     fn set_error(&self, msg: String) {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -813,6 +1251,7 @@ impl UpdateManager {
         };
         guard.status = "error".to_string();
         guard.error = Some(msg);
+        self.progress_pct.store(0, AtomicOrdering::Release);
     }
 
     fn run_download_and_install(&self, release: ReleaseInfo) {
@@ -865,17 +1304,10 @@ impl UpdateManager {
             return;
         }
 
-        self.progress_pct.store(100, AtomicOrdering::Relaxed);
-        {
-            let mut guard = match self.inner.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            guard.status = "installing".to_string();
-            guard.error = None;
-        }
+        self.set_installing();
 
         if let Err(e) = spawn_installer_detached(&dest_path) {
+            let _ = std::fs::remove_file(&dest_path);
             self.set_error(e);
         }
     }
@@ -965,5 +1397,127 @@ mod tests {
         assert!(verify_downloaded_installer(&tmp).is_ok());
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_update_manager_state_transitions_atomic_and_error_resets_progress() {
+        let mgr = UpdateManager::new();
+
+        let s0 = mgr.current_status();
+        assert!(s0.ok);
+        assert_eq!(s0.status, "idle");
+        assert_eq!(s0.progress_pct, 0);
+        assert!(s0.error.is_none());
+
+        mgr.set_downloading("1.2.0");
+        let s1 = mgr.current_status();
+        assert!(s1.ok);
+        assert_eq!(s1.status, "downloading");
+        assert_eq!(s1.progress_pct, 0);
+        assert_eq!(s1.latest_version, "1.2.0");
+
+        mgr.progress_pct.store(99, AtomicOrdering::Relaxed);
+        let s2 = mgr.current_status();
+        assert_eq!(s2.status, "downloading");
+        assert_eq!(s2.progress_pct, 99);
+
+        mgr.set_installing();
+        let s3 = mgr.current_status();
+        assert!(s3.ok);
+        assert_eq!(s3.status, "installing");
+        assert_eq!(s3.progress_pct, 100);
+        assert!(s3.error.is_none());
+
+        mgr.set_error("Не удалось запустить установщик".to_string());
+        let s4 = mgr.current_status();
+        assert!(!s4.ok);
+        assert_eq!(s4.status, "error");
+        assert_eq!(s4.progress_pct, 0);
+        assert_eq!(
+            s4.error.as_deref(),
+            Some("Не удалось запустить установщик")
+        );
+    }
+
+    #[test]
+    fn test_update_manager_never_exposes_downloading_100_under_concurrent_polling() {
+        use std::sync::atomic::AtomicBool;
+
+        let mgr = UpdateManager::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mgr_reader = mgr.clone();
+        let stop_reader = Arc::clone(&stop);
+
+        let reader = std::thread::spawn(move || {
+            while !stop_reader.load(AtomicOrdering::Relaxed) {
+                let st = mgr_reader.current_status();
+                assert!(
+                    !(st.status == "downloading" && st.progress_pct == 100),
+                    "current_status() must never return downloading with progress_pct == 100"
+                );
+                assert!(
+                    !(st.status == "installing" && st.progress_pct != 100),
+                    "current_status() must expose progress_pct == 100 once installing"
+                );
+                assert!(
+                    !(st.status == "error" && st.progress_pct != 0),
+                    "current_status() must reset progress_pct == 0 in error state"
+                );
+            }
+        });
+
+        for _ in 0..500 {
+            mgr.set_downloading("1.2.0");
+            mgr.progress_pct.store(99, AtomicOrdering::Relaxed);
+            mgr.set_installing();
+            mgr.set_error("err".to_string());
+        }
+
+        stop.store(true, AtomicOrdering::Relaxed);
+        reader.join().unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_watch_spawned_child_briefly_detects_immediate_crash_and_running_child() {
+        // Immediate non-zero exit must be reported as Err
+        let mut fail_cmd = std::process::Command::new("cmd.exe");
+        fail_cmd.args(["/C", "exit 7"]);
+        let fail_child = fail_cmd.spawn().unwrap();
+        let fail_res = watch_spawned_child_briefly(fail_child, Duration::from_millis(500));
+        assert!(fail_res.is_err());
+
+        // Long-running process stays alive across watch window -> Ok(())
+        let mut run_cmd = std::process::Command::new("sort.exe");
+        run_cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut run_child = run_cmd.spawn().unwrap();
+        let pid = run_child.id();
+        let run_res = watch_spawned_child_briefly(
+            std::mem::replace(&mut run_child, std::process::Command::new("cmd.exe").args(["/C", "exit 0"]).spawn().unwrap()),
+            Duration::from_millis(120),
+        );
+        // Clean up the dummy cmd child and real sort.exe child
+        let _ = run_child.wait();
+        assert!(run_res.is_ok());
+
+        // Terminate the still-running sort.exe by PID via taskkill/OpenProcess
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+            fn TerminateProcess(h: *mut std::ffi::c_void, code: u32) -> i32;
+            fn WaitForSingleObject(h: *mut std::ffi::c_void, ms: u32) -> u32;
+            fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+        }
+        unsafe {
+            let h = OpenProcess(0x0001 | 0x0010_0000, 0, pid);
+            if !h.is_null() {
+                let _ = TerminateProcess(h, 0);
+                let _ = WaitForSingleObject(h, 2000);
+                let _ = CloseHandle(h);
+            }
+        }
     }
 }

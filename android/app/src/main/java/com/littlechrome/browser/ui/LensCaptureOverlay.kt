@@ -100,6 +100,7 @@ fun LensCaptureOverlay(
     onPickFromGallery: () -> Unit,
     onFallbackTakePicture: () -> Unit,
     onDismiss: () -> Unit,
+    reopenPreviewTick: Int = 0,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = remember(context) { context.findLifecycleOwner() }
@@ -154,6 +155,15 @@ fun LensCaptureOverlay(
         if (!hasCameraPermission && !permissionRequestedOnce) {
             permissionRequestedOnce = true
             permissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    LaunchedEffect(reopenPreviewTick) {
+        if (reopenPreviewTick > 0 && hasCameraPermission && cameraErrorMessage == null) {
+            val tv = textureViewRef
+            if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0) {
+                controller.open(tv, tv.width, tv.height)
+            }
         }
     }
 
@@ -302,7 +312,10 @@ fun LensCaptureOverlay(
                     }
                     Spacer(Modifier.height(10.dp))
                     OutlinedButton(
-                        onClick = onPickFromGallery,
+                        onClick = {
+                            controller.close()
+                            onPickFromGallery()
+                        },
                         shape = RoundedCornerShape(24.dp),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
                     ) {
@@ -316,7 +329,10 @@ fun LensCaptureOverlay(
                     }
                 } else {
                     Button(
-                        onClick = onPickFromGallery,
+                        onClick = {
+                            controller.close()
+                            onPickFromGallery()
+                        },
                         shape = RoundedCornerShape(24.dp),
                     ) {
                         Icon(
@@ -639,7 +655,19 @@ private class Camera2PreviewController(
                                 val buf = img.planes.firstOrNull()?.buffer ?: return@use null
                                 ByteArray(buf.remaining()).also { buf.get(it) }
                             }
-                        }.getOrNull() ?: return@setOnImageAvailableListener
+                        }.getOrNull()
+
+                        if (rawBytes == null) {
+                            mainHandler.post {
+                                val stillActive = synchronized(lock) {
+                                    !isDisposed && imageReader === ir
+                                }
+                                if (stillActive) {
+                                    onCaptured(null)
+                                }
+                            }
+                            return@setOnImageAvailableListener
+                        }
 
                         val stillActiveBeforeDecode = synchronized(lock) {
                             !isDisposed && imageReader === ir
@@ -681,13 +709,19 @@ private class Camera2PreviewController(
                         }
 
                         override fun onDisconnected(camera: CameraDevice) {
+                            val shouldNotify: Boolean
                             synchronized(lock) {
-                                if (imageReader === reader || cameraDevice === camera) {
-                                    isOpening = false
+                                shouldNotify = !isDisposed && (imageReader === reader || cameraDevice === camera)
+                                if (cameraDevice !== camera) {
+                                    runCatching { camera.close() }
                                 }
-                                runCatching { camera.close() }
-                                if (cameraDevice === camera) {
-                                    cameraDevice = null
+                                if (imageReader === reader || cameraDevice === camera) {
+                                    closeInternalLocked()
+                                }
+                            }
+                            if (shouldNotify) {
+                                mainHandler.post {
+                                    onError("Камера была отключена")
                                 }
                             }
                         }
@@ -696,12 +730,11 @@ private class Camera2PreviewController(
                             val shouldNotify: Boolean
                             synchronized(lock) {
                                 shouldNotify = !isDisposed && (imageReader === reader || cameraDevice === camera)
-                                if (imageReader === reader || cameraDevice === camera) {
-                                    isOpening = false
+                                if (cameraDevice !== camera) {
+                                    runCatching { camera.close() }
                                 }
-                                runCatching { camera.close() }
-                                if (cameraDevice === camera) {
-                                    cameraDevice = null
+                                if (imageReader === reader || cameraDevice === camera) {
+                                    closeInternalLocked()
                                 }
                             }
                             if (shouldNotify) {

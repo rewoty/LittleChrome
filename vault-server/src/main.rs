@@ -547,7 +547,7 @@ async fn wait_governor_tick_or_wake(
             let _ = governor.lift_cpu_cap_if_active_input();
             remaining.min(std::time::Duration::from_millis(50))
         } else {
-            remaining.min(std::time::Duration::from_millis(250))
+            remaining
         };
         tokio::select! {
             _ = tokio::time::sleep(step) => {}
@@ -1801,6 +1801,7 @@ mod tests {
     #[tokio::test]
     async fn test_wait_governor_tick_or_wake_responds_to_notify() {
         let governor = engine::MemoryGovernor::new();
+        assert!(!governor.is_cpu_throttled_foreground());
         let governor_wake = Arc::new(Notify::new());
         let wake_clone = governor_wake.clone();
         tokio::spawn(async move {
@@ -1814,9 +1815,20 @@ mod tests {
             std::time::Duration::from_secs(5),
         )
         .await;
+        let elapsed = started.elapsed();
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(500),
-            "wait_governor_tick_or_wake must wake immediately on governor_wake.notify_one()"
+            elapsed < std::time::Duration::from_millis(70),
+            "wait_governor_tick_or_wake must wake within < 50ms of notify_one(), took {:?}",
+            elapsed
+        );
+
+        // When !is_cpu_throttled_foreground(), a full unnotified wait completes cleanly in one sleep
+        let full_wait = std::time::Duration::from_millis(320);
+        let started_full = tokio::time::Instant::now();
+        wait_governor_tick_or_wake(&governor, &governor_wake, full_wait).await;
+        assert!(
+            started_full.elapsed() >= std::time::Duration::from_millis(300),
+            "wait_governor_tick_or_wake must sleep full interval without premature wakeup"
         );
     }
 }

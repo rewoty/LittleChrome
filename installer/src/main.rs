@@ -303,30 +303,285 @@ fn locate_adjacent_source(self_exe: &Path) -> Option<PathBuf> {
     None
 }
 
+fn normalize_install_dir_prefix(install_dir: &Path) -> String {
+    let raw = install_dir.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut norm = stripped.replace('/', "\\").to_ascii_lowercase();
+    while norm.ends_with('\\') {
+        norm.pop();
+    }
+    if !norm.is_empty() {
+        norm.push('\\');
+    }
+    norm
+}
+
+fn exe_matches_install_dir(exe_path: &str, normalized_prefix: &str) -> bool {
+    if normalized_prefix.is_empty() {
+        return false;
+    }
+    let trimmed = exe_path.trim();
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let norm_exe = stripped.replace('/', "\\").to_ascii_lowercase();
+    norm_exe.starts_with(normalized_prefix)
+}
+
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let hay_lc = haystack.to_ascii_lowercase();
+    let needle_lc = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut pos = 0usize;
+    while let Some(rel) = hay_lc[pos..].find(&needle_lc) {
+        let abs = pos + rel;
+        out.push_str(&haystack[pos..abs]);
+        out.push_str(replacement);
+        pos = abs + needle.len();
+    }
+    out.push_str(&haystack[pos..]);
+    out
+}
+
+fn sanitize_error_message_with_envs(
+    raw: &str,
+    env_pairs: &[(&str, &str)],
+    user_tokens: &[&str],
+) -> String {
+    let mut s = raw
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
+        .collect::<String>();
+
+    let mut sorted_envs: Vec<(&str, &str)> = env_pairs
+        .iter()
+        .copied()
+        .filter(|(val, _)| !val.trim().is_empty())
+        .collect();
+    sorted_envs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    for (val, placeholder) in sorted_envs {
+        let trimmed = val.trim().trim_end_matches(['\\', '/']);
+        if !trimmed.is_empty() {
+            s = replace_ascii_case_insensitive(&s, trimmed, placeholder);
+            let fwd = trimmed.replace('\\', "/");
+            if fwd != trimmed {
+                s = replace_ascii_case_insensitive(&s, &fwd, placeholder);
+            }
+        }
+    }
+
+    // Redact any remaining \Users\<name> or /Users/<name> segments
+    for marker in [r"\users\", "/users/"] {
+        let mut out = String::with_capacity(s.len());
+        let s_lc = s.to_ascii_lowercase();
+        let mut pos = 0usize;
+        while let Some(rel) = s_lc[pos..].find(marker) {
+            let abs = pos + rel;
+            out.push_str(&s[pos..abs]);
+            out.push_str(&s[abs..abs + marker.len()]);
+            let after = abs + marker.len();
+            let seg_end = s[after..]
+                .find(|c: char| matches!(c, '\\' | '/' | ' ' | '"' | '\'' | ':' | ';'))
+                .map(|i| after + i)
+                .unwrap_or(s.len());
+            if seg_end > after {
+                out.push_str("<user>");
+            }
+            pos = seg_end;
+        }
+        out.push_str(&s[pos..]);
+        s = out;
+    }
+
+    for tok in user_tokens {
+        let t = tok.trim();
+        if t.len() >= 2 {
+            s = replace_ascii_case_insensitive(&s, t, "<redacted>");
+        }
+    }
+
+    let trimmed = s.trim();
+    let mut out = String::with_capacity(trimmed.len().min(512));
+    for ch in trimmed.chars().take(512) {
+        out.push(ch);
+    }
+    out
+}
+
+fn sanitize_error_message(raw: &str) -> String {
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let app_data = std::env::var("APPDATA").unwrap_or_default();
+    let user_prof = std::env::var("USERPROFILE").unwrap_or_default();
+    let temp = std::env::var("TEMP").unwrap_or_default();
+    let tmp = std::env::var("TMP").unwrap_or_default();
+    let username = std::env::var("USERNAME").unwrap_or_default();
+    let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
+
+    let env_pairs = [
+        (local_app.as_str(), "%LOCALAPPDATA%"),
+        (app_data.as_str(), "%APPDATA%"),
+        (user_prof.as_str(), "%USERPROFILE%"),
+        (temp.as_str(), "%TEMP%"),
+        (tmp.as_str(), "%TEMP%"),
+    ];
+    let tokens = [username.as_str(), computer.as_str()];
+    sanitize_error_message_with_envs(raw, &env_pairs, &tokens)
+}
+
+fn silent_error_log_path() -> PathBuf {
+    std::env::temp_dir().join("LittleChrome-Update-error.log")
+}
+
+fn write_silent_error_log(stage: &str, err: &str) {
+    let sanitized = sanitize_error_message(err);
+    let line = format!("[littlechrome-installer] {stage}: {sanitized}\n");
+    let _ = fs::write(silent_error_log_path(), line.as_bytes());
+}
+
+fn report_fatal_error(silent: bool, title: &str, stage: &str, err: &str) -> ! {
+    if silent {
+        write_silent_error_log(stage, err);
+    } else {
+        win_ui::msg_box(title, err, win_ui::MB_OK | win_ui::MB_ICONERROR);
+    }
+    std::process::exit(1);
+}
+
 /// Мягко завершает ТОЛЬКО процессы LittleChrome / Gecko, запущенные из `install_dir`
 /// (никогда не трогает чужие окна Firefox в системе!).
 fn stop_installed_processes(install_dir: &Path) {
     #[cfg(target_os = "windows")]
     {
-        let escaped = install_dir
-            .to_string_lossy()
-            .replace('\'', "''")
-            .trim_end_matches('\\')
-            .to_string();
-        let script = format!(
-            "$root = '{escaped}'.ToLowerInvariant(); \
-             Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().StartsWith($root) -and $_.ProcessId -ne {pid} }} | \
-             ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
-            pid = std::process::id()
-        );
-        let mut ps = Command::new("powershell.exe");
-        ps.args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW);
-        let _ = ps.status();
-        std::thread::sleep(std::time::Duration::from_millis(450));
+        use std::ffi::c_void;
+        use std::time::{Duration, Instant};
+
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+
+        #[repr(C)]
+        struct ProcessEntry32W {
+            dw_size: u32,
+            cnt_usage: u32,
+            th32_process_id: u32,
+            th32_default_heap_id: usize,
+            th32_module_id: u32,
+            cnt_threads: u32,
+            th32_parent_process_id: u32,
+            pc_pri_class_base: i32,
+            dw_flags: u32,
+            sz_exe_file: [u16; 260],
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+            fn Process32FirstW(h_snap: *mut c_void, pe: *mut ProcessEntry32W) -> i32;
+            fn Process32NextW(h_snap: *mut c_void, pe: *mut ProcessEntry32W) -> i32;
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn QueryFullProcessImageNameW(
+                h_proc: *mut c_void,
+                flags: u32,
+                exe_name: *mut u16,
+                size: *mut u32,
+            ) -> i32;
+            fn TerminateProcess(h_proc: *mut c_void, exit_code: u32) -> i32;
+            fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+
+        let mut prefixes = vec![normalize_install_dir_prefix(install_dir)];
+        if let Ok(canon) = fs::canonicalize(install_dir) {
+            let cp = normalize_install_dir_prefix(&canon);
+            if !cp.is_empty() && !prefixes.contains(&cp) {
+                prefixes.push(cp);
+            }
+        }
+        if prefixes.iter().all(|p| p.is_empty()) {
+            return;
+        }
+
+        let current_pid = std::process::id();
+        let mut terminated_handles: Vec<*mut c_void> = Vec::new();
+
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return;
+            }
+
+            let mut pe = ProcessEntry32W {
+                dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+                cnt_usage: 0,
+                th32_process_id: 0,
+                th32_default_heap_id: 0,
+                th32_module_id: 0,
+                cnt_threads: 0,
+                th32_parent_process_id: 0,
+                pc_pri_class_base: 0,
+                dw_flags: 0,
+                sz_exe_file: [0u16; 260],
+            };
+
+            if Process32FirstW(snap, &mut pe) != 0 {
+                let mut path_buf = [0u16; 1024];
+                loop {
+                    let pid = pe.th32_process_id;
+                    if pid != 0 && pid != current_pid {
+                        let h_proc = OpenProcess(
+                            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                            0,
+                            pid,
+                        );
+                        if !h_proc.is_null() {
+                            let mut len = path_buf.len() as u32;
+                            let ok = QueryFullProcessImageNameW(
+                                h_proc,
+                                0,
+                                path_buf.as_mut_ptr(),
+                                &mut len,
+                            ) != 0;
+                            let matched = if ok && len > 0 {
+                                let exe_path =
+                                    String::from_utf16_lossy(&path_buf[..len as usize]);
+                                prefixes
+                                    .iter()
+                                    .any(|p| exe_matches_install_dir(&exe_path, p))
+                            } else {
+                                false
+                            };
+                            if matched && TerminateProcess(h_proc, 1) != 0 {
+                                if terminated_handles.len() < 128 {
+                                    terminated_handles.push(h_proc);
+                                } else {
+                                    let _ = WaitForSingleObject(h_proc, 500);
+                                    let _ = CloseHandle(h_proc);
+                                }
+                            } else {
+                                let _ = CloseHandle(h_proc);
+                            }
+                        }
+                    }
+                    if Process32NextW(snap, &mut pe) == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            for h in terminated_handles {
+                let remaining_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(2500) as u32;
+                let _ = WaitForSingleObject(h, remaining_ms);
+                let _ = CloseHandle(h);
+            }
+        }
     }
     #[cfg(not(target_os = "windows"))]
     let _ = install_dir;
@@ -816,31 +1071,16 @@ fn main() {
 
     let self_exe = match std::env::current_exe() {
         Ok(p) => p,
-        Err(e) => {
-            if !silent {
-                win_ui::msg_box("Ошибка установщика LittleChrome", &e.to_string(), win_ui::MB_OK | win_ui::MB_ICONERROR);
-            }
-            std::process::exit(1);
-        }
+        Err(e) => report_fatal_error(silent, "Ошибка установщика LittleChrome", "current_exe", &e.to_string()),
     };
 
     let install_dir = match default_install_dir() {
         Ok(d) => d,
-        Err(e) => {
-            if !silent {
-                win_ui::msg_box("Ошибка установщика LittleChrome", &e, win_ui::MB_OK | win_ui::MB_ICONERROR);
-            }
-            std::process::exit(1);
-        }
+        Err(e) => report_fatal_error(silent, "Ошибка установщика LittleChrome", "install_dir", &e),
     };
     let user_data_dir = match default_user_data_dir() {
         Ok(d) => d,
-        Err(e) => {
-            if !silent {
-                win_ui::msg_box("Ошибка установщика LittleChrome", &e, win_ui::MB_OK | win_ui::MB_ICONERROR);
-            }
-            std::process::exit(1);
-        }
+        Err(e) => report_fatal_error(silent, "Ошибка установщика LittleChrome", "user_data_dir", &e),
     };
 
     let already_installed = install_dir.join("LittleChrome.exe").is_file();
@@ -877,24 +1117,17 @@ fn main() {
     let (temp_cleanup, source_root) = if let Some(offset) = detect_embedded_payload_offset(&self_exe) {
         match extract_embedded_payload(&self_exe, offset) {
             Ok((tmp, root)) => (Some(tmp), root),
-            Err(e) => {
-                if !silent {
-                    win_ui::msg_box("Ошибка распаковки LittleChrome", &e, win_ui::MB_OK | win_ui::MB_ICONERROR);
-                }
-                std::process::exit(1);
-            }
+            Err(e) => report_fatal_error(silent, "Ошибка распаковки LittleChrome", "extract_payload", &e),
         }
     } else if let Some(adj) = locate_adjacent_source(&self_exe) {
         (None, adj)
     } else {
-        if !silent {
-            win_ui::msg_box(
-                "Ошибка установщика LittleChrome",
-                "Не найден встроенный архив и не найдены файлы LittleChrome рядом с установщиком.",
-                win_ui::MB_OK | win_ui::MB_ICONERROR,
-            );
-        }
-        std::process::exit(1);
+        report_fatal_error(
+            silent,
+            "Ошибка установщика LittleChrome",
+            "locate_source",
+            "Не найден встроенный архив и не найдены файлы LittleChrome рядом с установщиком.",
+        );
     };
 
     let result = install_or_update_files(&source_root, &install_dir, &user_data_dir, &self_exe);
@@ -904,12 +1137,7 @@ fn main() {
 
     let is_update = match result {
         Ok(u) => u,
-        Err(e) => {
-            if !silent {
-                win_ui::msg_box("Ошибка установки LittleChrome", &e, win_ui::MB_OK | win_ui::MB_ICONERROR);
-            }
-            std::process::exit(1);
-        }
+        Err(e) => report_fatal_error(silent, "Ошибка установки LittleChrome", "install_files", &e),
     };
 
     // Регистрируем LittleChrome как системный браузер Windows (Default Apps + Start Menu AUMID)
@@ -1218,5 +1446,70 @@ mod tests {
         assert_eq!(fs::read(dst.join("runtime/firefox.exe")).unwrap(), b"release-162");
         assert_eq!(fs::read(dst.join("runtime/omni.ja")).unwrap(), b"release-omni");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_install_dir_prefix_matching_excludes_sibling_dirs() {
+        let prefix = normalize_install_dir_prefix(Path::new(
+            r"\\?\C:\Users\Demo\AppData\Local\Programs\LittleChrome\",
+        ));
+        assert_eq!(
+            prefix,
+            r"c:\users\demo\appdata\local\programs\littlechrome\"
+        );
+
+        assert!(exe_matches_install_dir(
+            r"C:\Users\Demo\AppData\Local\Programs\LittleChrome\LittleChrome.exe",
+            &prefix
+        ));
+        assert!(exe_matches_install_dir(
+            r"\\?\C:\USERS\DEMO\APPDATA\LOCAL\PROGRAMS\LITTLECHROME\runtime\firefox.exe",
+            &prefix
+        ));
+        assert!(exe_matches_install_dir(
+            r"C:/Users/Demo/AppData/Local/Programs/LittleChrome/bin/vault-server.exe",
+            &prefix
+        ));
+
+        // Sibling directories or similarly prefixed names MUST NOT match!
+        assert!(!exe_matches_install_dir(
+            r"C:\Users\Demo\AppData\Local\Programs\LittleChrome_old\LittleChrome.exe",
+            &prefix
+        ));
+        assert!(!exe_matches_install_dir(
+            r"C:\Users\Demo\AppData\Local\Programs\LittleChrome 2\runtime\firefox.exe",
+            &prefix
+        ));
+        assert!(!exe_matches_install_dir(
+            r"C:\Users\Demo\AppData\Local\Programs\LittleChrome",
+            &prefix
+        ));
+        assert!(!exe_matches_install_dir(
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            &prefix
+        ));
+    }
+
+    #[test]
+    fn test_sanitize_error_message_strips_user_and_pc_data() {
+        let envs = [
+            (r"C:\Users\SampleUser\AppData\Local", "%LOCALAPPDATA%"),
+            (r"C:\Users\SampleUser\AppData\Roaming", "%APPDATA%"),
+            (r"C:\Users\SampleUser", "%USERPROFILE%"),
+            (r"C:\Users\SampleUser\AppData\Local\Temp", "%TEMP%"),
+        ];
+        let tokens = ["SampleUser", "WORKSTATION-42"];
+
+        let msg1 = r"Не удалось обновить файл C:\Users\SampleUser\AppData\Local\Programs\LittleChrome\LittleChrome.exe on WORKSTATION-42";
+        let clean1 = sanitize_error_message_with_envs(msg1, &envs, &tokens);
+        assert!(!clean1.contains("SampleUser"));
+        assert!(!clean1.contains("WORKSTATION-42"));
+        assert!(clean1.contains(r"%LOCALAPPDATA%\Programs\LittleChrome\LittleChrome.exe"));
+
+        let msg2 = "Failed copying D:/Users/AnotherPerson/file.bin\nline2";
+        let clean2 = sanitize_error_message_with_envs(msg2, &envs, &tokens);
+        assert!(!clean2.contains("AnotherPerson"));
+        assert!(clean2.contains("D:/Users/<user>/file.bin"));
+        assert!(!clean2.contains('\n'));
     }
 }

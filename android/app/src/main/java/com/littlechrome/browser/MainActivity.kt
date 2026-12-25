@@ -83,6 +83,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -218,6 +219,7 @@ class MainActivity : ComponentActivity() {
             var lastCrashReport by remember { mutableStateOf(app.consumeLastCrashLog()) }
 
             var showLensOverlay by showLensOverlayState
+            var lensPreviewResumeTick by remember { mutableIntStateOf(0) }
             var isUploadingLens by remember { mutableStateOf(false) }
             var lensRetryBytes by remember { mutableStateOf<ByteArray?>(null) }
             var lensErrorMessage by remember { mutableStateOf<String?>(null) }
@@ -285,6 +287,8 @@ class MainActivity : ComponentActivity() {
             ) { uri ->
                 if (uri != null) {
                     handlePickedLensUri(uri)
+                } else if (showLensOverlay) {
+                    lensPreviewResumeTick++
                 }
             }
 
@@ -293,6 +297,8 @@ class MainActivity : ComponentActivity() {
             ) { uri ->
                 if (uri != null) {
                     handlePickedLensUri(uri)
+                } else if (showLensOverlay) {
+                    lensPreviewResumeTick++
                 }
             }
 
@@ -300,14 +306,16 @@ class MainActivity : ComponentActivity() {
                 contract = ActivityResultContracts.TakePicture(),
             ) { success ->
                 val tempFile = pendingLensCameraFile
+                pendingLensCameraFile = null
                 if (success && tempFile != null && tempFile.isFile) {
                     scope.launch {
                         val bytes = withContext(Dispatchers.IO) {
-                            val raw = runCatching { tempFile.readBytes() }.getOrNull()
-                            runCatching { tempFile.delete() }
-                            raw?.let { LensUploader.downscaleJpegBytes(it) }
+                            try {
+                                LensUploader.prepareJpegBytes(tempFile)
+                            } finally {
+                                runCatching { tempFile.delete() }
+                            }
                         }
-                        pendingLensCameraFile = null
                         if (bytes != null && bytes.isNotEmpty()) {
                             startLensUpload(bytes)
                         } else {
@@ -317,13 +325,18 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 } else {
-                    deletePendingLensCameraFile()
+                    tempFile?.let { file ->
+                        scope.launch(Dispatchers.IO) { runCatching { file.delete() } }
+                    }
+                    if (showLensOverlay) {
+                        lensPreviewResumeTick++
+                    }
                 }
             }
 
             fun launchLensGalleryPicker() {
                 lensErrorMessage = null
-                try {
+                val launched = try {
                     if (ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(this@MainActivity)) {
                         lensPickVisualMediaLauncher.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -331,10 +344,17 @@ class MainActivity : ComponentActivity() {
                     } else {
                         lensGetContentLauncher.launch("image/*")
                     }
+                    true
                 } catch (_: ActivityNotFoundException) {
-                    runCatching { lensGetContentLauncher.launch("image/*") }
+                    runCatching { lensGetContentLauncher.launch("image/*") }.isSuccess
                 } catch (_: Throwable) {
-                    runCatching { lensGetContentLauncher.launch("image/*") }
+                    runCatching { lensGetContentLauncher.launch("image/*") }.isSuccess
+                }
+                if (!launched) {
+                    if (showLensOverlay) {
+                        lensPreviewResumeTick++
+                    }
+                    lensErrorMessage = "Не удалось открыть галерею"
                 }
             }
 
@@ -353,6 +373,9 @@ class MainActivity : ComponentActivity() {
                     lensTakePictureLauncher.launch(uri)
                 }.onFailure {
                     deletePendingLensCameraFile()
+                    if (showLensOverlay) {
+                        lensPreviewResumeTick++
+                    }
                     lensErrorMessage = "Не удалось открыть системную камеру"
                 }
             }
@@ -917,6 +940,7 @@ class MainActivity : ComponentActivity() {
                                 onDismiss = {
                                     showLensOverlay = false
                                 },
+                                reopenPreviewTick = lensPreviewResumeTick,
                             )
                         }
                     }

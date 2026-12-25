@@ -3,34 +3,43 @@ package com.littlechrome.browser.engine
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoWebExecutor
 import org.mozilla.geckoview.WebRequest
-import org.mozilla.geckoview.WebResponse
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.net.URI
 import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 object LensUploader {
 
-    private const val MAX_DIMENSION_PX = 1280
-    private const val JPEG_QUALITY = 85
+    internal const val MAX_DIMENSION_PX = 1280
+    internal const val JPEG_QUALITY = 85
+    internal const val MAX_INPUT_BYTES = 50L * 1024L * 1024L
     private const val LENS_UPLOAD_URL = "https://lens.google.com/v3/upload"
     private const val SEARCH_BY_IMAGE_FALLBACK_URL = "https://www.google.com/searchbyimage/upload"
     private const val MAX_HTML_INSPECT_BYTES = 256 * 1024
+
+    // Match GeckoWebExecutor constants while keeping pure-JVM upload tests independent of native libs.
+    private const val FETCH_FLAGS_NONE = GeckoWebExecutor.FETCH_FLAGS_NONE
+    private const val FETCH_FLAGS_NO_REDIRECTS = GeckoWebExecutor.FETCH_FLAGS_NO_REDIRECTS
 
     private val META_REFRESH_URL_RE = Regex(
         """<meta[^>]+http-equiv=["']?refresh["']?[^>]+content=["'][^"']*url=([^"'\s>]+)""",
@@ -44,6 +53,36 @@ object LensUploader {
         """https://(?:lens\.google\.com|www\.google\.com)/search\?[^\s"'<>]+""",
         RegexOption.IGNORE_CASE,
     )
+
+    internal data class DecodedBounds(
+        val width: Int,
+        val height: Int,
+    )
+
+    internal interface ImageDecodeHooks<S, B> {
+        fun tryImageDecoder(source: S): ByteArray? = null
+        fun readExifOrientation(source: S): Int
+        fun decodeBounds(source: S): Pair<B?, DecodedBounds>
+        fun decodeSampled(source: S, sampleSize: Int): B?
+        fun normalizeAndCompress(bitmap: B, exifOrientation: Int): ByteArray?
+    }
+
+    internal data class LensFetchResponse(
+        val statusCode: Int,
+        val uri: String,
+        val headers: Map<String, String>,
+        val body: InputStream?,
+    )
+
+    internal fun interface LensFetcher {
+        fun fetch(
+            endpointUrl: String,
+            directBody: ByteBuffer,
+            boundary: String,
+            flags: Int,
+            onComplete: (Result<LensFetchResponse>) -> Unit,
+        )
+    }
 
     fun cleanupStaleTempFiles(cacheDir: File) {
         runCatching {
@@ -60,80 +99,266 @@ object LensUploader {
     fun prepareJpegBytes(context: Context, uri: Uri): ByteArray? {
         return runCatching {
             val resolver = context.contentResolver
-            val orientation = resolver.openInputStream(uri)?.use { stream ->
-                readExifOrientation(stream)
-            } ?: ExifInterface.ORIENTATION_NORMAL
-
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            resolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, bounds)
-            } ?: return null
-
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-                // Fallback for providers that cannot report bounds cleanly before full decode
-                val raw = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-                return downscaleJpegBytes(raw)
+            val lensDir = File(context.cacheDir, "lens").apply { mkdirs() }
+            val tempFile = File.createTempFile("lens_pick_", ".tmp", lensDir)
+            try {
+                val copiedBytes = copyBoundedStreamToFile(
+                    openStream = { resolver.openInputStream(uri) },
+                    destFile = tempFile,
+                    maxBytes = MAX_INPUT_BYTES,
+                )
+                if (copiedBytes <= 0L) return@runCatching null
+                prepareJpegBytes(tempFile)
+            } finally {
+                runCatching { tempFile.delete() }
             }
+        }.getOrNull()
+    }
 
-            val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, MAX_DIMENSION_PX)
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            val decoded = resolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, decodeOpts)
-            } ?: return null
-
-            normalizeAndCompressBitmap(decoded, orientation)
+    fun prepareJpegBytes(file: File): ByteArray? {
+        if (!file.isFile) return null
+        val len = file.length()
+        if (len <= 0L || len > MAX_INPUT_BYTES) return null
+        return runCatching {
+            prepareFromSourceWithHooks(file, FileDecodeHooks)
         }.getOrNull()
     }
 
     fun downscaleJpegBytes(rawBytes: ByteArray): ByteArray? {
-        if (rawBytes.isEmpty()) return null
+        if (rawBytes.isEmpty() || rawBytes.size.toLong() > MAX_INPUT_BYTES) return null
         return runCatching {
-            val orientation = ByteArrayInputStream(rawBytes).use { stream ->
-                readExifOrientation(stream)
-            }
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            prepareFromSourceWithHooks(rawBytes, ByteArrayDecodeHooks)
+        }.getOrNull()
+    }
 
+    internal fun copyBoundedStreamToFile(
+        openStream: () -> InputStream?,
+        destFile: File,
+        maxBytes: Long = MAX_INPUT_BYTES,
+    ): Long {
+        val stream = openStream() ?: return -1L
+        var total = 0L
+        return try {
+            stream.use { input ->
+                FileOutputStream(destFile).use { output ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read < 0) break
+                        if (read == 0) continue
+                        total += read
+                        if (total > maxBytes) {
+                            return -1L
+                        }
+                        output.write(buf, 0, read)
+                    }
+                    output.flush()
+                }
+            }
+            if (total > 0L) total else -1L
+        } catch (_: Throwable) {
+            -1L
+        }
+    }
+
+    internal fun <S, B> prepareFromSourceWithHooks(
+        source: S,
+        hooks: ImageDecodeHooks<S, B>,
+    ): ByteArray? {
+        hooks.tryImageDecoder(source)?.takeIf { it.isNotEmpty() }?.let { return it }
+
+        // Note: BitmapFactory with inJustDecodeBounds = true ALWAYS returns null by Android API contract.
+        // Never use `?: return null` on the decode result; inspect bounds.width / bounds.height instead.
+        val (_, bounds) = hooks.decodeBounds(source)
+        if (bounds.width <= 0 || bounds.height <= 0) {
+            return null
+        }
+
+        val sampleSize = computeInSampleSize(bounds.width, bounds.height, MAX_DIMENSION_PX)
+        val decoded = hooks.decodeSampled(source, sampleSize) ?: return null
+        val orientation = hooks.readExifOrientation(source)
+        return hooks.normalizeAndCompress(decoded, orientation)?.takeIf { it.isNotEmpty() }
+    }
+
+    private object FileDecodeHooks : ImageDecodeHooks<File, Bitmap> {
+        override fun tryImageDecoder(source: File): ByteArray? {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+            return decodeWithImageDecoderSource { ImageDecoder.createSource(source) }
+        }
+
+        override fun readExifOrientation(source: File): Int {
+            return runCatching {
+                ExifInterface(source.absolutePath).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        }
+
+        override fun decodeBounds(source: File): Pair<Bitmap?, DecodedBounds> {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            val bitmap = BitmapFactory.decodeFile(source.absolutePath, bounds)
+            return bitmap to DecodedBounds(bounds.outWidth, bounds.outHeight)
+        }
+
+        override fun decodeSampled(source: File, sampleSize: Int): Bitmap? {
             val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, MAX_DIMENSION_PX)
+                inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
-                ?: return null
+            return BitmapFactory.decodeFile(source.absolutePath, decodeOpts)
+        }
 
-            normalizeAndCompressBitmap(decoded, orientation)
+        override fun normalizeAndCompress(bitmap: Bitmap, exifOrientation: Int): ByteArray? {
+            return normalizeAndCompressBitmap(bitmap, exifOrientation)
+        }
+    }
+
+    private object ByteArrayDecodeHooks : ImageDecodeHooks<ByteArray, Bitmap> {
+        override fun tryImageDecoder(source: ByteArray): ByteArray? {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+            return decodeWithImageDecoderSource { ImageDecoder.createSource(ByteBuffer.wrap(source)) }
+        }
+
+        override fun readExifOrientation(source: ByteArray): Int {
+            return ByteArrayInputStream(source).use { stream ->
+                readExifOrientation(stream)
+            }
+        }
+
+        override fun decodeBounds(source: ByteArray): Pair<Bitmap?, DecodedBounds> {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            val bitmap = BitmapFactory.decodeByteArray(source, 0, source.size, bounds)
+            return bitmap to DecodedBounds(bounds.outWidth, bounds.outHeight)
+        }
+
+        override fun decodeSampled(source: ByteArray, sampleSize: Int): Bitmap? {
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            return BitmapFactory.decodeByteArray(source, 0, source.size, decodeOpts)
+        }
+
+        override fun normalizeAndCompress(bitmap: Bitmap, exifOrientation: Int): ByteArray? {
+            return normalizeAndCompressBitmap(bitmap, exifOrientation)
+        }
+    }
+
+    private fun decodeWithImageDecoderSource(createSource: () -> ImageDecoder.Source): ByteArray? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        return runCatching {
+            val source = createSource()
+            val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val width = info.size.width
+                val height = info.size.height
+                val maxSide = maxOf(width, height)
+                if (maxSide > MAX_DIMENSION_PX && maxSide > 0) {
+                    val scale = MAX_DIMENSION_PX.toFloat() / maxSide.toFloat()
+                    val targetW = (width * scale).toInt().coerceAtLeast(1)
+                    val targetH = (height * scale).toInt().coerceAtLeast(1)
+                    decoder.setTargetSize(targetW, targetH)
+                }
+            }
+            try {
+                val out = ByteArrayOutputStream()
+                val ok = bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+                if (ok) out.toByteArray().takeIf { it.isNotEmpty() } else null
+            } finally {
+                if (!bitmap.isRecycled) {
+                    bitmap.recycle()
+                }
+            }
         }.getOrNull()
     }
 
     suspend fun uploadToGoogleLens(
         runtime: GeckoRuntime,
         jpegBytes: ByteArray,
-    ): Result<String> = withContext(Dispatchers.IO) {
+    ): Result<String> {
+        var executor: GeckoWebExecutor? = null
+        return uploadWithFetcher(
+            jpegBytes = jpegBytes,
+            fetchDispatcher = Dispatchers.Main.immediate,
+            ioDispatcher = Dispatchers.IO,
+            fetcher = LensFetcher { endpointUrl, directBody, boundary, flags, onComplete ->
+                val activeExecutor = executor ?: GeckoWebExecutor(runtime).also { executor = it }
+                val request = WebRequest.Builder(endpointUrl)
+                    .method("POST")
+                    .header("Content-Type", "multipart/form-data; boundary=$boundary")
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .body(directBody)
+                    .build()
+
+                val geckoResult = activeExecutor.fetch(request, flags)
+                geckoResult.accept(
+                    { response ->
+                        if (response == null) {
+                            onComplete(
+                                Result.failure(IllegalStateException("Пустой ответ от GeckoWebExecutor"))
+                            )
+                        } else {
+                            onComplete(
+                                Result.success(
+                                    LensFetchResponse(
+                                        statusCode = response.statusCode,
+                                        uri = response.uri,
+                                        headers = response.headers,
+                                        body = response.body,
+                                    )
+                                )
+                            )
+                        }
+                    },
+                    { error ->
+                        onComplete(
+                            Result.failure(
+                                error ?: IllegalStateException("Ошибка сетевого запроса Google Объектива")
+                            )
+                        )
+                    },
+                )
+            },
+        )
+    }
+
+    internal suspend fun uploadWithFetcher(
+        jpegBytes: ByteArray,
+        fetchDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        fetcher: LensFetcher,
+    ): Result<String> = withContext(ioDispatcher) {
         if (jpegBytes.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Изображение пустое"))
         }
 
-        val executor = GeckoWebExecutor(runtime)
         val attempts = listOf(
-            LENS_UPLOAD_URL to GeckoWebExecutor.FETCH_FLAGS_NO_REDIRECTS,
-            LENS_UPLOAD_URL to GeckoWebExecutor.FETCH_FLAGS_NONE,
-            SEARCH_BY_IMAGE_FALLBACK_URL to GeckoWebExecutor.FETCH_FLAGS_NO_REDIRECTS,
-            SEARCH_BY_IMAGE_FALLBACK_URL to GeckoWebExecutor.FETCH_FLAGS_NONE,
+            LENS_UPLOAD_URL to FETCH_FLAGS_NO_REDIRECTS,
+            LENS_UPLOAD_URL to FETCH_FLAGS_NONE,
+            SEARCH_BY_IMAGE_FALLBACK_URL to FETCH_FLAGS_NO_REDIRECTS,
+            SEARCH_BY_IMAGE_FALLBACK_URL to FETCH_FLAGS_NONE,
         )
 
         var lastError: Throwable? = null
         for ((endpoint, flags) in attempts) {
             val attemptResult = runCatching {
-                executeMultipartUpload(executor, endpoint, jpegBytes, flags)
+                executeMultipartUpload(
+                    endpointUrl = endpoint,
+                    jpegBytes = jpegBytes,
+                    fetchFlags = flags,
+                    fetchDispatcher = fetchDispatcher,
+                    fetcher = fetcher,
+                )
             }
             val url = attemptResult.getOrNull()
             if (url != null && isAcceptableResultUrl(url)) {
                 return@withContext Result.success(url)
             }
-            attemptResult.exceptionOrNull()?.let { lastError = it }
+            attemptResult.exceptionOrNull()?.let { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                lastError = err
+            }
         }
 
         Result.failure(
@@ -142,10 +367,11 @@ object LensUploader {
     }
 
     private suspend fun executeMultipartUpload(
-        executor: GeckoWebExecutor,
         endpointUrl: String,
         jpegBytes: ByteArray,
         fetchFlags: Int,
+        fetchDispatcher: CoroutineDispatcher,
+        fetcher: LensFetcher,
     ): String {
         val boundary = "----LittleChromeLens${UUID.randomUUID().toString().replace("-", "")}"
         val partHeader = buildString {
@@ -164,14 +390,14 @@ object LensUploader {
             flip()
         }
 
-        val request = WebRequest.Builder(endpointUrl)
-            .method("POST")
-            .header("Content-Type", "multipart/form-data; boundary=$boundary")
-            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-            .body(directBody)
-            .build()
-
-        val response = awaitFetch(executor, request, fetchFlags)
+        val response = awaitFetch(
+            endpointUrl = endpointUrl,
+            directBody = directBody,
+            boundary = boundary,
+            flags = fetchFlags,
+            fetchDispatcher = fetchDispatcher,
+            fetcher = fetcher,
+        )
         try {
             val status = response.statusCode
             val locationHeader = response.headers.entries
@@ -205,35 +431,51 @@ object LensUploader {
     }
 
     private suspend fun awaitFetch(
-        executor: GeckoWebExecutor,
-        request: WebRequest,
+        endpointUrl: String,
+        directBody: ByteBuffer,
+        boundary: String,
         flags: Int,
-    ): WebResponse = suspendCancellableCoroutine { cont ->
-        val resumed = AtomicBoolean(false)
-        val geckoResult = executor.fetch(request, flags)
-        geckoResult.accept(
-            { response ->
-                if (resumed.compareAndSet(false, true) && cont.isActive) {
-                    if (response != null) {
-                        cont.resume(response)
+        fetchDispatcher: CoroutineDispatcher,
+        fetcher: LensFetcher,
+    ): LensFetchResponse = withContext(fetchDispatcher) {
+        suspendCancellableCoroutine { cont ->
+            val resumed = AtomicBoolean(false)
+            val responseRef = AtomicReference<LensFetchResponse?>(null)
+            cont.invokeOnCancellation {
+                runCatching { responseRef.getAndSet(null)?.body?.close() }
+            }
+
+            try {
+                fetcher.fetch(
+                    endpointUrl = endpointUrl,
+                    directBody = directBody,
+                    boundary = boundary,
+                    flags = flags,
+                ) { result ->
+                    val response = result.getOrNull()
+                    if (resumed.compareAndSet(false, true) && cont.isActive) {
+                        if (result.isSuccess && response != null) {
+                            responseRef.set(response)
+                            cont.resume(response)
+                        } else {
+                            runCatching { response?.body?.close() }
+                            val error = result.exceptionOrNull()
+                                ?: IllegalStateException("Пустой ответ от GeckoWebExecutor")
+                            cont.resumeWithException(error)
+                        }
                     } else {
-                        cont.resumeWithException(IllegalStateException("Пустой ответ от GeckoWebExecutor"))
+                        runCatching { response?.body?.close() }
                     }
-                } else {
-                    runCatching { response?.body?.close() }
                 }
-            },
-            { error ->
+            } catch (t: Throwable) {
                 if (resumed.compareAndSet(false, true) && cont.isActive) {
-                    cont.resumeWithException(
-                        error ?: IllegalStateException("Ошибка сетевого запроса Google Объектива")
-                    )
+                    cont.resumeWithException(t)
                 }
-            },
-        )
+            }
+        }
     }
 
-    private fun extractRedirectFromHtml(baseUrl: String, html: String): String? {
+    internal fun extractRedirectFromHtml(baseUrl: String, html: String): String? {
         if (html.isBlank()) return null
         META_REFRESH_URL_RE.find(html)?.groupValues?.getOrNull(1)?.let { candidate ->
             resolveHttpsUrl(baseUrl, candidate.replace("&amp;", "&"))?.let { return it }
@@ -287,13 +529,41 @@ object LensUploader {
         }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
     }
 
-    private fun computeInSampleSize(width: Int, height: Int, maxTargetSide: Int): Int {
+    internal fun computeInSampleSize(width: Int, height: Int, maxTargetSide: Int): Int {
         var sample = 1
         val maxSide = maxOf(width, height)
         while ((maxSide / sample) >= maxTargetSide * 2) {
             sample *= 2
         }
         return sample.coerceAtLeast(1)
+    }
+
+    internal fun computeNormalizedTargetDimensions(
+        width: Int,
+        height: Int,
+        exifOrientation: Int,
+        maxDimensionPx: Int = MAX_DIMENSION_PX,
+    ): Pair<Int, Int> {
+        val rotatedW: Int
+        val rotatedH: Int
+        if (exifOrientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+            exifOrientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+            exifOrientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+            exifOrientation == ExifInterface.ORIENTATION_TRANSVERSE
+        ) {
+            rotatedW = height
+            rotatedH = width
+        } else {
+            rotatedW = width
+            rotatedH = height
+        }
+        val maxSide = maxOf(rotatedW, rotatedH)
+        return if (maxSide > maxDimensionPx && maxSide > 0) {
+            val scale = maxDimensionPx.toFloat() / maxSide.toFloat()
+            ((rotatedW * scale).toInt().coerceAtLeast(1)) to ((rotatedH * scale).toInt().coerceAtLeast(1))
+        } else {
+            rotatedW to rotatedH
+        }
     }
 
     private fun normalizeAndCompressBitmap(

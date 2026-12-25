@@ -117,12 +117,12 @@ struct JobObjectCpuRateControlInformation {
 
 #[cfg(target_os = "windows")]
 mod win_job {
-    use super::JobObjectBasicAccountingInformation;
     use std::ffi::c_void;
 
     pub const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: u32 = 1;
     pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     pub const JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION: u32 = 15;
+    pub const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
     pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     pub const JOB_OBJECT_CPU_RATE_CONTROL_ENABLE: u32 = 0x0000_0001;
     pub const JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP: u32 = 0x0000_0004;
@@ -140,7 +140,7 @@ mod win_job {
         pub fn QueryInformationJobObject(
             h_job: *mut c_void,
             info_class: u32,
-            info: *mut JobObjectBasicAccountingInformation,
+            info: *mut c_void,
             info_len: u32,
             ret_len: *mut u32,
         ) -> i32;
@@ -286,7 +286,8 @@ impl WinCpuCapJob {
                 win_job::QueryInformationJobObject(
                     self.handle,
                     win_job::JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
-                    &mut info,
+                    (&mut info as *mut JobObjectBasicAccountingInformation)
+                        as *mut std::ffi::c_void,
                     std::mem::size_of::<JobObjectBasicAccountingInformation>() as u32,
                     &mut ret_len,
                 ) != 0
@@ -361,20 +362,22 @@ impl BrowserJob {
             if self.vault_handle.is_null() {
                 return false;
             }
-            if kill_on_close {
-                let mut info = JobObjectExtendedLimitInformation::default();
-                info.basic_limit_information.limit_flags =
-                    win_job::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                let _ = unsafe {
-                    win_job::SetInformationJobObject(
-                        self.vault_handle,
-                        win_job::JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                        (&info as *const JobObjectExtendedLimitInformation)
-                            as *const std::ffi::c_void,
-                        std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
-                    )
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = win_job::JOB_OBJECT_LIMIT_BREAKAWAY_OK
+                | if kill_on_close {
+                    win_job::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                } else {
+                    0
                 };
-            }
+            let _ = unsafe {
+                win_job::SetInformationJobObject(
+                    self.vault_handle,
+                    win_job::JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation)
+                        as *const std::ffi::c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
             let h_proc = child.as_raw_handle() as *mut std::ffi::c_void;
             unsafe { win_job::AssignProcessToJobObject(self.vault_handle, h_proc) != 0 }
         }
@@ -390,6 +393,37 @@ impl BrowserJob {
     }
 
     #[cfg(test)]
+    fn vault_limit_flags(&self) -> Option<u32> {
+        #[cfg(target_os = "windows")]
+        {
+            if self.vault_handle.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            let mut ret_len = 0u32;
+            let ok = unsafe {
+                win_job::QueryInformationJobObject(
+                    self.vault_handle,
+                    win_job::JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&mut info as *mut JobObjectExtendedLimitInformation)
+                        as *mut std::ffi::c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                    &mut ret_len,
+                ) != 0
+            };
+            if ok {
+                Some(info.basic_limit_information.limit_flags)
+            } else {
+                None
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
+    #[cfg(test)]
     fn vault_active_processes(&self) -> u32 {
         #[cfg(target_os = "windows")]
         {
@@ -402,7 +436,8 @@ impl BrowserJob {
                 win_job::QueryInformationJobObject(
                     self.vault_handle,
                     win_job::JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
-                    &mut info,
+                    (&mut info as *mut JobObjectBasicAccountingInformation)
+                        as *mut std::ffi::c_void,
                     std::mem::size_of::<JobObjectBasicAccountingInformation>() as u32,
                     &mut ret_len,
                 ) != 0
@@ -431,7 +466,8 @@ impl BrowserJob {
                 win_job::QueryInformationJobObject(
                     self.handle,
                     win_job::JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
-                    &mut info,
+                    (&mut info as *mut JobObjectBasicAccountingInformation)
+                        as *mut std::ffi::c_void,
                     std::mem::size_of::<JobObjectBasicAccountingInformation>() as u32,
                     &mut ret_len,
                 ) != 0
@@ -1930,11 +1966,12 @@ mod tests {
         assert!(cpu_cap_job.name().is_some());
 
         let spawn_blocker = || {
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
             let mut cmd = Command::new("sort.exe");
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            spawn_with_optional_breakaway(&mut cmd, CREATE_NO_WINDOW).unwrap()
+            spawn_with_optional_breakaway(&mut cmd, DETACHED_PROCESS).unwrap()
         };
 
         let mut mock_vault = spawn_blocker();
@@ -1984,5 +2021,61 @@ mod tests {
 
         let _ = mock_browser.kill();
         let _ = mock_browser.wait();
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_vault_job_allows_breakaway_with_and_without_kill_on_close() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<JobObjectExtendedLimitInformation>(), 144);
+
+        let spawn_blocker = || {
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            let mut cmd = Command::new("sort.exe");
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            spawn_with_optional_breakaway(&mut cmd, DETACHED_PROCESS).unwrap()
+        };
+
+        // 1. Default mode (kill_on_close = true): BOTH BREAKAWAY_OK and KILL_ON_JOB_CLOSE must be set
+        let mut job_kill = BrowserJob::new();
+        let mut mock_vault_1 = spawn_blocker();
+        assert!(job_kill.attach_vault(&mock_vault_1, true));
+        let flags_1 = job_kill
+            .vault_limit_flags()
+            .expect("QueryInformationJobObject must succeed on vault_handle");
+        assert_ne!(
+            flags_1 & win_job::JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            0,
+            "vault_handle must set JOB_OBJECT_LIMIT_BREAKAWAY_OK so updater can detach"
+        );
+        assert_ne!(
+            flags_1 & win_job::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            0,
+            "vault_handle must preserve JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE when kill_on_close=true"
+        );
+        let _ = mock_vault_1.kill();
+        let _ = mock_vault_1.wait();
+
+        // 2. --keep-server mode (kill_on_close = false): BREAKAWAY_OK still set, KILL_ON_JOB_CLOSE absent
+        let mut job_keep = BrowserJob::new();
+        let mut mock_vault_2 = spawn_blocker();
+        assert!(job_keep.attach_vault(&mock_vault_2, false));
+        let flags_2 = job_keep
+            .vault_limit_flags()
+            .expect("QueryInformationJobObject must succeed on vault_handle");
+        assert_ne!(
+            flags_2 & win_job::JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            0,
+            "vault_handle must still permit breakaway when kill_on_close=false"
+        );
+        assert_eq!(
+            flags_2 & win_job::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            0,
+            "vault_handle must not set KILL_ON_JOB_CLOSE when kill_on_close=false"
+        );
+        let _ = mock_vault_2.kill();
+        let _ = mock_vault_2.wait();
     }
 }

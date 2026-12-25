@@ -291,7 +291,7 @@
       `        } else if (!wrap.isConnected && doc.body) {\n` +
       `          doc.body.appendChild(wrap);\n` +
       `        }\n` +
-      `        const phase = String(st.state || st.status || "").toLowerCase();\n` +
+      `        const phase = String(st.status || st.state || "").toLowerCase();\n` +
       `        const verRaw = String(st.latest_version || st.version || "").trim();\n` +
       `        const verTag = verRaw ? ("v" + verRaw.replace(/^v/i, "")) : "";\n` +
       `        if (phase === "downloading") {\n` +
@@ -381,10 +381,18 @@
   let updateInstallPolling = false;
 
   function broadcastUpdateState(info) {
-    cachedUpdateInfo = info;
+    let normalized = info;
+    if (info && typeof info === "object") {
+      normalized = { ...info };
+      if (!normalized.status && normalized.state) {
+        normalized.status = normalized.state;
+      }
+      delete normalized.state;
+    }
+    cachedUpdateInfo = normalized;
     try {
       if (Services.ppmm && typeof Services.ppmm.broadcastAsyncMessage === "function") {
-        Services.ppmm.broadcastAsyncMessage("LittleChrome:UpdateState", info);
+        Services.ppmm.broadcastAsyncMessage("LittleChrome:UpdateState", normalized);
       }
     } catch {}
   }
@@ -416,7 +424,6 @@
     broadcastUpdateState({
       ...(cachedUpdateInfo || {}),
       update_available: true,
-      state: "downloading",
       status: "downloading",
       progress_pct: 0,
     });
@@ -431,11 +438,10 @@
         broadcastUpdateState({
           ...(cachedUpdateInfo || {}),
           update_available: true,
-          state: "error",
           status: "error",
+          progress_pct: 0,
           error: errData.error || errData.message || `HTTP ${resp.status}`,
         });
-        updateInstallPolling = false;
         return;
       }
       const initData = await resp.json().catch(() => null);
@@ -446,32 +452,105 @@
           update_available: true,
         });
       }
+      const initPhase = String(
+        cachedUpdateInfo?.status || cachedUpdateInfo?.state || "downloading"
+      ).toLowerCase();
+      if (
+        initPhase === "error" ||
+        initPhase === "idle" ||
+        initPhase === "done" ||
+        initPhase === "installed"
+      ) {
+        return;
+      }
+      let seenInstalling =
+        initPhase === "installing" ||
+        initPhase === "verifying" ||
+        initPhase === "restarting";
+      let consecutiveFetchFailures = 0;
+      let finishedCleanly = false;
       for (let i = 0; i < 600; i++) {
         await sleepMs(500);
         try {
           const stResp = await fetch("http://127.0.0.1:8765/api/system/update/status", {
             cache: "no-store",
           });
-          if (!stResp.ok) continue;
-          const st = await stResp.json().catch(() => null);
-          if (!st || typeof st !== "object") continue;
-          broadcastUpdateState({
-            ...(cachedUpdateInfo || {}),
-            ...st,
-            update_available: true,
-          });
-          const phase = String(st.state || st.status || "").toLowerCase();
-          if (phase === "error" || phase === "idle" || phase === "done" || phase === "installed") {
+          if (!stResp.ok) {
+            consecutiveFetchFailures++;
+          } else {
+            const st = await stResp.json().catch(() => null);
+            if (!st || typeof st !== "object") {
+              consecutiveFetchFailures++;
+            } else {
+              consecutiveFetchFailures = 0;
+              broadcastUpdateState({
+                ...(cachedUpdateInfo || {}),
+                ...st,
+                update_available: true,
+              });
+              const phase = String(st.status || st.state || "").toLowerCase();
+              if (
+                phase === "installing" ||
+                phase === "verifying" ||
+                phase === "restarting"
+              ) {
+                seenInstalling = true;
+              }
+              if (
+                phase === "error" ||
+                phase === "idle" ||
+                phase === "done" ||
+                phase === "installed"
+              ) {
+                finishedCleanly = true;
+                break;
+              }
+              continue;
+            }
+          }
+        } catch {
+          consecutiveFetchFailures++;
+        }
+
+        if (seenInstalling) {
+          if (consecutiveFetchFailures >= 30) {
+            broadcastUpdateState({
+              ...(cachedUpdateInfo || {}),
+              update_available: true,
+              status: "error",
+              progress_pct: 0,
+              error: "Установщик не завершил обновление вовремя — попробуйте снова",
+            });
+            finishedCleanly = true;
             break;
           }
-        } catch {}
+        } else if (consecutiveFetchFailures >= 3) {
+          broadcastUpdateState({
+            ...(cachedUpdateInfo || {}),
+            update_available: true,
+            status: "error",
+            progress_pct: 0,
+            error: "Потеряна связь со службой обновлений",
+          });
+          finishedCleanly = true;
+          break;
+        }
+      }
+      if (!finishedCleanly) {
+        broadcastUpdateState({
+          ...(cachedUpdateInfo || {}),
+          update_available: true,
+          status: "error",
+          progress_pct: 0,
+          error: "Превышено время ожидания обновления",
+        });
       }
     } catch (e) {
       broadcastUpdateState({
         ...(cachedUpdateInfo || {}),
         update_available: true,
-        state: "error",
         status: "error",
+        progress_pct: 0,
         error: String(e?.message || e || "Не удалось запустить обновление"),
       });
     } finally {
@@ -661,6 +740,7 @@
     const win = doc.defaultView;
     const isBrowserChrome = uri.startsWith("chrome://browser/content/browser.xhtml");
     const isPrefsPage = uri.startsWith("about:preferences") || uri.startsWith("about:settings");
+    const isHomePage = uri.startsWith("about:home") || uri.startsWith("about:newtab");
 
     const runFull = () => {
       if (isBrowserChrome && isTabDragActive(win)) {
@@ -705,7 +785,26 @@
           if (typeof startChromeObserver === "function") {
             startChromeObserver();
           }
-        }, 150);
+        }, 220);
+      }
+    } else if (isHomePage) {
+      const deferHomeRebrand = () => {
+        if (doc.title && BRAND_DETECT_RE.test(doc.title)) {
+          doc.title = replaceBrandText(doc.title);
+        }
+        if (win && typeof win.requestIdleCallback === "function") {
+          win.requestIdleCallback(() => { if (!win.closed) runFull(); }, { timeout: 600 });
+        } else {
+          scheduleChrome(runFull, 350);
+        }
+      };
+      if (doc.title && BRAND_DETECT_RE.test(doc.title)) {
+        doc.title = replaceBrandText(doc.title);
+      }
+      if (doc.readyState === "loading") {
+        doc.addEventListener("DOMContentLoaded", deferHomeRebrand, { once: true });
+      } else {
+        deferHomeRebrand();
       }
     } else if (isPrefsPage) {
       // Для about:preferences не блокируем DOMContentLoaded полным TreeWalker по всему DOM:
@@ -874,9 +973,8 @@
       applyBrowserThemeToDoc(doc, getActiveBrowserTheme());
     }
 
-    if (win && !isBrowserChrome) {
-      win.setTimeout(runFull, 250);
-      win.setTimeout(runFull, 900);
+    if (win && !isBrowserChrome && !isHomePage) {
+      win.setTimeout(runFull, 300);
     }
 
     // Для главного окна browser.xhtml НИКОГДА не прогоняем полный TreeWalker по всему DOM
@@ -1238,6 +1336,7 @@
     if (!tab) return;
     try {
       const img = tab.getAttribute("image") || "";
+      if (img === LC_ICON_SVG) return;
       const spec = tab.linkedBrowser?.currentURI?.spec || "";
       const isSystemPage =
         spec === "about:newtab" ||
@@ -7156,7 +7255,7 @@
     const softFreezeStartupBgTabs = async () => {
       try {
         for (const bw of Services.wm.getEnumerator("navigator:browser")) {
-          if (!bw || bw.closed || !bw.gBrowser) continue;
+          if (!bw || bw.closed || !bw.gBrowser || (bw.gBrowser.tabs?.length || 0) <= 1) continue;
           for (const tab of Array.from(bw.gBrowser.tabs || [])) {
             if (isTabDiscardEligible(tab)) {
               await softFreezeTab(bw, tab, null);
@@ -7221,7 +7320,7 @@
           "";
         if (activeSpec && !isCalmNonNavUri(activeSpec)) return;
         const limitBytes = isHomeUri(activeSpec) ? homeLimitBytes : generalLimitBytes;
-        const snap = await fetchRustEngineMemorySummary(true);
+        const snap = await fetchRustEngineMemorySummary(false);
         const curPriv =
           snap && snap.ok
             ? snap.private_ws_bytes > 0
@@ -7261,7 +7360,7 @@
         await softFreezeStartupBgTabs();
         if (w.closed || isTabDragActive(w)) return;
 
-        // После стабилизации окна (~1000 мс) мягко поджимаем память (PulseLru mode: "startup")
+        // После стабилизации окна (~1500 мс) мягко поджимаем память (PulseLru mode: "startup")
         // ТОЛЬКО если Private WS превышает 56 МБ и отсутствуют восстановленные http(s)-вкладки; без stop-the-world heap-minimize.
         w.setTimeout(async () => {
           try {
@@ -7273,7 +7372,7 @@
               w.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec ||
               "";
             if (settleSpec && !isCalmNonNavUri(settleSpec)) return;
-            const snap = await fetchRustEngineMemorySummary(true);
+            const snap = await fetchRustEngineMemorySummary(false);
             const curPriv =
               snap && snap.ok
                 ? snap.private_ws_bytes > 0
@@ -7285,7 +7384,7 @@
               await sendStartupPurgeWithRetry("startup", 4, 500);
             }
           } catch {}
-        }, 1000);
+        }, 1500);
 
         // Единственная страховочная проверка на +6000 мс (mode: "post_load", без heap-minimize)
         w.setTimeout(() => {
