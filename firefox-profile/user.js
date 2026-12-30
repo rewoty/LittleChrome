@@ -1,15 +1,15 @@
-﻿// ============================================================================
-// LittleChrome вЂ” Firefox (Gecko) Profile Configuration
-// РђРІС‚РѕРјР°С‚РёС‡РµСЃРєРё РїСЂРёРјРµРЅСЏРµС‚СЃСЏ Р»Р°СѓРЅС‡РµСЂРѕРј РїСЂРё РєР°Р¶РґРѕРј Р·Р°РїСѓСЃРєРµ Р±СЂР°СѓР·РµСЂР°.
+// ============================================================================
+// LittleChrome — Firefox (Gecko) Profile Configuration
+// Автоматически применяется лаунчером при каждом запуске браузера.
 // ============================================================================
 
-// --- 1. Р’РєР»СЋС‡РµРЅРёРµ РєР°СЃС‚РѕРјРЅРѕРіРѕ РёРЅС‚РµСЂС„РµР№СЃР° Chrome (userChrome.css / userContent.css) ---
+// --- 1. Включение кастомного интерфейса Chrome (userChrome.css / userContent.css) ---
 user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
 user_pref("svg.context-properties.content.enabled", true);
 user_pref("layout.css.has-selector.enabled", true);
 user_pref("layout.css.color-mix.enabled", true);
 
-// --- 2. Р—Р°РіРѕР»РѕРІРѕРє РѕРєРЅР°, РєР°СЂС‚РѕС‡РєР° РІРєР»Р°РґРєРё (СЃ РћР—РЈ РїСЂРё РЅР°РІРµРґРµРЅРёРё) Рё РІРёРґ РєР°Рє РІ Chrome ---
+// --- 2. Заголовок окна, карточка вкладки (с ОЗУ при наведении) и вид как в Chrome ---
 user_pref("browser.tabs.inTitlebar", 1);
 user_pref("browser.tabs.drawInTitlebar", true);
 user_pref("browser.tabs.hoverPreview.enabled", true);
@@ -22,8 +22,8 @@ user_pref("browser.compactmode.show", true);
 user_pref("browser.uidensity", 0);
 user_pref("browser.toolbars.bookmarks.visibility", "newtab");
 
-// Р§РёСЃС‚Р°СЏ Рё Р»С‘РіРєР°СЏ РґРѕРјР°С€РЅСЏСЏ/РЅРѕРІР°СЏ РІРєР»Р°РґРєР° LittleChrome:
-// РўРћР›Р¬РљРћ Р»РѕРіРѕС‚РёРї LittleChrome + СЃС‚СЂРѕРєР° РїРѕРёСЃРєР°, Р±РµР· РІРёРґР¶РµС‚РѕРІ, СЏСЂР»С‹РєРѕРІ, РЅРѕРІРѕСЃС‚РµР№ Рё РїСЂРµРґР·Р°РіСЂСѓР·РєРё.
+// Чистая и лёгкая домашняя/новая вкладка LittleChrome:
+// ТОЛЬКО логотип LittleChrome + строка поиска, без виджетов, ярлыков, новостей и предзагрузки.
 user_pref("browser.newtab.preload", false);
 user_pref("browser.newtabpage.enabled", true);
 user_pref("browser.pagethumbnails.capturing_disabled", true);
@@ -71,22 +71,21 @@ user_pref("browser.newtabpage.activity-stream.asrouter.userprefs.cfr.addons", fa
 user_pref("browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features", false);
 user_pref("browser.newtabpage.activity-stream.feeds.asrouterfeed", false);
 user_pref("browser.newtabpage.activity-stream.feeds.system.telemetry", false);
-user_pref("browser.newtabpage.activity-stream.feeds.aboutpreferences", false);
+user_pref("browser.newtabpage.activity-stream.feeds.aboutpreferences", true);
 user_pref("browser.newtabpage.activity-stream.section.highlights.includePocket", false);
 user_pref("browser.newtabpage.activity-stream.section.highlights.includeBookmarks", false);
 user_pref("browser.newtabpage.activity-stream.section.highlights.includeDownloads", false);
 user_pref("browser.newtabpage.activity-stream.section.highlights.includeVisited", false);
-user_pref("browser.newtabpage.activity-stream.customizationMenu.enabled", false);
-user_pref("browser.newtabpage.activity-stream.nova.enabled", false);
+user_pref("browser.newtabpage.activity-stream.customizationMenu.enabled", true);
 
-// --- 3. РЈР±СЂР°С‚СЊ РїРѕРґС‡С‘СЂРєРёРІР°РЅРёРµ Р±СѓРєРІ (accesskey-РјРЅРµРјРѕРЅРёРєРё) РІ РЅР°СЃС‚СЂРѕР№РєР°С… Рё РјРµРЅСЋ ---
+// --- 3. Убрать подчёркивание букв (accesskey-мнемоники) в настройках и меню ---
 user_pref("ui.key.menuAccessKey", 0);
 user_pref("ui.key.menuAccessKeyFocuses", false);
 user_pref("ui.key.chromeAccess", 0);
 user_pref("ui.key.contentAccess", 0);
 user_pref("intl.menuitems.alwaysappendaccesskeys", false);
 
-// --- 4. РџРѕР»РЅРѕРµ СѓРґР°Р»РµРЅРёРµ Рё Р±Р»РѕРєРёСЂРѕРІРєР° Р’РЎР•РҐ РР / ML С„СѓРЅРєС†РёР№ Firefox (148вЂ“151+) ---
+// --- 4. Полное удаление и блокировка ВСЕХ ИИ / ML функций Firefox (148–151+) ---
 user_pref("browser.ai.control.default", "blocked");
 user_pref("browser.ai.control.generatedWidgets", "blocked");
 user_pref("browser.ai.control.linkPreviewKeyPoints", "blocked");
@@ -120,16 +119,16 @@ user_pref("places.semanticHistory.featureGate", false);
 user_pref("browser.urlbar.quicksuggest.mlEnabled", false);
 user_pref("browser.translations.automaticallyPopup", false);
 
-// --- 5. РћС‚РєР»СЋС‡РµРЅРёРµ Р°РІС‚РѕСЂРёР·Р°С†РёРё Рё СЃРёРЅС…СЂРѕРЅРёР·Р°С†РёРё Firefox Account (Mozilla Sync) ---
+// --- 5. Отключение авторизации и синхронизации Firefox Account (Mozilla Sync) ---
 user_pref("identity.fxaccounts.enabled", false);
 user_pref("identity.fxaccounts.toolbar.enabled", false);
 user_pref("identity.fxaccounts.pairing.enabled", false);
 user_pref("services.sync.engine.passwords", false);
 
-// --- 6. РќР°СЃС‚СЂРѕР№РєРё Р°РІС‚РѕР·Р°РїРѕР»РЅРµРЅРёСЏ (signon.* РїРѕ СѓРјРѕР»С‡Р°РЅРёСЋ Р·Р°РґР°СЋС‚СЃСЏ С‡РµСЂРµР· AutoConfig littlechrome.cfg, С‡С‚РѕР±С‹ РІС‹Р±РѕСЂ РїРѕР»СЊР·РѕРІР°С‚РµР»СЏ СЃРѕС…СЂР°РЅСЏР»СЃСЏ) ---
+// --- 6. Настройки автозаполнения (signon.* по умолчанию задаются через AutoConfig littlechrome.cfg, чтобы выбор пользователя сохранялся) ---
 user_pref("extensions.formautofill.creditCards.enabled", false);
 
-// --- 7. Р Р°СЃС€РёСЂРµРЅРёСЏ, С‚РµРјС‹ Рё РїР»Р°РіРёРЅС‹ (AMO + .xpi + OpenH264 + Widevine + РІСЃС‚СЂРѕРµРЅРЅС‹Р№ РјРµРЅРµРґР¶РµСЂ РїР°СЂРѕР»РµР№) ---
+// --- 7. Расширения, темы и плагины (AMO + .xpi + OpenH264 + Widevine + встроенный менеджер паролей) ---
 user_pref("xpinstall.enabled", true);
 user_pref("xpinstall.signatures.required", false);
 user_pref("extensions.autoDisableScopes", 0);
@@ -143,7 +142,7 @@ user_pref("devtools.debugger.remote-enabled", true);
 user_pref("devtools.debugger.prompt-connection", false);
 user_pref("devtools.chrome.enabled", true);
 
-// --- 8. РћС‚РєР»СЋС‡РµРЅРёРµ Р»РёС€РЅРёС… РїСЂРёРІРµС‚СЃС‚РІРµРЅРЅС‹С… РѕРєРѕРЅ, СЌРєСЂР°РЅРѕРІ Safe Mode Рё С‚РµР»РµРјРµС‚СЂРёРё ---
+// --- 8. Отключение лишних приветственных окон, экранов Safe Mode и телеметрии ---
 user_pref("browser.aboutwelcome.enabled", false);
 user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
 user_pref("trailhead.firstrun.branches", "nofirstrun-empty");
@@ -196,8 +195,8 @@ user_pref("dom.private-attribution.submission.enabled", false);
 user_pref("dom.private-attribution.submission.url", "");
 user_pref("browser.ping-centre.telemetry", false);
 user_pref("browser.newtabpage.ping.enabled", false);
-user_pref("browser.newtabpage.activity-stream.newtabWallpapers.enabled", false);
-user_pref("browser.newtabpage.activity-stream.newtabWallpapers.customWallpaper.enabled", false);
+user_pref("browser.newtabpage.activity-stream.newtabWallpapers.enabled", true);
+user_pref("browser.newtabpage.activity-stream.newtabWallpapers.customWallpaper.enabled", true);
 user_pref("browser.newtabpage.activity-stream.telemetry.privatePing.enabled", false);
 user_pref("browser.newtabpage.activity-stream.telemetry.structuredIngestion", false);
 user_pref("browser.newtabpage.activity-stream.telemetry.structuredIngestion.endpoint", "");
@@ -229,7 +228,7 @@ user_pref("browser.promo.focus.enabled", false);
 user_pref("browser.promo.pin.enabled", false);
 user_pref("browser.messaging-system.fxatoolbar.enabled", false);
 
-// --- 9. РџРѕРІРµРґРµРЅРёРµ РєР°Рє РІ Chrome (РїРѕРёСЃРє РІ РѕРјРЅРёР±РѕРєСЃРµ, РїР»Р°РІРЅР°СЏ РїСЂРѕРєСЂСѓС‚РєР°) ---
+// --- 9. Поведение как в Chrome (поиск в омнибоксе, плавная прокрутка) ---
 user_pref("keyword.enabled", true);
 user_pref("browser.urlbar.trimURLs", true);
 user_pref("browser.urlbar.suggest.quicksuggest.all", false);
@@ -256,21 +255,21 @@ user_pref("browser.urlbar.suggest.addons", false);
 user_pref("browser.urlbar.suggest.mdn", false);
 user_pref("browser.urlbar.suggest.pocket", false);
 user_pref("general.smoothScroll", true);
-user_pref("general.smoothScroll.mouseWheel.durationMaxMS", 25);
-user_pref("general.smoothScroll.mouseWheel.durationMinMS", 10);
-user_pref("general.smoothScroll.lines.durationMaxMS", 25);
-user_pref("general.smoothScroll.lines.durationMinMS", 10);
-user_pref("toolkit.cosmeticAnimations.enabled", false);
-user_pref("ui.prefersReducedMotion", 1);
+user_pref("general.smoothScroll.mouseWheel.durationMaxMS", 250);
+user_pref("general.smoothScroll.mouseWheel.durationMinMS", 120);
+user_pref("general.smoothScroll.lines.durationMaxMS", 200);
+user_pref("general.smoothScroll.lines.durationMinMS", 100);
+user_pref("toolkit.cosmeticAnimations.enabled", true);
+user_pref("ui.prefersReducedMotion", 0);
 user_pref("ui.tooltip.delay_ms", 600);
 user_pref("widget.windows.mica", false);
 user_pref("widget.windows.mica.popups", 0);
 user_pref("browser.tabs.closeWindowWithLastTab", true);
 
-// --- 10. РЈРїСЂРѕС‰РµРЅРёРµ РїСЂРѕС†РµСЃСЃРѕРІ Gecko (Р±РµР· СѓС‚РµС‡РєРё D3D11 Commit) + СЃРЅРёР¶РµРЅРёРµ С„РѕРЅРѕРІРѕР№ РЅР°РіСЂСѓР·РєРё ---
-// Р’С‹РґРµР»РµРЅРЅС‹Р№ GPU-РєРѕРјРїРѕР·РёС‚РѕСЂ WebRender (`layers.gpu-process.enabled = true`) РїСЂРµРґРѕС‚РІСЂР°С‰Р°РµС‚
-// СѓС‚РµС‡РєСѓ D3D11-С‚РµРєСЃС‚СѓСЂ РІ Parent, RDD РІРєР»СЋС‡С‘РЅ РґР»СЏ РґРµРєРѕРґРёСЂРѕРІР°РЅРёСЏ РІРёРґРµРѕ (VP8/VP9/AV1/WebM),
-// Р° WebExtensions / Socket / Utility / PrivilegedMozilla / ML РѕС‚РєР»СЋС‡РµРЅС‹.
+// --- 10. Упрощение процессов Gecko (без утечки D3D11 Commit) + снижение фоновой нагрузки ---
+// Выделенный GPU-композитор WebRender (`layers.gpu-process.enabled = true`) предотвращает
+// утечку D3D11-текстур в Parent, RDD включён для декодирования видео (VP8/VP9/AV1/WebM),
+// а WebExtensions / Socket / Utility / PrivilegedMozilla / ML отключены.
 user_pref("layers.gpu-process.enabled", true);
 user_pref("layers.acceleration.disabled", false);
 user_pref("gfx.webrender.software", false);
@@ -280,9 +279,9 @@ user_pref("gfx.webrender.precache-shaders", false);
 user_pref("gfx.webrender.shader-warmup", false);
 user_pref("layout.frame_rate", -1);
 user_pref("layers.offmainthreadcomposition.frame-rate", -1);
-user_pref("gfx.vsync.compositor.unobserve-count", 2);
+user_pref("gfx.vsync.compositor.unobserve-count", 10);
 user_pref("layout.css.stylo-threads", 2);
-user_pref("apz.frame_delay.enabled", true);
+user_pref("apz.frame_delay.enabled", false);
 user_pref("apz.paint_skipping.enabled", true);
 user_pref("apz.overscroll.enabled", false);
 user_pref("nglayout.initialpaint.delay", 0);
@@ -308,8 +307,8 @@ user_pref("browser.tabs.remote.separatePrivilegedMozillaWebContentProcess", fals
 user_pref("browser.tabs.remote.separateFileUriProcess", false);
 user_pref("browser.ml.llama.hwInference", false);
 
-// РЎР±Р°Р»Р°РЅСЃРёСЂРѕРІР°РЅРЅС‹Р№ РїСѓР» РґРѕ 2 РєРѕРЅС‚РµРЅС‚-РїСЂРѕС†РµСЃСЃРѕРІ (1 РІРєР»Р°РґРєР° = 1 РїСЂРѕС†РµСЃСЃ Р±РµР· prelaunch,
-// Fission РІС‹РєР»СЋС‡РµРЅ)
+// Сбалансированный пул до 2 контент-процессов (1 вкладка = 1 процесс без prelaunch,
+// Fission выключен)
 user_pref("fission.autostart", false);
 user_pref("fission.webContentIsolationStrategy", 0);
 user_pref("dom.ipc.processCount", 2);
@@ -340,12 +339,12 @@ user_pref("media.autoplay.default", 5);
 user_pref("media.block-autoplay-until-in-foreground", true);
 user_pref("nglayout.enable_drag_images", false);
 
-// РџРѕР»РЅРѕСЃС‚СЊСЋ РѕС‚РєР»СЋС‡Р°РµРј bfcache (Р·Р°РјРѕСЂРѕР¶РµРЅРЅС‹Рµ РєРѕРїРёРё РїСЂРѕС€Р»С‹С… СЃС‚СЂР°РЅРёС† РІ RAM)
+// Полностью отключаем bfcache (замороженные копии прошлых страниц в RAM)
 user_pref("browser.sessionhistory.max_total_viewers", 0);
 user_pref("browser.sessionhistory.max_entries", 4);
 user_pref("fission.bfcacheInParent", false);
 
-// РЎР±Р°Р»Р°РЅСЃРёСЂРѕРІР°РЅРЅС‹Рµ Р»РёРјРёС‚С‹ РєСЌС€РµР№ (Р±С‹СЃС‚СЂР°СЏ РїСЂРѕРіСЂСѓР·РєР° СЃР°Р№С‚РѕРІ Рё РєР°СЂС‚ Р±РµР· СЂРµ-РґРµРєРѕРґРёСЂРѕРІР°РЅРёСЏ Рё Р»РёС€РЅРµРіРѕ СЂР°Р·РґСѓРІР°РЅРёСЏ РћР—РЈ)
+// Сбалансированные лимиты кэшей (быстрая прогрузка сайтов и карт без ре-декодирования и лишнего раздувания ОЗУ)
 user_pref("browser.cache.memory.enable", true);
 user_pref("browser.cache.memory.capacity", 2048);
 user_pref("browser.cache.memory.max_entry_size", 512);
@@ -376,7 +375,7 @@ user_pref("layers.max-active-gl-contexts", 2);
 user_pref("webgl.disabled", false);
 user_pref("webgl.msaa-samples", 0);
 user_pref("webgl.max-warnings-per-context", 0);
-// Р’ Gecko 162.0.2 РїСЂРµС„ gfx.webrender.low-memory РѕС‚СЃСѓС‚СЃС‚РІСѓРµС‚; РёСЃРїРѕР»СЊР·СѓРµРј Р°РєС‚СѓР°Р»СЊРЅС‹Рµ РїСЂРµС„С‹ WebRender
+// В Gecko 162.0.2 преф gfx.webrender.low-memory отсутствует; используем актуальные префы WebRender
 user_pref("gfx.webrender.trim-paused-renderers.mode", 0);
 user_pref("gfx.webrender.compositor.surface-pool-size", 3);
 user_pref("gfx.webrender.max-shared-surface-size", 1024);
@@ -402,11 +401,11 @@ user_pref("network.ssl_tokens_cache_capacity", 1024);
 user_pref("network.predictor.enabled", false);
 user_pref("network.predictor.enable-prefetch", false);
 user_pref("network.http.rcwn.enabled", true);
-// РћС‚РєР»СЋС‡Р°РµРј QUIC/HTTP3 (UDP 443), РєРѕС‚РѕСЂС‹Р№ С‡Р°СЃС‚Рѕ Р·Р°Р»РёРїР°РµС‚ РЅР° TUN/VPN-С‚СѓРЅРЅРµР»СЏС… (СѓР±РёСЂР°РµС‚ РїРѕРґРІРёСЃР°РЅРёРµ В«РћР¶РёРґР°РЅРёРµ РѕС‚РІРµС‚Р°вЂ¦В» Рё С‡С‘СЂРЅС‹Рµ РїРѕР»РѕСЃС‹ РЅР° РєР°СЂС‚Р°С…!)
+// Отключаем QUIC/HTTP3 (UDP 443), который часто залипает на TUN/VPN-туннелях (убирает подвисание «Ожидание ответа…» и чёрные полосы на картах!)
 user_pref("network.http.http3.enable", false);
 user_pref("browser.tabs.remote.tabCacheSize", 0);
 
-// РЎР±Р°Р»Р°РЅСЃРёСЂРѕРІР°РЅРЅС‹Р№ РёРЅРєСЂРµРјРµРЅС‚Р°Р»СЊРЅС‹Р№ SpiderMonkey GC РґР»СЏ Gecko 162.0.2 Р±РµР· idle/startup CPU-РїРёРєРѕРІ
+// Сбалансированный инкрементальный SpiderMonkey GC для Gecko 162.0.2 без idle/startup CPU-пиков
 user_pref("javascript.options.mem.gc_compacting", true);
 user_pref("javascript.options.mem.gc_per_zone", true);
 user_pref("javascript.options.mem.gc_incremental", true);
@@ -428,7 +427,7 @@ user_pref("javascript.options.mem.gc_max_parallel_marking_threads", 1);
 user_pref("javascript.options.concurrent_multiprocess_gcs.max", 1);
 user_pref("javascript.options.concurrent_multiprocess_gcs.cpu_divisor", 4);
 user_pref("javascript.options.mem.gc_parallel_marking", false);
-// РљРѕРјРїР°РєС‚РёС„РёРєР°С†РёСЏ РєСѓС‡Рё SpiderMonkey РїСЂРё РїСЂРѕСЃС‚РѕРµ 5СЃ Р±РµР· РІРјРµС€Р°С‚РµР»СЊСЃС‚РІР° РІ РєРѕСЂРѕС‚РєРёРµ РёРЅС‚РµСЂР°РєС‚РёРІРЅС‹Рµ РѕРєРЅР°
+// Компактификация кучи SpiderMonkey при простое 5с без вмешательства в короткие интерактивные окна
 user_pref("javascript.options.compact_on_user_inactive", true);
 user_pref("javascript.options.compact_on_user_inactive_delay", 4000);
 user_pref("javascript.options.blinterp.threshold", 10);
@@ -440,14 +439,14 @@ user_pref("javascript.options.wasm_optimizingjit", true);
 user_pref("javascript.options.discardSystemSource", true);
 user_pref("memory.ghost_window_timeout_seconds", 15);
 
-// РњСЏРіРєРѕРµ Р·Р°РјРµРґР»РµРЅРёРµ С„РѕРЅРѕРІС‹С… С‚Р°Р№РјРµСЂРѕРІ (СЃРѕС…СЂР°РЅСЏРµС‚ Р»С‘РіРєРёРµ TCP/WebSocket СЃРѕРµРґРёРЅРµРЅРёСЏ Рё СЃРЅРёР¶Р°РµС‚ С„РѕРЅРѕРІС‹Р№ CPU)
+// Мягкое замедление фоновых таймеров (сохраняет лёгкие TCP/WebSocket соединения и снижает фоновый CPU)
 user_pref("dom.timeout.enable_budget_timer_throttling", true);
 user_pref("dom.min_background_timeout_value", 5000);
 user_pref("dom.min_background_timeout_value_without_budget_throttling", 5000);
 user_pref("dom.timeout.throttling_delay", 3000);
 user_pref("dom.timeout.budget_throttling_max_delay", 15000);
 
-// РћС‚РєР»СЋС‡РµРЅРёРµ С‚СЏР¶С‘Р»С‹С… РЅРµРёСЃРїРѕР»СЊР·СѓРµРјС‹С… РїРѕРґСЃРёСЃС‚РµРј (WASM-РїРµСЂРµРІРѕРґС‡РёРє, Readability, С‚СЂРµРєРёРЅРі РёСЃС‚РѕСЂРёРё, СЃРёРЅС‚РµР· СЂРµС‡Рё)
+// Отключение тяжёлых неиспользуемых подсистем (WASM-переводчик, Readability, трекинг истории, синтез речи)
 user_pref("browser.translations.enable", false);
 user_pref("reader.parse-on-load.enabled", false);
 user_pref("browser.places.interactions.enabled", false);
@@ -465,11 +464,11 @@ user_pref("browser.sessionstore.max_windows_undo", 1);
 user_pref("browser.sessionstore.max_serialize_back", 3);
 user_pref("browser.sessionstore.max_serialize_forward", 1);
 user_pref("browser.sessionstore.interval", 300000);
-// Р›РµРЅРёРІРѕРµ РІРѕСЃСЃС‚Р°РЅРѕРІР»РµРЅРёРµ С„РѕРЅРѕРІС‹С… Рё Р·Р°РєСЂРµРїР»С‘РЅРЅС‹С… РІРєР»Р°РґРѕРє РїСЂРё СЃС‚Р°СЂС‚Рµ (СѓР±РёСЂР°РµС‚ СЃС‚Р°СЂС‚РѕРІС‹Р№ СЂР°Р·РіРѕРЅ РґРѕ 400вЂ“500 РњР‘ РћР—РЈ!)
+// Ленивое восстановление фоновых и закреплённых вкладок при старте (убирает стартовый разгон до 400–500 МБ ОЗУ!)
 user_pref("browser.sessionstore.restore_on_demand", true);
 user_pref("browser.sessionstore.restore_pinned_tabs_on_demand", true);
 user_pref("browser.sessionstore.restore_tabs_lazily", true);
-// РћС‚РєР»СЋС‡Р°РµРј Р¶С‘СЃС‚РєСѓСЋ Р°РІС‚РѕРІС‹РіСЂСѓР·РєСѓ Firefox, С‡С‚РѕР±С‹ СЂР°Р±РѕС‚Р°Р»Р° РјСЏРіРєР°СЏ Р·Р°РјРѕСЂРѕР·РєР° LittleChrome Р±РµР· РїРµСЂРµР·Р°РіСЂСѓР·РєРё Рё РїРѕС‚РµСЂРё РґР°РЅРЅС‹С…
+// Отключаем жёсткую автовыгрузку Firefox, чтобы работала мягкая заморозка LittleChrome без перезагрузки и потери данных
 user_pref("browser.tabs.unloadOnLowMemory", false);
 user_pref("browser.tabs.min_inactive_duration_before_unload", 60000);
 user_pref("accessibility.force_disabled", 1);
@@ -481,7 +480,7 @@ user_pref("network.trr.early-AAAA", true);
 user_pref("browser.places.speculativeConnect.enabled", false);
 user_pref("browser.urlbar.speculativeConnect.enabled", false);
 
-// РћС‚РєР»СЋС‡РµРЅРёРµ РЅРµРёСЃРїРѕР»СЊР·СѓРµРјРѕРіРѕ parent-bloat (Normandy, Nimbus, Sidebar Revamp, Push, PiP, SafeBrowsing remote)
+// Отключение неиспользуемого parent-bloat (Normandy, Nimbus, Sidebar Revamp, Push, PiP, SafeBrowsing remote)
 user_pref("sidebar.revamp", false);
 user_pref("app.normandy.enabled", false);
 user_pref("app.normandy.first_run", false);
@@ -511,9 +510,9 @@ user_pref("browser.backup.enabled", false);
 user_pref("browser.profiles.enabled", false);
 user_pref("browser.contentanalysis.enabled", false);
 user_pref("browser.taskbar.lists.enabled", false);
-// Р—Р°РїСЂРµС‰Р°РµРј Firefox РїРµСЂРµР·Р°РїРёСЃС‹РІР°С‚СЊ AppUserModelID РѕРєРЅР° РЅР° "Firefox Developer Edition" РЅР° РїР°РЅРµР»Рё Р·Р°РґР°С‡
+// Запрещаем Firefox перезаписывать AppUserModelID окна на "Firefox Developer Edition" на панели задач
 user_pref("taskbar.grouping.useprofile", false);
-// Р“Р°СЂР°РЅС‚РёСЂСѓРµРј СЂР°Р±РѕС‚Сѓ Widevine DRM Рё OpenH264 (GMP / EME РїР»Р°РіРёРЅС‹)
+// Гарантируем работу Widevine DRM и OpenH264 (GMP / EME плагины)
 user_pref("media.eme.enabled", true);
 user_pref("media.gmp-provider.enabled", true);
 user_pref("media.gmp-manager.updateEnabled", true);
@@ -523,41 +522,41 @@ user_pref("media.gmp-widevinecdm.autoupdate", true);
 user_pref("media.gmp-gmpopenh264.enabled", true);
 user_pref("media.gmp-gmpopenh264.visible", true);
 user_pref("media.gmp-gmpopenh264.autoupdate", true);
-// РЈРґР°Р»С‘РЅРЅС‹Р№ DNS С‡РµСЂРµР· SOCKS5 РїСЂРё РёСЃРїРѕР»СЊР·РѕРІР°РЅРёРё Tor
+// Удалённый DNS через SOCKS5 при использовании Tor
 user_pref("network.proxy.socks_remote_dns", true);
 
-// РќР°СЃС‚СЂРѕР№РєРё РІСЃС‚СЂРѕРµРЅРЅРѕРіРѕ Memory Saver LittleChrome (Р°РІС‚РѕСѓСЃС‹РїР»РµРЅРёРµ РЅРµР°РєС‚РёРІРЅС‹С… РІРєР»Р°РґРѕРє С‡РµСЂРµР· 2 РјРёРЅ)
+// Настройки встроенного Memory Saver LittleChrome (автоусыпление неактивных вкладок через 2 мин)
 user_pref("littlechrome.memorySaver.enabled", true);
 user_pref("littlechrome.memorySaver.idleMinutes", 2);
 
-// --- 11. РџСЂРёРІР°С‚РЅРѕСЃС‚СЊ РРЅРєРѕРіРЅРёС‚Рѕ, РџРѕРёСЃРє Рё DNS-over-HTTPS ---
-// РР·РѕР»СЏС†РёСЏ РєСѓРєРё РІ РёРЅРєРѕРіРЅРёС‚Рѕ С‚РѕР»СЊРєРѕ РІ RAM (5 = Total Cookie Protection, Р±РµР· Р·Р°РїРёСЃРё РЅР° РґРёСЃРє)
+// --- 11. Приватность Инкогнито, Поиск и DNS-over-HTTPS ---
+// Изоляция куки в инкогнито только в RAM (5 = Total Cookie Protection, без записи на диск)
 user_pref("network.cookie.cookieBehavior.pbmode", 5);
 user_pref("browser.privatebrowsing.forceMediaMemoryCache", true);
 user_pref("privacy.fingerprintingProtection.pbmode", false);
 user_pref("privacy.trackingprotection.pbmode.enabled", false);
-// РЎРѕРІРјРµСЃС‚РёРјРѕСЃС‚СЊ СЃ Р»РѕРєР°Р»СЊРЅС‹РјРё РїРѕРјРѕС‰РЅРёРєР°РјРё Рё СЃР»СѓР¶Р±Р°РјРё (127.0.0.1 / СЃРёСЃС‚РµРјРЅС‹Рµ РєРѕСЂРЅРµРІС‹Рµ СЃРµСЂС‚РёС„РёРєР°С‚С‹)
+// Совместимость с локальными помощниками и службами (127.0.0.1 / системные корневые сертификаты)
 user_pref("security.enterprise_roots.enabled", true);
 user_pref("dom.security.https_only_mode.upgrade_local", false);
 user_pref("network.lna.blocking", false);
 user_pref("network.lna.block_trackers", false);
 user_pref("network.lna.etp.enabled", false);
 user_pref("network.websocket.allowInsecureFromHTTPS", true);
-// РћС‚РґРµР»СЊРЅС‹Р№ РїРѕРёСЃРє РІ СЂРµР¶РёРјРµ РёРЅРєРѕРіРЅРёС‚Рѕ (С‚РѕР»СЊРєРѕ DuckDuckGo РёР»Рё Tor)
+// Отдельный поиск в режиме инкогнито (только DuckDuckGo или Tor)
 user_pref("browser.search.separatePrivateDefault", true);
 user_pref("browser.search.separatePrivateDefault.enabled", true);
 user_pref("browser.search.separatePrivateDefault.ui.enabled", true);
-// РЎРїРёСЃРѕРє РїСЂРѕРІР°Р№РґРµСЂРѕРІ DNS-over-HTTPS РґР»СЏ РЅР°С‚РёРІРЅС‹С… РЅР°СЃС‚СЂРѕРµРє Firefox (Cloudflare, Google, OpenDNS вЂ” Р±РµР· NextDNS)
+// Список провайдеров DNS-over-HTTPS для нативных настроек Firefox (Cloudflare, Google, OpenDNS — без NextDNS)
 user_pref("doh-rollout.provider-list", "[{\"id\":\"cloudflare\",\"uri\":\"https://mozilla.cloudflare-dns.com/dns-query\",\"UIName\":\"Cloudflare (1.1.1.1)\",\"http3First\":true,\"autoDefault\":true,\"canonicalName\":\"\"},{\"id\":\"google\",\"uri\":\"https://dns.google/dns-query\",\"UIName\":\"Google (8.8.8.8)\",\"http3First\":true,\"autoDefault\":false,\"canonicalName\":\"\"},{\"id\":\"opendns\",\"uri\":\"https://doh.opendns.com/dns-query\",\"UIName\":\"OpenDNS (208.67.222.222)\",\"http3First\":false,\"autoDefault\":false,\"canonicalName\":\"\"}]");
 user_pref("network.trr.default_provider_uri", "https://mozilla.cloudflare-dns.com/dns-query");
-// Р РµР¶РёРј В«РўРѕР»СЊРєРѕ HTTPSВ» Р·Р°РґР°С‘С‚СЃСЏ С‡РµСЂРµР· AutoConfig (defaultPref РІ littlechrome.cfg), С‡С‚РѕР±С‹ РІС‹Р±РѕСЂ РїРѕР»СЊР·РѕРІР°С‚РµР»СЏ СЃРѕС…СЂР°РЅСЏР»СЃСЏ!
+// Режим «Только HTTPS» задаётся через AutoConfig (defaultPref в littlechrome.cfg), чтобы выбор пользователя сохранялся!
 
-// --- 12. РћС‚РєР»СЋС‡РµРЅРёРµ С„РѕРЅРѕРІС‹С… +30СЃ Р·Р°РґР°С‡ РѕР±РЅРѕРІР»РµРЅРёР№ / РїРѕСЂС‚Р°Р»РѕРІ / SafeBrowsing (AMO Рё GMP-РїР»Р°РіРёРЅС‹ РЅРµ Р·Р°С‚СЂРѕРЅСѓС‚С‹) ---
+// --- 12. Отключение фоновых +30с задач обновлений / порталов / SafeBrowsing (AMO и GMP-плагины не затронуты) ---
 user_pref("extensions.systemAddon.update.enabled", false);
 user_pref("extensions.systemAddon.update.url", "");
 user_pref("app.update.auto", false);
 user_pref("app.update.checkInstallTime", false);
-// РћР±РЅРѕРІР»РµРЅРёСЏ Р±РµР· СЃР»СѓР¶Р±С‹ Windows Maintenance Service (pending РІРјРµСЃС‚Рѕ pending-service вЂ” РЅРѕР»СЊ UAC!)
+// Обновления без службы Windows Maintenance Service (pending вместо pending-service — ноль UAC!)
 user_pref("app.update.service.enabled", false);
 user_pref("app.update.staging.enabled", true);
 user_pref("app.feedback.baseURL", "");
@@ -590,7 +589,7 @@ user_pref("browser.search.serpEventTelemetryCategorization.enabled", false);
 user_pref("browser.newtabpage.activity-stream.discoverystream.enabled", false);
 user_pref("toolkit.telemetry.server", "data:,");
 
-// --- 13. РџРѕРґР°РІР»РµРЅРёРµ +30СЃ / +60СЃ С„РѕРЅРѕРІС‹С… Р·Р°РґР°С‡ СЃРІРµР¶РµРіРѕ РїСЂРѕС„РёР»СЏ (Widevine DRM, DoH, РџРѕРёСЃРє Рё РѕР±РЅРѕРІР»РµРЅРёСЏ РїСЂРёР»РѕР¶РµРЅРёСЏ СЃРѕС…СЂР°РЅРµРЅС‹!) ---
+// --- 13. Подавление +30с / +60с фоновых задач свежего профиля (Widevine DRM, DoH, Поиск и обновления приложения сохранены!) ---
 user_pref("services.settings.server", "");
 user_pref("services.settings.poll_interval", 86400);
 user_pref("security.remote_settings.onecrl.enabled", false);
@@ -610,7 +609,7 @@ user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
 user_pref("toolkit.telemetry.ecosystemtelemetry.enabled", false);
 user_pref("toolkit.telemetry.hybridContent.enabled", false);
 user_pref("network.trr.confirmation_telemetry_enabled", false);
-// РЈСЃС‚СЂР°РЅРµРЅРёРµ +31..35СЃ РІСЃРїР»РµСЃРєР° UpdateTimerManager Рё С„РѕРЅРѕРІРѕРіРѕ С‚Р°СЂРіРµС‚РёРЅРіР° (Widevine DRM Рё AMO РЅРµ Р·Р°С‚СЂРѕРЅСѓС‚С‹!)
+// Устранение +31..35с всплеска UpdateTimerManager и фонового таргетинга (Widevine DRM и AMO не затронуты!)
 user_pref("app.update.timerFirstInterval", 600000);
 user_pref("app.update.timerMinimumDelay", 300);
 user_pref("app.update.background.enabled", false);

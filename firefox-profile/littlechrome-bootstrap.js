@@ -104,8 +104,6 @@
       ["browser.newtabpage.activity-stream.telemetry.structuredIngestion", false],
       ["browser.newtabpage.activity-stream.telemetry.ut.events", false],
       ["browser.newtabpage.ping.enabled", false],
-      ["browser.newtabpage.activity-stream.newtabWallpapers.enabled", false],
-      ["browser.newtabpage.activity-stream.newtabWallpapers.customWallpaper.enabled", false],
       ["browser.newtabpage.activity-stream.asrouter.devtoolsEnabled", false],
       ["browser.newtabpage.activity-stream.asrouter.useRemoteL10n", false],
       ["browser.newtabpage.activity-stream.asrouter.userprefs.cfr.addons", false],
@@ -1058,9 +1056,69 @@
   let activeCustomIconId = "default";
   let activeCustomIconLabel = "По умолчанию (LittleChrome)";
   let activeCustomIconDataUrl = "";
+  let registeredHomeIconSheetUri = null;
 
   function getActiveBrandIconUrl() {
     return activeCustomIconDataUrl || LC_ICON_SVG;
+  }
+
+  function syncHomeIconUserSheet() {
+    try {
+      const sss = Cc["@mozilla.org/content/style-sheet-service;1"].getService(
+        Ci.nsIStyleSheetService
+      );
+      if (!sss) return;
+      const sheetType = sss.USER_SHEET;
+      if (registeredHomeIconSheetUri) {
+        try {
+          if (sss.sheetRegistered(registeredHomeIconSheetUri, sheetType)) {
+            sss.unregisterSheet(registeredHomeIconSheetUri, sheetType);
+          }
+        } catch {}
+        registeredHomeIconSheetUri = null;
+      }
+      if (activeCustomIconId && activeCustomIconId !== "default" && activeCustomIconDataUrl) {
+        const safeUrl = String(activeCustomIconDataUrl).replace(/["\\\r\n]/g, "");
+        if (safeUrl.startsWith("data:image/")) {
+          const css =
+            `@-moz-document url("about:home"), url("about:newtab") {\n` +
+            `  :root {\n` +
+            `    --lc-brand-icon-url: url("${safeUrl}") !important;\n` +
+            `  }\n` +
+            `  html body .logo-and-wordmark .logo,\n` +
+            `  html body .nova-enabled .logo-and-wordmark .logo,\n` +
+            `  html body .nova-enabled .content .logo-and-wordmark .logo {\n` +
+            `    background-image: url("${safeUrl}") !important;\n` +
+            `    filter: none !important;\n` +
+            `  }\n` +
+            `}\n`;
+          const uri = Services.io.newURI("data:text/css;charset=utf-8," + encodeURIComponent(css));
+          sss.loadAndRegisterSheet(uri, sheetType);
+          registeredHomeIconSheetUri = uri;
+        }
+      }
+    } catch {}
+  }
+
+  function syncAllBrandIconsEverywhere() {
+    syncHomeIconUserSheet();
+    try {
+      for (const bw of Services.wm.getEnumerator("navigator:browser")) {
+        if (!bw || bw.closed) continue;
+        syncBrandIconCssOnDoc(bw.document);
+        for (const t of bw.gBrowser?.tabs || []) {
+          const cdoc = t.linkedBrowser?.contentDocument;
+          if (!cdoc) continue;
+          const u = String(cdoc.documentURI || "");
+          if (u.startsWith("about:home") || u.startsWith("about:newtab")) {
+            syncBrandIconCssOnDoc(cdoc);
+          } else if (u.startsWith("about:preferences")) {
+            syncBrandIconCssOnDoc(cdoc);
+            syncBrowserIconPrefsUI(cdoc);
+          }
+        }
+      }
+    } catch {}
   }
 
   function isBrandIconUrl(url) {
@@ -3978,15 +4036,7 @@
           activeCustomIconId = data.icon_id || "default";
           activeCustomIconLabel = data.label || "По умолчанию (LittleChrome)";
           activeCustomIconDataUrl = data.preview_data_url || "";
-          for (const bw of Services.wm.getEnumerator("navigator:browser")) {
-            syncBrandIconCssOnDoc(bw.document);
-            for (const t of bw.gBrowser?.tabs || []) {
-              const cdoc = t.linkedBrowser?.contentDocument;
-              if (cdoc && String(cdoc.documentURI || "").startsWith("about:preferences")) {
-                syncBrowserIconPrefsUI(cdoc);
-              }
-            }
-          }
+          syncAllBrandIconsEverywhere();
         }
       }
     } catch {}
@@ -4171,6 +4221,7 @@
             activeCustomIconLabel = data.label || "По умолчанию (LittleChrome)";
             activeCustomIconDataUrl = data.preview_data_url || "";
             statusEl.textContent = `✓ ${data.message || "Значок обновлён!"}`;
+            syncAllBrandIconsEverywhere();
             updateIconPanelState();
           } else {
             statusEl.textContent = `Ошибка: ${data?.error || "не удалось обновить значок"}`;
@@ -4467,10 +4518,12 @@
     if (!Number.isInteger(fps)) return;
     // НИКОГДА не ставим layout.frame_rate = 1 (или < 15): это запирает RefreshDriver на 1000 мс
     // и вызывает 1-секундный зум при выходе из свёрнутого режима.
-    // Для родной герцовки монитора обязательно ставим `-1` (Hardware VSync)!
+    // Для родной герцовки монитора (включая >60 Гц до инициализации lastActiveMonitorHz)
+    // обязательно ставим `-1` (Hardware VSync)!
     const effectiveFps =
       fps === -1 ||
       (fps >= 0 && fps < 15) ||
+      fps > 60 ||
       (lastActiveMonitorHz > 0 && fps >= lastActiveMonitorHz)
         ? -1
         : fps;
