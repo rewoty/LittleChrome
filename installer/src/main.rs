@@ -76,6 +76,46 @@ fn spawn_installed_browser_detached(exe_path: &Path) {
 const PAYLOAD_MAGIC: &[u8; 8] = b"LCSETUP1";
 const FOOTER_LEN: u64 = 16;
 
+const AUTOCONFIG_JS_CONTENT: &str = concat!(
+    "pref(\"general.config.filename\", \"littlechrome.cfg\");\n",
+    "pref(\"general.config.obscure_value\", 0);\n",
+);
+
+const LITTLECHROME_CFG_CONTENT: &str = concat!(
+    "// LittleChrome built-in default preferences (user choices in about:preferences persist)\n",
+    "defaultPref(\"browser.launcherProcess.enabled\", false);\n",
+    "defaultPref(\"dom.security.https_only_mode\", true);\n",
+    "defaultPref(\"dom.security.https_only_mode.upgrade_local\", false);\n",
+    "defaultPref(\"dom.security.https_only_mode_pbm\", false);\n",
+    "defaultPref(\"dom.security.https_only_mode_ever_enabled\", true);\n",
+    "defaultPref(\"dom.security.https_only_mode_ever_enabled_pbm\", false);\n",
+    "defaultPref(\"signon.rememberSignons\", false);\n",
+    "defaultPref(\"signon.autofillForms\", false);\n",
+    "defaultPref(\"signon.generation.enabled\", false);\n",
+    "defaultPref(\"signon.management.page.breach-alerts.enabled\", false);\n",
+    "defaultPref(\"datareporting.healthreport.uploadEnabled\", false);\n",
+    "defaultPref(\"datareporting.usage.uploadEnabled\", false);\n",
+    "defaultPref(\"datareporting.policy.dataSubmissionEnabled\", false);\n",
+    "defaultPref(\"datareporting.policy.dataSubmissionPolicyBypassNotification\", true);\n",
+    "lockPref(\"telemetry.fog.init_on_shutdown\", false);\n",
+    "defaultPref(\"toolkit.telemetry.enabled\", false);\n",
+    "defaultPref(\"toolkit.telemetry.unified\", false);\n",
+    "defaultPref(\"toolkit.telemetry.shutdownPingSender.enabled\", false);\n",
+    "defaultPref(\"app.normandy.enabled\", false);\n",
+    "defaultPref(\"app.shield.optoutstudies.enabled\", false);\n",
+    "defaultPref(\"nimbus.rollouts.enabled\", false);\n",
+    "lockPref(\"app.update.auto\", false);\n",
+    "lockPref(\"app.update.url\", \"\");\n",
+    "defaultPref(\"app.update.url.manual\", \"\");\n",
+    "defaultPref(\"app.update.url.details\", \"\");\n",
+    "defaultPref(\"app.update.background.enabled\", false);\n",
+    "defaultPref(\"app.update.background.scheduling.enabled\", false);\n",
+    "defaultPref(\"app.update.background.messaging.targeting.snapshot.intervalSec\", 2147483);\n",
+    "defaultPref(\"browser.newtabpage.ping.enabled\", false);\n",
+    "defaultPref(\"browser.newtabpage.activity-stream.newtabWallpapers.enabled\", false);\n",
+    "defaultPref(\"browser.newtabpage.activity-stream.newtabWallpapers.customWallpaper.enabled\", false);\n",
+);
+
 #[cfg(target_os = "windows")]
 mod win_ui {
     use std::ffi::c_void;
@@ -893,22 +933,11 @@ fn install_or_update_files(
         let _ = fs::create_dir_all(&pref_dir);
         let _ = fs::write(
             pref_dir.join("autoconfig.js"),
-            "pref(\"general.config.filename\", \"littlechrome.cfg\");\npref(\"general.config.obscure_value\", 0);\n",
+            AUTOCONFIG_JS_CONTENT.as_bytes(),
         );
         let _ = fs::write(
             runtime_dst.join("littlechrome.cfg"),
-            concat!(
-                "// LittleChrome built-in default preferences (user choices in about:preferences persist)\n",
-                "defaultPref(\"dom.security.https_only_mode\", true);\n",
-                "defaultPref(\"dom.security.https_only_mode.upgrade_local\", false);\n",
-                "defaultPref(\"dom.security.https_only_mode_pbm\", false);\n",
-                "defaultPref(\"dom.security.https_only_mode_ever_enabled\", true);\n",
-                "defaultPref(\"dom.security.https_only_mode_ever_enabled_pbm\", false);\n",
-                "defaultPref(\"signon.rememberSignons\", false);\n",
-                "defaultPref(\"signon.autofillForms\", false);\n",
-                "defaultPref(\"signon.generation.enabled\", false);\n",
-                "defaultPref(\"signon.management.page.breach-alerts.enabled\", false);\n",
-            ),
+            LITTLECHROME_CFG_CONTENT.as_bytes(),
         );
     }
 
@@ -1511,5 +1540,86 @@ mod tests {
         assert!(!clean2.contains("AnotherPerson"));
         assert!(clean2.contains("D:/Users/<user>/file.bin"));
         assert!(!clean2.contains('\n'));
+    }
+
+    #[test]
+    fn test_bundled_autoconfig_and_cfg_content_lf_and_zero_telemetry() {
+        assert!(!AUTOCONFIG_JS_CONTENT.as_bytes().contains(&b'\r'));
+        assert!(!LITTLECHROME_CFG_CONTENT.as_bytes().contains(&b'\r'));
+        assert!(LITTLECHROME_CFG_CONTENT.starts_with("//"));
+        assert!(LITTLECHROME_CFG_CONTENT.ends_with('\n'));
+
+        for expected in [
+            "defaultPref(\"browser.launcherProcess.enabled\", false);",
+            "defaultPref(\"dom.security.https_only_mode\", true);",
+            "defaultPref(\"dom.security.https_only_mode.upgrade_local\", false);",
+            "defaultPref(\"dom.security.https_only_mode_pbm\", false);",
+            "defaultPref(\"dom.security.https_only_mode_ever_enabled\", true);",
+            "defaultPref(\"dom.security.https_only_mode_ever_enabled_pbm\", false);",
+            "defaultPref(\"signon.rememberSignons\", false);",
+            "defaultPref(\"signon.autofillForms\", false);",
+            "defaultPref(\"signon.generation.enabled\", false);",
+            "defaultPref(\"signon.management.page.breach-alerts.enabled\", false);",
+            "defaultPref(\"datareporting.healthreport.uploadEnabled\", false);",
+            "defaultPref(\"datareporting.usage.uploadEnabled\", false);",
+            "defaultPref(\"datareporting.policy.dataSubmissionEnabled\", false);",
+            "defaultPref(\"datareporting.policy.dataSubmissionPolicyBypassNotification\", true);",
+            "lockPref(\"telemetry.fog.init_on_shutdown\", false);",
+            "defaultPref(\"toolkit.telemetry.enabled\", false);",
+            "defaultPref(\"toolkit.telemetry.unified\", false);",
+            "defaultPref(\"toolkit.telemetry.shutdownPingSender.enabled\", false);",
+            "defaultPref(\"app.normandy.enabled\", false);",
+            "defaultPref(\"app.shield.optoutstudies.enabled\", false);",
+            "defaultPref(\"nimbus.rollouts.enabled\", false);",
+            "lockPref(\"app.update.auto\", false);",
+            "lockPref(\"app.update.url\", \"\");",
+            "defaultPref(\"app.update.url.manual\", \"\");",
+            "defaultPref(\"app.update.url.details\", \"\");",
+            "defaultPref(\"app.update.background.enabled\", false);",
+            "defaultPref(\"app.update.background.scheduling.enabled\", false);",
+            "defaultPref(\"app.update.background.messaging.targeting.snapshot.intervalSec\", 2147483);",
+            "defaultPref(\"browser.newtabpage.ping.enabled\", false);",
+            "defaultPref(\"browser.newtabpage.activity-stream.newtabWallpapers.enabled\", false);",
+            "defaultPref(\"browser.newtabpage.activity-stream.newtabWallpapers.customWallpaper.enabled\", false);",
+        ] {
+            assert!(
+                LITTLECHROME_CFG_CONTENT.contains(expected),
+                "missing expected pref in littlechrome.cfg: {expected}"
+            );
+        }
+        assert!(
+            !LITTLECHROME_CFG_CONTENT.contains("intervalSec\", 0)"),
+            "targeting.snapshot.intervalSec must NEVER be 0"
+        );
+        assert!(
+            !LITTLECHROME_CFG_CONTENT.contains("defaultPref(\"telemetry.fog.init_on_shutdown\""),
+            "telemetry.fog.init_on_shutdown must be lockPref, not defaultPref"
+        );
+
+        let tmp = std::env::temp_dir().join(format!("lc_installer_cfg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let src = tmp.join("src");
+        let dst = tmp.join("dst");
+        let ud = tmp.join("userdata");
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::create_dir_all(src.join("runtime")).unwrap();
+        fs::write(src.join("LittleChrome.exe"), b"lc").unwrap();
+        fs::write(src.join("bin/vault-server.exe"), b"vs").unwrap();
+        fs::write(src.join("runtime/firefox.exe"), b"ff").unwrap();
+        fs::write(src.join("runtime/default-browser-agent.exe"), b"dba").unwrap();
+
+        let self_exe = tmp.join("setup.exe");
+        fs::write(&self_exe, b"setup").unwrap();
+
+        install_or_update_files(&src, &dst, &ud, &self_exe).unwrap();
+
+        let ac_bytes = fs::read(dst.join("runtime/defaults/pref/autoconfig.js")).unwrap();
+        let cfg_bytes = fs::read(dst.join("runtime/littlechrome.cfg")).unwrap();
+        assert_eq!(ac_bytes, AUTOCONFIG_JS_CONTENT.as_bytes());
+        assert_eq!(cfg_bytes, LITTLECHROME_CFG_CONTENT.as_bytes());
+        assert!(!dst.join("runtime/default-browser-agent.exe").exists());
+        assert!(!dst.join("runtime/distribution/policies.json").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

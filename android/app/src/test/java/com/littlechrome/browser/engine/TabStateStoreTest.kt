@@ -33,7 +33,7 @@ class TabStateStoreTest {
                 url = "https://example.com/path?q=1",
                 isDesktopMode = true,
                 isAlwaysActive = true,
-                pendingSerializedState = """{"history":["https://example.com/path?q=1"]}""",
+                savedStateBlob = """{"history":["https://example.com/path?q=1"]}""",
             ),
             BrowserTab(
                 id = "tab-bg-tor",
@@ -41,7 +41,7 @@ class TabStateStoreTest {
                 url = "https://duckduckgo.com/?q=privacy",
                 isTorTab = true,
                 isPdfHint = true,
-                pendingSerializedState = """{"history":["https://duckduckgo.com/?q=privacy"]}""",
+                savedStateBlob = """{"history":["https://duckduckgo.com/?q=privacy"]}""",
             ),
         )
 
@@ -134,13 +134,13 @@ class TabStateStoreTest {
                 id = "tab-exact",
                 title = "Exact",
                 url = "https://exact.example",
-                pendingSerializedState = exactLimitState,
+                savedStateBlob = exactLimitState,
             ),
             BrowserTab(
                 id = "tab-over",
                 title = "Over",
                 url = "https://over.example",
-                pendingSerializedState = oversizedState,
+                savedStateBlob = oversizedState,
             ),
         )
 
@@ -230,5 +230,27 @@ class TabStateStoreTest {
         assertNotNull(loaded)
         assertEquals("t2", loaded!!.activeTabId)
         assertEquals(listOf("t2"), loaded.tabs.map { it.id })
+    }
+
+    @Test
+    fun legacyV119GeckoJsonSessionStateIsRejectedCleanlyByWebViewDeserializer() {
+        val dir = tempFolder.newFolder("tabs-v119-upgrade")
+        val store = TabStateStore(dir)
+        val stateFile = File(dir, TabStateStore.STATE_FILE_NAME)
+        stateFile.writeText(
+            """{"version":1,"activeTabId":"t1","tabs":[{"id":"t1","title":"Legacy","url":"https://example.com","sessionState":"{\"history\":[\"https://example.com\"]}"}]}""",
+            Charsets.UTF_8,
+        )
+
+        val loaded = store.load()
+        assertNotNull(loaded)
+        assertEquals(1, loaded!!.tabs.size)
+        val legacyBlob = loaded.tabs[0].sessionState
+        assertNotNull(legacyBlob)
+
+        // v1.1.9 -> v1.2.0 upgrade guard: JSON sessionState and corrupt Base64 must return null cleanly
+        assertNull(TabManager.deserializeWebViewState(legacyBlob))
+        assertNull(TabManager.deserializeWebViewState("not-valid-base64!!!"))
+        assertNull(TabManager.deserializeWebViewState("   "))
     }
 }

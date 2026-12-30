@@ -267,7 +267,7 @@
         res.data.latest.iv,
         res.data.latest.ciphertext
       );
-      state.vault = VaultCrypto.mergeVaults(state.vault, remoteVault);
+      state.vault = await VaultCrypto.mergeVaultsAsync(state.vault, remoteVault);
       state.version = res.data.latest.version;
       return pushVault(retries - 1);
     }
@@ -555,18 +555,23 @@
   }
 
   // ==================== GENERATOR ====================
-  function updateGenerator() {
+  let generatorSeq = 0;
+  async function updateGenerator() {
+    const seq = ++generatorSeq;
     const length = Number($("gen-len").value);
     $("gen-len-val").textContent = String(length);
-    const pw = VaultCrypto.generatePassword({
+    const opts = {
       length,
       upper: $("gen-upper").checked,
       lower: $("gen-lower").checked,
       digits: $("gen-digits").checked,
       symbols: $("gen-symbols").checked,
-    });
+    };
+    const pw = await VaultCrypto.generatePasswordAsync(opts);
+    if (seq !== generatorSeq) return;
     $("gen-output").textContent = pw;
-    const st = VaultCrypto.evaluateStrength(pw);
+    const st = await VaultCrypto.evaluateStrengthAsync(pw);
+    if (seq !== generatorSeq) return;
     const color =
       st.level === "strong" ? "var(--ok)" : st.level === "medium" ? "var(--warn)" : "var(--danger)";
     $("gen-strength").innerHTML = `<span style="color:${color}">Надёжность: ${st.label}</span>`;
@@ -727,8 +732,8 @@
   });
   $("item-form").addEventListener("submit", handleSaveItem);
   $("item-delete").addEventListener("click", handleDeleteItem);
-  $("item-gen-btn").addEventListener("click", () => {
-    const pw = VaultCrypto.generatePassword({ length: 18 });
+  $("item-gen-btn").addEventListener("click", async () => {
+    const pw = await VaultCrypto.generatePasswordAsync({ length: 18 });
     $("item-password").value = pw;
     $("item-password").type = "text";
   });

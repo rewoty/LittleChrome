@@ -108,10 +108,69 @@ const VaultDomain = (() => {
     return scored.map((s) => s.item);
   }
 
+  function resolveLoopbackBaseUrl(serverUrl) {
+    if (!serverUrl) return null;
+    try {
+      const parsed = new URL(serverUrl);
+      const h = parsed.hostname.toLowerCase();
+      if (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        (h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]")
+      ) {
+        return parsed.origin;
+      }
+    } catch {}
+    return null;
+  }
+
+  async function matchItemsAsync(items, pageUrl, serverUrl = null) {
+    const list = Array.isArray(items) ? items : [];
+    if (list.length === 0 || !pageUrl) return [];
+    const loopbackBase = resolveLoopbackBaseUrl(serverUrl);
+    if (loopbackBase) {
+      try {
+        const byId = new Map();
+        const stripped = [];
+        for (const it of list) {
+          if (!it || it.id == null) continue;
+          const id = String(it.id);
+          byId.set(id, it);
+          // Strict zero-plaintext invariant: send ONLY stripped domain-match metadata
+          stripped.push({
+            id,
+            url: String(it.url || ""),
+            updatedAt: Number(it.updatedAt || 0),
+            deleted: Boolean(it.deleted),
+          });
+        }
+        const resp = await fetch(`${loopbackBase}/api/vault/domain/match`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ items: stripped, pageUrl: String(pageUrl) }),
+        });
+        if (resp.ok) {
+          const data = await resp.json().catch(() => null);
+          if (data && data.ok && Array.isArray(data.ids)) {
+            const matched = [];
+            for (const id of data.ids) {
+              const orig = byId.get(String(id));
+              if (orig && !orig.deleted) matched.push(orig);
+            }
+            return matched;
+          }
+        }
+      } catch {
+        // Transparent fallback to sync JS matcher
+      }
+    }
+    return matchItems(list, pageUrl);
+  }
+
   return {
     getHost,
     getBaseDomain,
     isVaultServerUrl,
     matchItems,
+    matchItemsAsync,
   };
 })();

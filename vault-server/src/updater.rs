@@ -5,7 +5,7 @@
 //! с отслеживанием прогресса (0..=100%), проверяет заголовок PE (`MZ`) и размер (> 5 МБ),
 //! и запускает установщик отвязанным процессом с `--silent --relaunch`.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -14,20 +14,13 @@ use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub use engine::updater_core::{parse_github_release_json, ReleaseInfo};
+
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/rewoty/LittleChrome/releases/latest";
-pub const SETUP_ASSET_NAME: &str = "LittleChrome-Setup-x64.exe";
 pub const CHECK_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 pub const MIN_INSTALLER_SIZE_BYTES: u64 = 5_000_000;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ReleaseInfo {
-    pub latest_version: String,
-    pub release_url: String,
-    pub download_url: String,
-    pub asset_size: u64,
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateCheckResponse {
@@ -50,26 +43,6 @@ pub struct UpdateStatusResponse {
     pub progress_pct: u8,
     pub latest_version: String,
     pub error: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GitHubReleasePayload {
-    #[serde(default)]
-    tag_name: String,
-    #[serde(default)]
-    html_url: String,
-    #[serde(default)]
-    assets: Vec<GitHubAssetPayload>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GitHubAssetPayload {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    browser_download_url: String,
-    #[serde(default)]
-    size: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,80 +94,9 @@ fn parse_url(raw: &str) -> Result<ParsedHttpsUrl, String> {
     })
 }
 
-/// Сравнивает две версии SemVer (допускает опциональный префикс `v`/`V` и суффикс `-prerelease`).
-/// Например: `"v1.1.8" > "1.1.7"`, `"1.1.7-beta.1" < "1.1.7"`, `"v1.1.7" == "1.1.7"`.
+/// Сравнивает две версии SemVer (делегируется в общий модуль `engine::updater_core`).
 pub fn compare_semver(a: &str, b: &str) -> Ordering {
-    let split_ver = |raw: &str| -> (Vec<u64>, Option<String>) {
-        let s = raw
-            .trim()
-            .strip_prefix('v')
-            .or_else(|| raw.trim().strip_prefix('V'))
-            .unwrap_or(raw.trim());
-        let no_build = s.split('+').next().unwrap_or(s);
-        let (core, pre) = match no_build.split_once('-') {
-            Some((c, p)) if !p.trim().is_empty() => (c, Some(p.trim().to_ascii_lowercase())),
-            _ => (no_build, None),
-        };
-        let nums: Vec<u64> = core
-            .split('.')
-            .map(|part| {
-                let digits_end = part
-                    .find(|c: char| !c.is_ascii_digit())
-                    .unwrap_or(part.len());
-                part[..digits_end].parse::<u64>().unwrap_or(0)
-            })
-            .collect();
-        (nums, pre)
-    };
-
-    let (nums_a, pre_a) = split_ver(a);
-    let (nums_b, pre_b) = split_ver(b);
-    let max_len = nums_a.len().max(nums_b.len());
-    for i in 0..max_len {
-        let va = *nums_a.get(i).unwrap_or(&0);
-        let vb = *nums_b.get(i).unwrap_or(&0);
-        let ord = va.cmp(&vb);
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-
-    match (pre_a, pre_b) {
-        (None, None) => Ordering::Equal,
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (Some(pa), Some(pb)) => pa.cmp(&pb),
-    }
-}
-
-/// Извлекает версию, ссылку на релиз и ассет `LittleChrome-Setup-x64.exe` из ответа GitHub Releases API.
-pub fn parse_github_release_json(raw: &str) -> Result<ReleaseInfo, String> {
-    let payload: GitHubReleasePayload =
-        serde_json::from_str(raw).map_err(|e| format!("Некорректный JSON ответа GitHub: {e}"))?;
-    let latest_version = payload
-        .tag_name
-        .trim()
-        .strip_prefix('v')
-        .or_else(|| payload.tag_name.trim().strip_prefix('V'))
-        .unwrap_or(payload.tag_name.trim())
-        .to_string();
-    if latest_version.is_empty() {
-        return Err("В ответе GitHub Releases отсутствует tag_name".to_string());
-    }
-    let asset = payload
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(SETUP_ASSET_NAME));
-    let (download_url, asset_size) = match asset {
-        Some(a) => (a.browser_download_url.trim().to_string(), a.size),
-        None => (String::new(), 0),
-    };
-    Ok(ReleaseInfo {
-        latest_version,
-        release_url: payload.html_url.trim().to_string(),
-        download_url,
-        asset_size,
-    })
+    engine::updater_core::compare_semver_ordering(a, b)
 }
 
 /// Проверяет, что скачанный файл — валидный Windows PE (`MZ`) и его размер строго больше `MIN_INSTALLER_SIZE_BYTES`.

@@ -260,6 +260,293 @@ pub fn normalize_input_to_url(raw_input: &str, search_engine: &str, is_private: 
     out
 }
 
+/// Normalizes a URL's hostname to lowercase without `www.` (returns `""` for invalid/non-host URLs).
+pub fn extract_host(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return String::new();
+    }
+
+    let rest = if let Some(pos) = trimmed.find("://") {
+        let scheme = &trimmed[..pos];
+        if !(scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("https")
+            || scheme.eq_ignore_ascii_case("ws")
+            || scheme.eq_ignore_ascii_case("wss")
+            || scheme.eq_ignore_ascii_case("ftp"))
+        {
+            return String::new();
+        }
+        &trimmed[pos + 3..]
+    } else {
+        let before_slash = trimmed.split(&['/', '?', '#'][..]).next().unwrap_or(trimmed);
+        if let Some(colon) = before_slash.find(':') {
+            if !before_slash.starts_with('[') {
+                let after = &before_slash[colon + 1..];
+                if after.is_empty() || !after.bytes().all(|b| b.is_ascii_digit()) {
+                    return String::new();
+                }
+            }
+        }
+        trimmed
+    };
+
+    let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    if authority.is_empty() {
+        return String::new();
+    }
+    let hostport = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if hostport.is_empty() {
+        return String::new();
+    }
+
+    let raw_host = if hostport.starts_with('[') {
+        match hostport.find(']') {
+            Some(end) => {
+                let after = &hostport[end + 1..];
+                if !after.is_empty() {
+                    let Some(port_str) = after.strip_prefix(':') else {
+                        return String::new();
+                    };
+                    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                        return String::new();
+                    }
+                }
+                &hostport[..=end]
+            }
+            None => return String::new(),
+        }
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
+        if !p.is_empty() && !p.bytes().all(|b| b.is_ascii_digit()) {
+            return String::new();
+        }
+        h
+    } else {
+        hostport
+    };
+
+    let lower = raw_host.to_ascii_lowercase();
+    if lower.is_empty() {
+        return String::new();
+    }
+    lower.strip_prefix("www.").unwrap_or(&lower).to_string()
+}
+
+/// Extracts `scheme://host[:port]` origin from an HTTP(S)/WS(S) URL (or `""` if invalid).
+pub fn extract_origin(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return String::new();
+    }
+    let Some(pos) = trimmed.find("://") else {
+        return String::new();
+    };
+    let scheme_raw = &trimmed[..pos];
+    if !(scheme_raw.eq_ignore_ascii_case("http")
+        || scheme_raw.eq_ignore_ascii_case("https")
+        || scheme_raw.eq_ignore_ascii_case("ws")
+        || scheme_raw.eq_ignore_ascii_case("wss"))
+    {
+        return String::new();
+    }
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let rest = &trimmed[pos + 3..];
+    let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    if authority.is_empty() {
+        return String::new();
+    }
+    let hostport = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if hostport.is_empty() {
+        return String::new();
+    }
+
+    let (host_raw, port_opt): (&str, Option<u16>) = if hostport.starts_with('[') {
+        match hostport.find(']') {
+            Some(end) => {
+                let h = &hostport[..=end];
+                let after = &hostport[end + 1..];
+                if after.is_empty() {
+                    (h, None)
+                } else if let Some(p_str) = after.strip_prefix(':') {
+                    let Ok(p) = p_str.parse::<u16>() else {
+                        return String::new();
+                    };
+                    if p == 0 {
+                        return String::new();
+                    }
+                    (h, Some(p))
+                } else {
+                    return String::new();
+                }
+            }
+            None => return String::new(),
+        }
+    } else if let Some((h, p_str)) = hostport.rsplit_once(':') {
+        if h.is_empty() {
+            return String::new();
+        }
+        if p_str.is_empty() {
+            (h, None)
+        } else {
+            let Ok(p) = p_str.parse::<u16>() else {
+                return String::new();
+            };
+            if p == 0 {
+                return String::new();
+            }
+            (h, Some(p))
+        }
+    } else {
+        (hostport, None)
+    };
+
+    let host = host_raw.to_ascii_lowercase();
+    if host.is_empty() {
+        return String::new();
+    }
+
+    let include_port = match (scheme.as_str(), port_opt) {
+        ("http" | "ws", Some(80)) => None,
+        ("https" | "wss", Some(443)) => None,
+        (_, p) => p,
+    };
+
+    match include_port {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    }
+}
+
+#[inline]
+fn parse_ipv4_octets(host: &str) -> Option<[u8; 4]> {
+    let mut octets = [0u8; 4];
+    let mut count = 0usize;
+    for part in host.split('.') {
+        if count >= 4 || part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let val: u16 = part.parse().ok()?;
+        if val > 255 {
+            return None;
+        }
+        octets[count] = val as u8;
+        count += 1;
+    }
+    if count == 4 {
+        Some(octets)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_local_or_private_host(raw_host: &str) -> bool {
+    let trimmed = raw_host.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let no_brackets = trimmed.trim_start_matches('[').trim_end_matches(']');
+    if no_brackets == "::1" || no_brackets == "0:0:0:0:0:0:0:1" {
+        return true;
+    }
+    let host = trimmed.strip_prefix("www.").unwrap_or(&trimmed);
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "local"
+        || host.ends_with(".local")
+        || host.ends_with(".onion")
+        || host == "0.0.0.0"
+    {
+        return true;
+    }
+    if let Some([a, b, _, _]) = parse_ipv4_octets(host) {
+        if a == 127 || a == 10 || a == 0 {
+            return true;
+        }
+        if a == 192 && b == 168 {
+            return true;
+        }
+        if a == 172 && (16..=31).contains(&b) {
+            return true;
+        }
+        if a == 169 && b == 254 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Upgrades `http://` URLs to `https://` for HTTPS-Only mode, skipping `localhost`,
+/// `127.0.0.1`, `[::1]`, RFC-1918 private IPv4s (`10.*`, `192.168.*`, `172.16-31.*`),
+/// `.local`, `.onion`, and any host listed in `exceptions`.
+pub fn upgrade_http_to_https(url: &str, exceptions: &[String]) -> String {
+    let trimmed = url.trim();
+    if trimmed.len() <= 7 || !trimmed[..7].eq_ignore_ascii_case("http://") {
+        return url.to_string();
+    }
+    let host = extract_host(trimmed);
+    if host.is_empty() || is_local_or_private_host(&host) {
+        return url.to_string();
+    }
+    for ex in exceptions {
+        let norm = extract_host(ex);
+        if !norm.is_empty() && (host == norm || host.ends_with(&format!(".{norm}"))) {
+            return url.to_string();
+        }
+    }
+    let mut out = String::with_capacity(trimmed.len() + 1);
+    out.push_str("https://");
+    out.push_str(&trimmed[7..]);
+    out
+}
+
+/// Returns `true` if `url` or page `title` represents a PDF document.
+pub fn is_pdf_url(url: &str, title: &str) -> bool {
+    let u = url.trim();
+    if u.is_empty()
+        || u == HOME_URL
+        || u == "about:blank"
+        || u == "about:home"
+        || u == "about:newtab"
+    {
+        return false;
+    }
+    let lower_url = u.to_ascii_lowercase();
+    let lower_title = title.trim().to_ascii_lowercase();
+    let path_part = lower_url
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    if path_part.ends_with(".pdf") || lower_url.ends_with(".pdf") {
+        return true;
+    }
+    if lower_url.contains("pdf.js") || lower_url.contains("application/pdf") {
+        return true;
+    }
+    if lower_url.starts_with("content://")
+        && (lower_url.contains(".pdf") || lower_url.contains("pdf"))
+    {
+        return true;
+    }
+    if lower_url.contains(".pdf?")
+        || lower_url.contains(".pdf#")
+        || lower_url.contains(".pdf&")
+        || lower_url.contains("%2epdf")
+    {
+        return true;
+    }
+    lower_title.ends_with(".pdf")
+}
+
 /// Ultra-fast direct UTF-8 byte-loop heuristic deciding if a page sample needs translation into
 /// `target_lang` (`"ru"`, `"en"`, etc.) with zero allocations and zero Unicode trie lookups.
 pub fn needs_translation(sample_text: &str, target_lang: &str) -> bool {
@@ -416,5 +703,74 @@ mod tests {
             "Welcome to Mozilla GeckoView documentation for Android developers and browser engineers.",
             "en"
         ));
+    }
+
+    #[test]
+    fn extract_host_and_origin_work_for_standard_and_edge_urls() {
+        assert_eq!(extract_host("https://WWW.GitHub.com:443/octocat"), "github.com");
+        assert_eq!(extract_host("http://user:pass@sub.example.co.uk:8080/a?b=1"), "sub.example.co.uk");
+        assert_eq!(extract_host("http://[::1]:8765/api"), "[::1]");
+        assert_eq!(extract_host("example.com/login"), "example.com");
+        assert_eq!(extract_host("about:blank"), "");
+        assert_eq!(extract_host("javascript:alert(1)"), "");
+
+        assert_eq!(extract_origin("https://www.GitHub.com/login"), "https://www.github.com");
+        assert_eq!(extract_origin("https://example.com:443/a"), "https://example.com");
+        assert_eq!(extract_origin("http://example.com:80/a"), "http://example.com");
+        assert_eq!(extract_origin("http://127.0.0.1:8765/api"), "http://127.0.0.1:8765");
+        assert_eq!(extract_origin("http://[::1]:8765/api"), "http://[::1]:8765");
+        assert_eq!(extract_origin("about:home"), "");
+        assert_eq!(extract_origin("not-a-url"), "");
+    }
+
+    #[test]
+    fn upgrade_http_to_https_skips_local_private_onion_and_exceptions() {
+        let exceptions = vec!["legacy.example.org".to_string()];
+        assert_eq!(
+            upgrade_http_to_https("http://example.com/path?q=1", &exceptions),
+            "https://example.com/path?q=1"
+        );
+        assert_eq!(
+            upgrade_http_to_https("HTTP://www.site.org:8080/test", &exceptions),
+            "https://www.site.org:8080/test"
+        );
+        assert_eq!(
+            upgrade_http_to_https("https://already.secure/x", &exceptions),
+            "https://already.secure/x"
+        );
+
+        for skip in [
+            "http://localhost:8765/health",
+            "http://sub.localhost/test",
+            "http://127.0.0.1:8765/tor",
+            "http://[::1]:8765/",
+            "http://10.0.0.5/router",
+            "http://192.168.1.1/login",
+            "http://172.16.0.1/",
+            "http://172.31.255.1/",
+            "http://printer.local/admin",
+            "http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/",
+            "http://legacy.example.org/app",
+            "http://sub.legacy.example.org/app",
+        ] {
+            assert_eq!(upgrade_http_to_https(skip, &exceptions), skip, "must skip {skip}");
+        }
+
+        // 172.32.x.x is public, not RFC-1918
+        assert_eq!(
+            upgrade_http_to_https("http://172.32.0.1/", &exceptions),
+            "https://172.32.0.1/"
+        );
+    }
+
+    #[test]
+    fn is_pdf_url_detects_pdf_paths_queries_and_titles() {
+        assert!(is_pdf_url("https://example.com/docs/paper.PDF", ""));
+        assert!(is_pdf_url("https://example.com/view?file=doc.pdf&dl=0", ""));
+        assert!(is_pdf_url("https://example.com/download/123", "Annual Report.pdf"));
+        assert!(is_pdf_url("content://com.android.providers/document/12.pdf", ""));
+        assert!(!is_pdf_url("https://www.google.com/search?q=pdf+reader", "pdf reader - Google"));
+        assert!(!is_pdf_url("littlechrome://home", "document.pdf"));
+        assert!(!is_pdf_url("about:blank", ""));
     }
 }

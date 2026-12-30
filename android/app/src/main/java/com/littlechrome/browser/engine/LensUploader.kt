@@ -12,15 +12,15 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import org.mozilla.geckoview.GeckoRuntime
-import org.mozilla.geckoview.GeckoWebExecutor
-import org.mozilla.geckoview.WebRequest
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.FilterInputStream
 import java.io.InputStream
+import java.net.HttpURLConnection
 import java.net.URI
+import java.net.URL
 import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -36,10 +36,11 @@ object LensUploader {
     private const val LENS_UPLOAD_URL = "https://lens.google.com/v3/upload"
     private const val SEARCH_BY_IMAGE_FALLBACK_URL = "https://www.google.com/searchbyimage/upload"
     private const val MAX_HTML_INSPECT_BYTES = 256 * 1024
+    private const val CONNECT_TIMEOUT_MS = 12_000
+    private const val READ_TIMEOUT_MS = 20_000
 
-    // Match GeckoWebExecutor constants while keeping pure-JVM upload tests independent of native libs.
-    private const val FETCH_FLAGS_NONE = GeckoWebExecutor.FETCH_FLAGS_NONE
-    private const val FETCH_FLAGS_NO_REDIRECTS = GeckoWebExecutor.FETCH_FLAGS_NO_REDIRECTS
+    internal const val FETCH_FLAGS_NONE = 0
+    internal const val FETCH_FLAGS_NO_REDIRECTS = 1
 
     private val META_REFRESH_URL_RE = Regex(
         """<meta[^>]+http-equiv=["']?refresh["']?[^>]+content=["'][^"']*url=([^"'\s>]+)""",
@@ -274,58 +275,83 @@ object LensUploader {
     }
 
     suspend fun uploadToGoogleLens(
-        runtime: GeckoRuntime,
         jpegBytes: ByteArray,
     ): Result<String> {
-        var executor: GeckoWebExecutor? = null
         return uploadWithFetcher(
             jpegBytes = jpegBytes,
-            fetchDispatcher = Dispatchers.Main.immediate,
+            fetchDispatcher = Dispatchers.IO,
             ioDispatcher = Dispatchers.IO,
             fetcher = LensFetcher { endpointUrl, directBody, boundary, flags, onComplete ->
-                val activeExecutor = executor ?: GeckoWebExecutor(runtime).also { executor = it }
-                val request = WebRequest.Builder(endpointUrl)
-                    .method("POST")
-                    .header("Content-Type", "multipart/form-data; boundary=$boundary")
-                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                    .body(directBody)
-                    .build()
+                var conn: HttpURLConnection? = null
+                try {
+                    val followRedirects = (flags and FETCH_FLAGS_NO_REDIRECTS) == 0
+                    val payload = ByteArray(directBody.remaining())
+                    directBody.get(payload)
 
-                val geckoResult = activeExecutor.fetch(request, flags)
-                geckoResult.accept(
-                    { response ->
-                        if (response == null) {
-                            onComplete(
-                                Result.failure(IllegalStateException("Пустой ответ от GeckoWebExecutor"))
-                            )
-                        } else {
-                            onComplete(
-                                Result.success(
-                                    LensFetchResponse(
-                                        statusCode = response.statusCode,
-                                        uri = response.uri,
-                                        headers = response.headers,
-                                        body = response.body,
-                                    )
-                                )
-                            )
+                    conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = CONNECT_TIMEOUT_MS
+                        readTimeout = READ_TIMEOUT_MS
+                        instanceFollowRedirects = followRedirects
+                        doOutput = true
+                        setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                        setRequestProperty(
+                            "Accept",
+                            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        )
+                        setRequestProperty(
+                            "User-Agent",
+                            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+                        )
+                        setFixedLengthStreamingMode(payload.size)
+                    }
+                    conn.outputStream.use { out ->
+                        out.write(payload)
+                        out.flush()
+                    }
+
+                    val code = conn.responseCode
+                    val headers = HashMap<String, String>()
+                    for ((k, vals) in conn.headerFields) {
+                        if (k != null && !vals.isNullOrEmpty()) {
+                            headers[k] = vals.first()
                         }
-                    },
-                    { error ->
-                        onComplete(
-                            Result.failure(
-                                error ?: IllegalStateException("Ошибка сетевого запроса Google Объектива")
+                    }
+                    val rawStream = runCatching {
+                        if (code in 200..399) conn.inputStream else conn.errorStream
+                    }.getOrNull()
+                    val activeConn = conn
+                    val bodyStream: InputStream = object : FilterInputStream(rawStream ?: ByteArrayInputStream(ByteArray(0))) {
+                        override fun close() {
+                            try {
+                                super.close()
+                            } finally {
+                                runCatching { activeConn.disconnect() }
+                            }
+                        }
+                    }
+
+                    onComplete(
+                        Result.success(
+                            LensFetchResponse(
+                                statusCode = code,
+                                uri = conn.url?.toString() ?: endpointUrl,
+                                headers = headers,
+                                body = bodyStream,
                             )
                         )
-                    },
-                )
+                    )
+                } catch (t: Throwable) {
+                    runCatching { conn?.disconnect() }
+                    onComplete(Result.failure(t))
+                }
             },
         )
     }
 
     internal suspend fun uploadWithFetcher(
         jpegBytes: ByteArray,
-        fetchDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+        fetchDispatcher: CoroutineDispatcher = Dispatchers.IO,
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         fetcher: LensFetcher,
     ): Result<String> = withContext(ioDispatcher) {
@@ -460,7 +486,7 @@ object LensUploader {
                         } else {
                             runCatching { response?.body?.close() }
                             val error = result.exceptionOrNull()
-                                ?: IllegalStateException("Пустой ответ от GeckoWebExecutor")
+                                ?: IllegalStateException("Пустой ответ от HTTP-клиента Google Объектива")
                             cont.resumeWithException(error)
                         }
                     } else {

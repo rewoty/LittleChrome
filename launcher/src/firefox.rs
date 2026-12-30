@@ -138,6 +138,58 @@ fn copy_if_changed(src: &Path, dest: &Path) -> Result<(), String> {
     })
 }
 
+fn file_stat_signature(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    let len = meta.len();
+    let (secs, nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    Some(format!("{len}:{secs}:{nanos}"))
+}
+
+fn build_sync_stamp(
+    template_dir: &Path,
+    profile_dir: &Path,
+    ico_path: Option<&Path>,
+) -> Option<String> {
+    let chrome_dest = profile_dir.join("chrome");
+    let s_user_js = file_stat_signature(&template_dir.join("user.js"))?;
+    let d_user_js = file_stat_signature(&profile_dir.join("user.js"))?;
+    let s_chrome = file_stat_signature(&template_dir.join("chrome/userChrome.css"))?;
+    let d_chrome = file_stat_signature(&chrome_dest.join("userChrome.css"))?;
+    let s_content = file_stat_signature(&template_dir.join("chrome/userContent.css"))?;
+    let d_content = file_stat_signature(&chrome_dest.join("userContent.css"))?;
+    let ico_sig = match ico_path.filter(|p| p.is_file()) {
+        Some(ico) => {
+            let s_ico = file_stat_signature(ico)?;
+            let d_ico = file_stat_signature(
+                &chrome_dest.join("icons").join("default").join("main-window.ico"),
+            )?;
+            format!("{s_ico}/{d_ico}")
+        }
+        None => "none".to_string(),
+    };
+    let l10n_root = profile_dir.join("littlechrome-l10n");
+    let mut ftl_sigs = Vec::with_capacity(6);
+    for locale in ["ru", "en-US"] {
+        let lr = l10n_root.join(locale);
+        ftl_sigs.push(file_stat_signature(&lr.join("branding").join("brand.ftl"))?);
+        for sub in ["browser", "toolkit"] {
+            ftl_sigs.push(file_stat_signature(
+                &lr.join(sub).join("branding").join("brandings.ftl"),
+            )?);
+        }
+    }
+    let ftl_joined = ftl_sigs.join(",");
+    Some(format!(
+        "v={}|u={s_user_js}/{d_user_js}|c={s_chrome}/{d_chrome}|t={s_content}/{d_content}|i={ico_sig}|l={ftl_joined}\n",
+        env!("CARGO_PKG_VERSION")
+    ))
+}
+
 /// Копирует Chrome-тему, иконки окна по умолчанию и настройки профиля в изолированную папку профиля,
 /// не затрагивая историю, закладки и cookies пользователя.
 pub fn sync_profile(
@@ -147,6 +199,20 @@ pub fn sync_profile(
 ) -> Result<bool, String> {
     let first_run = !profile_dir.join(".littlechrome_initialized").exists()
         && !profile_dir.join(".geckochrome_initialized").exists();
+    let migrated_marker = profile_dir.join(".littlechrome_migrated_v2");
+    let stamp_path = profile_dir.join(".lc_sync_stamp");
+
+    if !first_run && migrated_marker.is_file() {
+        if let (Some(expected), Ok(actual)) = (
+            build_sync_stamp(template_dir, profile_dir, ico_path),
+            fs::read_to_string(&stamp_path),
+        ) {
+            if actual == expected {
+                return Ok(false);
+            }
+        }
+    }
+
     let chrome_dest = profile_dir.join("chrome");
 
     fs::create_dir_all(&chrome_dest)
@@ -234,10 +300,13 @@ trademarkInfo = { \" \" }\n";
 
     // Однократная миграция v2: убираем устаревший перехват домашней/новой вкладки из extension-settings.json и prefs.js,
     // после чего ставим маркер `.littlechrome_migrated_v2`, чтобы не парсить JSON/prefs на каждом холодном старте.
-    let migrated_marker = profile_dir.join(".littlechrome_migrated_v2");
     if !migrated_marker.exists() {
         strip_legacy_newtab_override(profile_dir);
         let _ = fs::write(&migrated_marker, "2\n");
+    }
+
+    if let Some(stamp) = build_sync_stamp(template_dir, profile_dir, ico_path) {
+        let _ = fs::write(&stamp_path, stamp);
     }
 
     Ok(first_run)

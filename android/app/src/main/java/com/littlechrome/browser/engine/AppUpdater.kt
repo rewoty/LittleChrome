@@ -85,6 +85,35 @@ class AppUpdater(context: Context) {
                     conn.disconnect()
                 }
 
+                if (LittleChromeNative.isLoaded) {
+                    val nativeInfoJson = LittleChromeNative.findAndroidApkJson(body)
+                    if (!nativeInfoJson.isNullOrEmpty()) {
+                        val nativeObj = runCatching { JSONObject(nativeInfoJson) }.getOrNull()
+                        if (nativeObj != null) {
+                            val latestVersion = normalizeVersion(nativeObj.optString("latestVersion", ""))
+                            val apkUrl = nativeObj.optString("downloadUrl", "").trim()
+                            val notes = nativeObj.optString("releaseNotes", "").trim()
+                            if (latestVersion.isNotEmpty() &&
+                                apkUrl.isNotEmpty() &&
+                                compareSemver(latestVersion, currentVersion) > 0
+                            ) {
+                                _state.value = UpdateUiState(
+                                    phase = UpdatePhase.AVAILABLE,
+                                    latestVersion = latestVersion,
+                                    downloadUrl = apkUrl,
+                                    releaseNotes = notes,
+                                    progressPct = 0,
+                                    errorMessage = "",
+                                )
+                                return@withContext
+                            }
+                            if (latestVersion.isNotEmpty() && compareSemver(latestVersion, currentVersion) <= 0) {
+                                return@withContext
+                            }
+                        }
+                    }
+                }
+
                 val json = JSONObject(body)
                 val tag = json.optString("tag_name", "").trim()
                 val latestVersion = normalizeVersion(tag)
@@ -300,6 +329,7 @@ class AppUpdater(context: Context) {
          * Returns `> 0` if [latest] is newer than [current], `0` if equal, `< 0` if older.
          */
         fun compareSemver(latest: String, current: String): Int {
+            LittleChromeNative.compareSemver(latest, current)?.let { return it }
             val aParts = parseVersionParts(latest)
             val bParts = parseVersionParts(current)
             val maxLen = maxOf(aParts.size, bParts.size)

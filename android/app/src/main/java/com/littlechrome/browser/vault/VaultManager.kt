@@ -13,9 +13,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
-import org.mozilla.geckoview.Autocomplete
-import org.mozilla.geckoview.GeckoResult
+import com.littlechrome.browser.engine.LittleChromeNative
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -40,9 +40,9 @@ data class VaultUiState(
 
 /**
  * Local Zero-Knowledge Password Manager with optional LAN sync to Desktop `vault-server`
- * AND native GeckoView `Autocomplete.StorageDelegate` integration.
+ * AND lightweight WebView autofill bridge integration.
  */
-class VaultManager(context: Context) : Autocomplete.StorageDelegate {
+class VaultManager(context: Context) {
 
     private val appContext = context.applicationContext
     private val vaultFile = File(appContext.filesDir, "littlechrome_vault.json")
@@ -395,15 +395,54 @@ class VaultManager(context: Context) : Autocomplete.StorageDelegate {
 
     fun exportCsv(): String = VaultCsv.exportChromePasswordsCsv(activeItems())
 
-    // ==================== GeckoView Autocomplete.StorageDelegate ====================
+    // ==================== WebView Autofill Bridge Helpers ====================
 
-    override fun onLoginFetch(domain: String): GeckoResult<Array<Autocomplete.LoginEntry>> {
-        if (encryptionKey == null) {
-            return GeckoResult.fromValue(emptyArray())
-        }
-        val cleanDomain = domain.lowercase().removePrefix("www.")
+    /**
+     * Thread-safe snapshot lookup of matching credentials for [pageUrl].
+     * Delegates domain scoring to Rust (`LittleChromeNative.vaultMatchItemsJson`) using stripped
+     * metadata `{id, url, updatedAt, deleted}` when loaded, with pure-Kotlin fallback.
+     */
+    fun findMatchingLogins(pageUrl: String): List<VaultItem> {
+        if (encryptionKey == null) return emptyList()
+        val items = activeItems()
+        if (items.isEmpty()) return emptyList()
+
         val seen = HashSet<Pair<String, String>>()
-        val matches = activeItems()
+        if (LittleChromeNative.isLoaded) {
+            val metaArr = JSONArray()
+            for (item in items) {
+                metaArr.put(
+                    JSONObject().apply {
+                        put("id", item.id)
+                        put("url", item.url)
+                        put("updatedAt", item.updatedAt)
+                        put("deleted", item.deleted)
+                    }
+                )
+            }
+            val matchedIdsJson = LittleChromeNative.vaultMatchItemsJson(metaArr.toString(), pageUrl)
+            if (!matchedIdsJson.isNullOrEmpty()) {
+                val parsed = runCatching {
+                    val byId = items.associateBy { it.id }
+                    val idsArr = JSONArray(matchedIdsJson)
+                    val out = ArrayList<VaultItem>(idsArr.length())
+                    for (i in 0 until idsArr.length()) {
+                        val id = idsArr.optString(i, "")
+                        val item = byId[id] ?: continue
+                        val dedupKey = item.username.trim().lowercase() to item.password
+                        if (seen.add(dedupKey)) {
+                            out.add(item)
+                        }
+                    }
+                    out
+                }.getOrNull()
+                if (parsed != null) return parsed
+            }
+        }
+
+        val cleanDomain = UrlHelper.extractHost(pageUrl).lowercase().removePrefix("www.")
+        if (cleanDomain.isEmpty()) return emptyList()
+        return items
             .mapNotNull { item ->
                 val host = UrlHelper.extractHost(item.url)
                 if (host.isEmpty()) return@mapNotNull null
@@ -421,24 +460,13 @@ class VaultManager(context: Context) : Autocomplete.StorageDelegate {
             )
             .mapNotNull { (_, item) ->
                 val dedupKey = item.username.trim().lowercase() to item.password
-                if (seen.add(dedupKey)) toGeckoLoginEntry(item, domain) else null
+                if (seen.add(dedupKey)) item else null
             }
-            .toTypedArray()
-        return GeckoResult.fromValue(matches)
     }
 
-    override fun onLoginFetch(): GeckoResult<Array<Autocomplete.LoginEntry>> {
-        if (encryptionKey == null) {
-            return GeckoResult.fromValue(emptyArray())
-        }
-        val entries = activeItems().map { toGeckoLoginEntry(it, UrlHelper.extractHost(it.url)) }.toTypedArray()
-        return GeckoResult.fromValue(entries)
-    }
-
-    override fun onLoginSave(login: Autocomplete.LoginEntry) {
+    fun saveLoginFromBridge(origin: String, username: String, password: String) {
+        if (password.isEmpty()) return
         scope.launch {
-            // Если пользователь сохраняет пароль без предварительной ручной настройки Vault —
-            // автоматически инициализируем локальное зашифрованное хранилище, чтобы пароль не пропал!
             if (encryptionKey == null && !vaultFile.exists()) {
                 val raw = ByteArray(32).also { SecureRandom().nextBytes(it) }
                 val autoKey = SecretKeySpec(raw, "AES")
@@ -455,32 +483,18 @@ class VaultManager(context: Context) : Autocomplete.StorageDelegate {
                 )
             }
             if (encryptionKey == null) return@launch
-            val origin = login.origin
             val host = UrlHelper.extractHost(origin)
             val existing = activeItems().firstOrNull {
-                UrlHelper.extractHost(it.url) == host && it.username.equals(login.username, ignoreCase = true)
+                UrlHelper.extractHost(it.url) == host && it.username.equals(username, ignoreCase = true)
             }
             saveItem(
                 name = host.ifEmpty { origin },
                 url = origin,
-                username = login.username,
-                password = login.password,
+                username = username,
+                password = password,
                 existingId = existing?.id,
             )
         }
-    }
-
-    private fun toGeckoLoginEntry(item: VaultItem, fallbackDomain: String): Autocomplete.LoginEntry {
-        val origin = UrlHelper.extractOrigin(item.url).ifEmpty {
-            if (fallbackDomain.startsWith("http")) fallbackDomain else "https://$fallbackDomain"
-        }
-        return Autocomplete.LoginEntry.Builder()
-            .guid(item.id)
-            .origin(origin)
-            .formActionOrigin(origin)
-            .username(item.username)
-            .password(item.password)
-            .build()
     }
 
     private fun activeItems(): List<VaultItem> =

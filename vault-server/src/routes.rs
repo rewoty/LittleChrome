@@ -8,13 +8,16 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::sync::{watch, Notify};
 use uuid::Uuid;
 
 const SESSION_TTL_DAYS: i64 = 365;
 const MAX_CIPHERTEXT_LEN: usize = 16 * 1024 * 1024; // 16 MB
+const COMMAND_QUEUE_CAP: usize = 32;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct BrowserCommand {
@@ -24,6 +27,71 @@ pub struct BrowserCommand {
     pub action: String,
     #[serde(default)]
     pub arg: String,
+}
+
+#[derive(Debug, Default)]
+struct BrowserCommandQueueInner {
+    next_seq: u64,
+    queue: VecDeque<BrowserCommand>,
+}
+
+#[derive(Clone, Default)]
+pub struct BrowserCommandQueue {
+    inner: Arc<std::sync::Mutex<BrowserCommandQueueInner>>,
+    notify: Arc<Notify>,
+}
+
+impl BrowserCommandQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&self, action: impl Into<String>, arg: impl Into<String>) -> BrowserCommand {
+        let cmd = {
+            let mut guard = match self.inner.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.next_seq = guard.next_seq.saturating_add(1);
+            let cmd = BrowserCommand {
+                seq: guard.next_seq,
+                action: action.into(),
+                arg: arg.into(),
+            };
+            if guard.queue.len() >= COMMAND_QUEUE_CAP {
+                guard.queue.pop_front();
+            }
+            guard.queue.push_back(cmd.clone());
+            cmd
+        };
+        self.notify.notify_waiters();
+        cmd
+    }
+
+    pub fn latest_or_default(&self) -> BrowserCommand {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.queue.back().cloned().unwrap_or_default()
+    }
+
+    pub fn next_after(&self, known_seq: u64) -> Option<BrowserCommand> {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let front = guard.queue.front()?;
+        // If `known_seq` fell behind the bounded ring buffer, return the latest queued command.
+        if front.seq > known_seq.saturating_add(1) {
+            return guard.queue.back().cloned();
+        }
+        guard.queue.iter().find(|c| c.seq > known_seq).cloned()
+    }
+
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -97,6 +165,16 @@ pub fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub const MONITOR_HZ_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[derive(Debug, Default, Clone)]
+pub struct MonitorHzCache {
+    pub hz: u32,
+    pub parent_pid: Option<u32>,
+    pub refreshed_at: Option<std::time::Instant>,
+    pub refresh_count: u64,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
@@ -104,10 +182,11 @@ pub struct AppState {
     pub session_path: PathBuf,
     pub theme_tx: watch::Sender<UrlbarTheme>,
     pub _theme_rx: watch::Receiver<UrlbarTheme>,
-    pub cmd_tx: watch::Sender<BrowserCommand>,
-    pub _cmd_rx: watch::Receiver<BrowserCommand>,
+    pub cmd_queue: BrowserCommandQueue,
     pub governor: engine::MemoryGovernor,
     pub governor_wake: Arc<Notify>,
+    pub last_monitor_hz: Arc<AtomicU32>,
+    pub monitor_hz_cache: Arc<std::sync::Mutex<MonitorHzCache>>,
     pub tor: crate::tor::TorManager,
     pub updater: crate::updater::UpdateManager,
     pub autoclean: Arc<std::sync::Mutex<AutoCleanRuntimeState>>,
@@ -275,20 +354,31 @@ pub async fn engine_status(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 /// Нативное Rust-сжатие памяти Gecko (ProcessMemoryPriority + EcoQoS + K32EmptyWorkingSet).
-/// Поддерживает режимы `all`, `background`, `post_load`, `tray_minimize`, `tray_restore`.
+/// Поддерживает режимы `all`, `background`, `post_load`, `startup`, `tray_minimize`, `tray_restore`, `minimized_audible`.
+pub fn parse_purge_mode(raw: &str) -> engine::PurgeMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "post_load" | "post-load" => engine::PurgeMode::PostLoad,
+        "startup" => engine::PurgeMode::Startup,
+        "tray_minimize" | "tray-minimize" => engine::PurgeMode::TrayMinimize,
+        "tray_restore" | "tray-restore" => engine::PurgeMode::TrayRestore,
+        "minimized_audible" | "minimized-audible" => engine::PurgeMode::MinimizedAudible,
+        "background" | "no-gpu" => engine::PurgeMode::Background,
+        _ => engine::PurgeMode::All,
+    }
+}
+
 pub async fn engine_purge(
     State(state): State<AppState>,
     payload: Option<Json<EnginePurgeRequest>>,
 ) -> impl IntoResponse {
     let req = payload.map(|j| j.0).unwrap_or_default();
-    let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
-        "post_load" | "post-load" => engine::PurgeMode::PostLoad,
-        "startup" => engine::PurgeMode::Startup,
-        "tray_minimize" | "tray-minimize" => engine::PurgeMode::TrayMinimize,
-        "tray_restore" | "tray-restore" => engine::PurgeMode::TrayRestore,
-        "background" | "no-gpu" => engine::PurgeMode::Background,
-        _ => engine::PurgeMode::All,
-    };
+    let mode = parse_purge_mode(&req.mode);
+    if matches!(
+        mode,
+        engine::PurgeMode::TrayRestore | engine::PurgeMode::All
+    ) {
+        let _ = state.governor.resume_all_suspended_processes_for_restore(false);
+    }
     let exclude_pids = req.exclude_pids;
     let gov = state.governor.clone();
     let res = tokio::task::spawn_blocking(move || gov.purge_with_mode(mode, &exclude_pids))
@@ -297,28 +387,163 @@ pub async fn engine_purge(
     ([(header::CACHE_CONTROL, "no-store")], Json(res))
 }
 
+/// Синхронно возобновляет все приостановленные процессы Gecko (`NtResumeProcess`).
+pub async fn engine_resume(State(state): State<AppState>) -> impl IntoResponse {
+    let resumed = state
+        .governor
+        .resume_all_suspended_processes_for_restore(false);
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "ok": true,
+            "resumed": resumed,
+        })),
+    )
+}
+
+/// Определение частоты обновления (Hz) активного монитора и целевого FPS для Gecko `layout.frame_rate`.
+pub async fn system_display_hz(State(state): State<AppState>) -> impl IntoResponse {
+    let ctx = state.governor.context_snapshot();
+    let parent_pid = ctx.parent_pid;
+    let fallback_hz = state.last_monitor_hz.load(Ordering::Relaxed);
+    let monitor_hz =
+        tokio::task::spawn_blocking(move || engine::detect_active_monitor_hz(parent_pid))
+            .await
+            .unwrap_or(fallback_hz);
+    state.last_monitor_hz.store(monitor_hz, Ordering::Relaxed);
+    if let Ok(mut cache) = state.monitor_hz_cache.lock() {
+        cache.hz = monitor_hz;
+        cache.parent_pid = parent_pid;
+        cache.refreshed_at = Some(std::time::Instant::now());
+        cache.refresh_count = cache.refresh_count.saturating_add(1);
+    }
+    state.governor.set_monitor_hz(monitor_hz);
+    let user_idle_ms = state.governor.effective_user_idle_ms();
+    let (target_fps, power_mode) = engine::display::compute_smart_target_fps(
+        monitor_hz,
+        ctx.minimized,
+        ctx.focused,
+        !ctx.audible_pids.is_empty(),
+        ctx.navigating,
+        user_idle_ms,
+        ctx.has_active_video,
+    );
+    state.governor.sync_smart_target_fps(target_fps);
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "ok": true,
+            "monitor_hz": monitor_hz,
+            "target_fps": target_fps,
+            "power_mode": power_mode,
+        })),
+    )
+}
+
 /// Приём контекста браузера (parent_pid, active_tab_pid, audible_pids, dragging, focused, minimized, just_restored)
-/// от `littlechrome-bootstrap.js` для адаптивного губернатора памяти.
+/// от `littlechrome-bootstrap.js` для адаптивного губернатора памяти и динамического FPS-регулятора.
 pub async fn engine_context(
     State(state): State<AppState>,
     Json(ctx): Json<engine::BrowserContext>,
 ) -> impl IntoResponse {
-    let not_minimized = !ctx.minimized;
-    let lifted_restore = not_minimized && (ctx.just_restored || ctx.focused);
+    let parent_pid = ctx.parent_pid;
+    let minimized = ctx.minimized;
+    let focused = ctx.focused;
+    let just_restored = ctx.just_restored;
+    let has_audible = !ctx.audible_pids.is_empty();
+    let navigating = ctx.navigating;
+    let has_active_video = ctx.has_active_video;
+    let not_minimized = !minimized;
+    let lifted_restore = not_minimized && (just_restored || focused);
     let wake_now = state.governor.update_context(ctx);
+    let user_idle_ms = state.governor.effective_user_idle_ms();
     if not_minimized {
         let _ = state.governor.lift_cpu_cap_if_active_input();
     }
-    if wake_now {
-        if lifted_restore {
-            let gov = state.governor.clone();
-            let _ = tokio::task::spawn_blocking(move || gov.lift_foreground_controls()).await;
+
+    let (monitor_hz, target_fps, power_mode) = if minimized {
+        if wake_now {
+            state.governor_wake.notify_one();
         }
-        state.governor_wake.notify_one();
-    }
+        let cached_hz = state.last_monitor_hz.load(Ordering::Relaxed);
+        state.governor.set_monitor_hz(cached_hz);
+        let (fps, mode) = engine::display::compute_smart_target_fps(
+            cached_hz,
+            true,
+            focused,
+            has_audible,
+            navigating,
+            user_idle_ms,
+            has_active_video,
+        );
+        (cached_hz, fps, mode)
+    } else {
+        let gov = state.governor.clone();
+        let should_lift = wake_now && lifted_restore;
+        let fallback_hz = state.last_monitor_hz.load(Ordering::Relaxed);
+        let cached_valid_hz = if just_restored {
+            None
+        } else {
+            state.monitor_hz_cache.lock().ok().and_then(|cache| {
+                let ts = cache.refreshed_at?;
+                if cache.parent_pid == parent_pid && ts.elapsed() < MONITOR_HZ_CACHE_TTL {
+                    Some(cache.hz)
+                } else {
+                    None
+                }
+            })
+        };
+        let hz = if let Some(cached_hz) = cached_valid_hz {
+            if should_lift {
+                let _ = tokio::task::spawn_blocking(move || {
+                    gov.lift_foreground_controls();
+                })
+                .await;
+            }
+            cached_hz
+        } else {
+            let detected = tokio::task::spawn_blocking(move || {
+                if should_lift {
+                    gov.lift_foreground_controls();
+                }
+                engine::detect_active_monitor_hz(parent_pid)
+            })
+            .await
+            .unwrap_or(fallback_hz);
+            state.last_monitor_hz.store(detected, Ordering::Relaxed);
+            if let Ok(mut cache) = state.monitor_hz_cache.lock() {
+                cache.hz = detected;
+                cache.parent_pid = parent_pid;
+                cache.refreshed_at = Some(std::time::Instant::now());
+                cache.refresh_count = cache.refresh_count.saturating_add(1);
+            }
+            detected
+        };
+        state.governor.set_monitor_hz(hz);
+        if wake_now {
+            state.governor_wake.notify_one();
+        }
+        let (fps, mode) = engine::display::compute_smart_target_fps(
+            hz,
+            false,
+            focused,
+            has_audible,
+            navigating,
+            user_idle_ms,
+            has_active_video,
+        );
+        (hz, fps, mode)
+    };
+    state.governor.sync_smart_target_fps(target_fps);
+
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({ "ok": true })),
+        Json(serde_json::json!({
+            "ok": true,
+            "monitor_hz": monitor_hz,
+            "target_fps": target_fps,
+            "power_mode": power_mode,
+        })),
     )
 }
 
@@ -1036,18 +1261,47 @@ pub async fn post_system_command(
     State(state): State<AppState>,
     Json(req): Json<CommandPostRequest>,
 ) -> impl IntoResponse {
-    let prev = state.cmd_tx.borrow().clone();
+    let action_trimmed = req.action.trim();
+    match action_trimmed.to_ascii_lowercase().as_str() {
+        "open_url" => {
+            let _ = state.governor.resume_if_minimized_or_suspended();
+            state.governor.notify_open_url_command();
+            state.governor_wake.notify_one();
+            let gov = state.governor.clone();
+            tokio::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = gov.focus_browser_window_for_command();
+                })
+                .await;
+            });
+        }
+        "tray_restore" | "resume" => {
+            let _ = state
+                .governor
+                .resume_all_suspended_processes_for_restore(false);
+            if action_trimmed.eq_ignore_ascii_case("tray_restore") {
+                let gov = state.governor.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = gov.focus_browser_window_for_command();
+                })
+                .await;
+            }
+        }
+        "quit" | "shutdown" => {
+            let _ = state
+                .governor
+                .resume_all_suspended_processes_for_restore(true);
+        }
+        _ => {}
+    }
     let arg_val = if !req.arg.trim().is_empty() {
         req.arg.trim().to_string()
     } else {
         req.url.unwrap_or_default().trim().to_string()
     };
-    let next = BrowserCommand {
-        seq: prev.seq.saturating_add(1),
-        action: req.action.trim().to_string(),
-        arg: arg_val,
-    };
-    let _ = state.cmd_tx.send(next.clone());
+    let next = state
+        .cmd_queue
+        .push(action_trimmed.to_string(), arg_val);
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({ "ok": true, "seq": next.seq })),
@@ -1250,12 +1504,9 @@ pub async fn set_custom_icon(
         .unwrap_or_else(|e| Err(format!("Ошибка потока применения иконки: {e}")));
     match res {
         Ok(report) => {
-            let next_seq = state.cmd_tx.borrow().seq.saturating_add(1);
-            let _ = state.cmd_tx.send(BrowserCommand {
-                seq: next_seq,
-                action: "icon_updated".to_string(),
-                arg: report.preview_data_url.clone(),
-            });
+            state
+                .cmd_queue
+                .push("icon_updated", report.preview_data_url.clone());
             json_utf8_no_store(&report)
         }
         Err(err) => json_utf8_no_store(&serde_json::json!({
@@ -1276,12 +1527,7 @@ pub async fn reset_custom_icon(State(state): State<AppState>) -> impl IntoRespon
         .unwrap_or_else(|e| Err(format!("Ошибка сброса иконки: {e}")));
     match res {
         Ok(report) => {
-            let next_seq = state.cmd_tx.borrow().seq.saturating_add(1);
-            let _ = state.cmd_tx.send(BrowserCommand {
-                seq: next_seq,
-                action: "icon_updated".to_string(),
-                arg: String::new(),
-            });
+            state.cmd_queue.push("icon_updated", "");
             json_utf8_no_store(&report)
         }
         Err(err) => json_utf8_no_store(&serde_json::json!({
@@ -1332,12 +1578,9 @@ pub async fn set_icon_preset(
 
     match rendered {
         Ok(report) => {
-            let next_seq = state.cmd_tx.borrow().seq.saturating_add(1);
-            let _ = state.cmd_tx.send(BrowserCommand {
-                seq: next_seq,
-                action: "icon_updated".to_string(),
-                arg: report.preview_data_url.clone(),
-            });
+            state
+                .cmd_queue
+                .push("icon_updated", report.preview_data_url.clone());
             json_utf8_no_store(&report)
         }
         Err((is_bad_request, err)) => {
@@ -1593,6 +1836,31 @@ pub async fn vault_csv_export(Json(req): Json<VaultCsvExportRequest>) -> Respons
     json_utf8_no_store(&serde_json::json!({
         "ok": true,
         "csv": csv,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultDomainMatchRequest {
+    #[serde(default)]
+    pub items: Vec<engine::vault_domain::DomainMatchItem>,
+    #[serde(default, alias = "page_url")]
+    pub page_url: String,
+}
+
+/// Matches stripped credential metadata (`id`, `url`, `updatedAt`, `deleted`) against `pageUrl`
+/// via `engine::vault_domain` and returns ordered matched IDs (never touches plaintext secrets).
+pub async fn vault_domain_match(
+    headers: HeaderMap,
+    Json(req): Json<VaultDomainMatchRequest>,
+) -> Response {
+    if let Err(resp) = require_loopback_host(&headers) {
+        return resp;
+    }
+    let ids = engine::vault_domain::match_items(&req.items, &req.page_url);
+    json_utf8_no_store(&serde_json::json!({
+        "ok": true,
+        "ids": ids,
     }))
 }
 
@@ -1954,20 +2222,27 @@ pub async fn wait_system_command(
     State(state): State<AppState>,
     Query(q): Query<CommandWaitQuery>,
 ) -> impl IntoResponse {
-    let mut rx = state.cmd_tx.subscribe();
     let Some(known) = q.seq else {
-        let cur = rx.borrow().clone();
+        let cur = state.cmd_queue.latest_or_default();
         return ([(header::CACHE_CONTROL, "no-store")], Json(cur));
     };
-    {
-        let cur = rx.borrow().clone();
-        if cur.seq > known {
-            return ([(header::CACHE_CONTROL, "no-store")], Json(cur));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(240);
+    loop {
+        let notified = state.cmd_queue.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(cmd) = state.cmd_queue.next_after(known) {
+            return ([(header::CACHE_CONTROL, "no-store")], Json(cmd));
         }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return (
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(state.cmd_queue.latest_or_default()),
+            );
+        }
+        let _ = tokio::time::timeout(deadline.saturating_duration_since(now), notified).await;
     }
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(240), rx.changed()).await;
-    let cur = rx.borrow().clone();
-    ([(header::CACHE_CONTROL, "no-store")], Json(cur))
 }
 
 pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -2139,5 +2414,354 @@ pub async fn change_password(
             "db_error",
             "Ошибка смены мастер-пароля",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_vault_domain_match_orders_ids_and_ignores_deleted() {
+        let req = VaultDomainMatchRequest {
+            items: vec![
+                engine::vault_domain::DomainMatchItem {
+                    id: "sub".to_string(),
+                    url: "https://mail.bbc.co.uk/login".to_string(),
+                    updated_at: 500,
+                    deleted: false,
+                },
+                engine::vault_domain::DomainMatchItem {
+                    id: "exact".to_string(),
+                    url: "https://www.bbc.co.uk/account".to_string(),
+                    updated_at: 100,
+                    deleted: false,
+                },
+                engine::vault_domain::DomainMatchItem {
+                    id: "gone".to_string(),
+                    url: "https://bbc.co.uk/".to_string(),
+                    updated_at: 9999,
+                    deleted: true,
+                },
+                engine::vault_domain::DomainMatchItem {
+                    id: "other".to_string(),
+                    url: "https://example.co.uk/".to_string(),
+                    updated_at: 9999,
+                    deleted: false,
+                },
+            ],
+            page_url: "https://bbc.co.uk/signin".to_string(),
+        };
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(header::HOST, "evil.example.com:8765".parse().unwrap());
+        let forbidden = vault_domain_match(
+            bad_headers,
+            Json(VaultDomainMatchRequest {
+                items: vec![],
+                page_url: "https://bbc.co.uk/".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:8765".parse().unwrap());
+        let resp = vault_domain_match(headers, Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["ids"], serde_json::json!(["exact", "sub"]));
+    }
+
+    #[test]
+    fn test_parse_purge_mode_supports_minimized_audible_and_all_variants() {
+        assert_eq!(
+            parse_purge_mode("minimized_audible"),
+            engine::PurgeMode::MinimizedAudible
+        );
+        assert_eq!(
+            parse_purge_mode("minimized-audible"),
+            engine::PurgeMode::MinimizedAudible
+        );
+        assert_eq!(
+            parse_purge_mode("  MINIMIZED_AUDIBLE  "),
+            engine::PurgeMode::MinimizedAudible
+        );
+        assert_eq!(parse_purge_mode("tray_minimize"), engine::PurgeMode::TrayMinimize);
+        assert_eq!(parse_purge_mode("tray-minimize"), engine::PurgeMode::TrayMinimize);
+        assert_eq!(parse_purge_mode("tray_restore"), engine::PurgeMode::TrayRestore);
+        assert_eq!(parse_purge_mode("tray-restore"), engine::PurgeMode::TrayRestore);
+        assert_eq!(parse_purge_mode("post_load"), engine::PurgeMode::PostLoad);
+        assert_eq!(parse_purge_mode("post-load"), engine::PurgeMode::PostLoad);
+        assert_eq!(parse_purge_mode("startup"), engine::PurgeMode::Startup);
+        assert_eq!(parse_purge_mode("background"), engine::PurgeMode::Background);
+        assert_eq!(parse_purge_mode("no-gpu"), engine::PurgeMode::Background);
+        assert_eq!(parse_purge_mode("all"), engine::PurgeMode::All);
+        assert_eq!(parse_purge_mode(""), engine::PurgeMode::All);
+        assert_eq!(parse_purge_mode("unknown"), engine::PurgeMode::All);
+    }
+
+    #[tokio::test]
+    async fn test_engine_purge_accepts_minimized_audible_mode() {
+        let dir = std::env::temp_dir().join(format!("lc_routes_purge_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let theme_path = dir.join("theme.json");
+        let session_path = dir.join("session.bin");
+        let (theme_tx, _theme_rx) = watch::channel(UrlbarTheme::default());
+        let autoclean = Arc::new(std::sync::Mutex::new(AutoCleanRuntimeState::load(
+            dir.join("autoclean.json"),
+        )));
+        let state = AppState {
+            db,
+            theme_path,
+            session_path,
+            theme_tx,
+            _theme_rx,
+            cmd_queue: BrowserCommandQueue::new(),
+            governor: engine::MemoryGovernor::new(),
+            governor_wake: Arc::new(Notify::new()),
+            last_monitor_hz: Arc::new(AtomicU32::new(60)),
+            monitor_hz_cache: Arc::new(std::sync::Mutex::new(MonitorHzCache::default())),
+            tor: crate::tor::TorManager::new(dir.clone()),
+            updater: crate::updater::UpdateManager::new(),
+            autoclean,
+            autoclean_wake: Arc::new(Notify::new()),
+            translator: Arc::new(engine::translator::TranslateEngine::default()),
+        };
+
+        for mode_str in ["minimized_audible", "minimized-audible"] {
+            let resp = engine_purge(
+                State(state.clone()),
+                Some(Json(EnginePurgeRequest {
+                    mode: mode_str.to_string(),
+                    exclude_pids: vec![],
+                })),
+            )
+            .await
+            .into_response();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["ok"], true);
+            assert_eq!(json["engine"], engine::governor::ENGINE_NAME);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_engine_context_wires_m2_fields_and_monitor_hz() {
+        let dir = std::env::temp_dir().join(format!("lc_routes_m2_ctx_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let (theme_tx, _theme_rx) = watch::channel(UrlbarTheme::default());
+        let autoclean = Arc::new(std::sync::Mutex::new(AutoCleanRuntimeState::load(
+            dir.join("autoclean.json"),
+        )));
+        let governor = engine::MemoryGovernor::new();
+        let state = AppState {
+            db,
+            theme_path: dir.join("theme.json"),
+            session_path: dir.join("session.bin"),
+            theme_tx,
+            _theme_rx,
+            cmd_queue: BrowserCommandQueue::new(),
+            governor: governor.clone(),
+            governor_wake: Arc::new(Notify::new()),
+            last_monitor_hz: Arc::new(AtomicU32::new(60)),
+            monitor_hz_cache: Arc::new(std::sync::Mutex::new(MonitorHzCache::default())),
+            tor: crate::tor::TorManager::new(dir.clone()),
+            updater: crate::updater::UpdateManager::new(),
+            autoclean,
+            autoclean_wake: Arc::new(Notify::new()),
+            translator: Arc::new(engine::translator::TranslateEngine::default()),
+        };
+
+        let hz_resp = system_display_hz(State(state.clone())).await.into_response();
+        assert_eq!(hz_resp.status(), StatusCode::OK);
+        let expected_hz = state.last_monitor_hz.load(Ordering::Relaxed);
+        assert_eq!(governor.monitor_hz(), expected_hz);
+
+        // Prime cache for parent_pid=1000
+        let ctx_req = engine::BrowserContext {
+            parent_pid: Some(1000),
+            active_tab_pid: Some(2000),
+            audible_pids: vec![],
+            extension_pids: vec![],
+            dragging: false,
+            focused: true,
+            minimized: false,
+            just_restored: false,
+            navigating: false,
+            has_active_video: true,
+            user_idle_ms: Some(400),
+            active_tab_url_hash: Some(0xDEAD_BEEF_CAFE_BABEu64),
+        };
+        let ctx_resp = engine_context(State(state.clone()), Json(ctx_req.clone()))
+            .await
+            .into_response();
+        assert_eq!(ctx_resp.status(), StatusCode::OK);
+        let snap = governor.context_snapshot();
+        assert!(snap.has_active_video);
+        assert_eq!(snap.user_idle_ms, Some(400));
+        assert_eq!(snap.active_tab_url_hash, Some(0xDEAD_BEEF_CAFE_BABEu64));
+        assert_eq!(governor.monitor_hz(), state.last_monitor_hz.load(Ordering::Relaxed));
+        assert_eq!(
+            governor.smart_target_fps(),
+            Some(state.last_monitor_hz.load(Ordering::Relaxed) as i32)
+        );
+
+        // Subsequent context POST within 15s TTL with same parent_pid and just_restored=false MUST reuse cache
+        let refreshes_before = state.monitor_hz_cache.lock().unwrap().refresh_count;
+        let ctx_resp2 = engine_context(State(state.clone()), Json(ctx_req.clone()))
+            .await
+            .into_response();
+        assert_eq!(ctx_resp2.status(), StatusCode::OK);
+        assert_eq!(
+            state.monitor_hz_cache.lock().unwrap().refresh_count,
+            refreshes_before,
+            "monitor_hz must be cached within 15s TTL when parent_pid and just_restored are unchanged"
+        );
+
+        // just_restored=true MUST bypass cache and refresh monitor_hz
+        let mut restored_req = ctx_req.clone();
+        restored_req.just_restored = true;
+        let _ = engine_context(State(state.clone()), Json(restored_req))
+            .await
+            .into_response();
+        assert_eq!(
+            state.monitor_hz_cache.lock().unwrap().refresh_count,
+            refreshes_before + 1
+        );
+
+        // parent_pid change MUST bypass cache and refresh monitor_hz
+        let mut pid_changed_req = ctx_req.clone();
+        pid_changed_req.parent_pid = Some(1001);
+        let _ = engine_context(State(state.clone()), Json(pid_changed_req))
+            .await
+            .into_response();
+        assert_eq!(
+            state.monitor_hz_cache.lock().unwrap().refresh_count,
+            refreshes_before + 2
+        );
+
+        // Expired TTL (>= 15s) MUST refresh monitor_hz
+        {
+            let mut cache = state.monitor_hz_cache.lock().unwrap();
+            cache.refreshed_at =
+                Some(std::time::Instant::now() - (MONITOR_HZ_CACHE_TTL + std::time::Duration::from_secs(1)));
+        }
+        let mut expired_req = ctx_req;
+        expired_req.parent_pid = Some(1001);
+        let _ = engine_context(State(state.clone()), Json(expired_req))
+            .await
+            .into_response();
+        assert_eq!(
+            state.monitor_hz_cache.lock().unwrap().refresh_count,
+            refreshes_before + 3
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_browser_command_queue_fifo_and_overflow_fallback() {
+        let q = BrowserCommandQueue::new();
+        let c1 = q.push("set_fps", "48");
+        let c2 = q.push("soft_gc", "");
+        let c3 = q.push("auto_clean", "");
+        assert_eq!((c1.seq, c2.seq, c3.seq), (1, 2, 3));
+
+        // Strict FIFO delivery for ?seq=0 -> 1 -> 2 -> 3
+        assert_eq!(q.next_after(0).unwrap(), c1);
+        assert_eq!(q.next_after(1).unwrap(), c2);
+        assert_eq!(q.next_after(2).unwrap(), c3);
+        assert_eq!(q.next_after(3), None);
+
+        // Overflow past COMMAND_QUEUE_CAP (32): push 35 more -> queue holds 7..=38
+        for i in 0..35 {
+            q.push("set_fps", format!("{}", 60 + i));
+        }
+        // seq=0 fell behind ring buffer (front=7 > 0+1) -> falls back to latest (seq=38)
+        let fallback = q.next_after(0).unwrap();
+        assert_eq!(fallback.seq, 38);
+        assert_eq!(fallback.arg, "94");
+        // seq=6 is adjacent to front=7 -> resumes FIFO at 7
+        assert_eq!(q.next_after(6).unwrap().seq, 7);
+    }
+
+    #[tokio::test]
+    async fn test_engine_resume_and_open_url_command_endpoint() {
+        let dir = std::env::temp_dir().join(format!("lc_routes_resume_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let (theme_tx, _theme_rx) = watch::channel(UrlbarTheme::default());
+        let autoclean = Arc::new(std::sync::Mutex::new(AutoCleanRuntimeState::load(
+            dir.join("autoclean.json"),
+        )));
+        let governor = engine::MemoryGovernor::new();
+        let state = AppState {
+            db,
+            theme_path: dir.join("theme.json"),
+            session_path: dir.join("session.bin"),
+            theme_tx,
+            _theme_rx,
+            cmd_queue: BrowserCommandQueue::new(),
+            governor: governor.clone(),
+            governor_wake: Arc::new(Notify::new()),
+            last_monitor_hz: Arc::new(AtomicU32::new(60)),
+            monitor_hz_cache: Arc::new(std::sync::Mutex::new(MonitorHzCache::default())),
+            tor: crate::tor::TorManager::new(dir.clone()),
+            updater: crate::updater::UpdateManager::new(),
+            autoclean,
+            autoclean_wake: Arc::new(Notify::new()),
+            translator: Arc::new(engine::translator::TranslateEngine::default()),
+        };
+
+        let resp = engine_resume(State(state.clone())).await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["resumed"], 0);
+
+        let cmd_resp = post_system_command(
+            State(state.clone()),
+            Json(CommandPostRequest {
+                action: "open_url".to_string(),
+                arg: String::new(),
+                url: Some("https://example.com".to_string()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(cmd_resp.status(), StatusCode::OK);
+        let cmd = state.cmd_queue.latest_or_default();
+        assert_eq!(cmd.action, "open_url");
+        assert_eq!(cmd.arg, "https://example.com");
+        assert!(!state.governor.context_snapshot().minimized);
+        // open_url on an already-visible window MUST be a no-op on CPU restore state
+        assert!(!state.governor.has_recent_restore_for_test());
+
+        let quit_resp = post_system_command(
+            State(state.clone()),
+            Json(CommandPostRequest {
+                action: "quit".to_string(),
+                arg: String::new(),
+                url: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(quit_resp.status(), StatusCode::OK);
+        assert_eq!(state.cmd_queue.latest_or_default().action, "quit");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

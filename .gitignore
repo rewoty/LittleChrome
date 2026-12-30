@@ -30,7 +30,9 @@ android/*.iml
 android/app/*.iml
 android/captures/
 android/.cxx/
+android/.tor-cache/
 android/app/src/main/jniLibs/
+android/app/src/main/assets/tor/geoip*
 android-core/target/
 *.apk
 *.aab

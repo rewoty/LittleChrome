@@ -109,10 +109,36 @@ struct JobObjectExtendedLimitInformation {
 
 #[cfg(target_os = "windows")]
 #[repr(C)]
-#[derive(Default)]
+struct JobObjectBasicProcessIdList {
+    number_of_assigned_processes: u32,
+    number_of_process_ids_in_list: u32,
+    process_id_list: [usize; 64],
+}
+
+#[cfg(target_os = "windows")]
+impl Default for JobObjectBasicProcessIdList {
+    fn default() -> Self {
+        Self {
+            number_of_assigned_processes: 0,
+            number_of_process_ids_in_list: 0,
+            process_id_list: [0usize; 64],
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
 struct JobObjectCpuRateControlInformation {
     control_flags: u32,
     cpu_rate: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
 }
 
 #[cfg(target_os = "windows")]
@@ -120,12 +146,20 @@ mod win_job {
     use std::ffi::c_void;
 
     pub const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: u32 = 1;
+    pub const JOB_OBJECT_BASIC_PROCESS_ID_LIST: u32 = 3;
     pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     pub const JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION: u32 = 15;
     pub const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
+    pub const JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: u32 = 0x0000_1000;
     pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     pub const JOB_OBJECT_CPU_RATE_CONTROL_ENABLE: u32 = 0x0000_0001;
     pub const JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP: u32 = 0x0000_0004;
+    pub const JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE: u32 = 0x0000_0010;
+    pub const PROCESS_SET_QUOTA: u32 = 0x0100;
+    pub const PROCESS_TERMINATE: u32 = 0x0001;
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+    pub const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -137,6 +171,26 @@ mod win_job {
             info_len: u32,
         ) -> i32;
         pub fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        pub fn IsProcessInJob(
+            h_process: *mut c_void,
+            h_job: *mut c_void,
+            result: *mut i32,
+        ) -> i32;
+        pub fn OpenProcess(
+            desired_access: u32,
+            inherit_handle: i32,
+            process_id: u32,
+        ) -> *mut c_void;
+        pub fn GetCurrentProcess() -> *mut c_void;
+        pub fn DuplicateHandle(
+            h_source_process: *mut c_void,
+            h_source: *mut c_void,
+            h_target_process: *mut c_void,
+            lp_target_handle: *mut *mut c_void,
+            desired_access: u32,
+            inherit_handle: i32,
+            options: u32,
+        ) -> i32;
         pub fn QueryInformationJobObject(
             h_job: *mut c_void,
             info_class: u32,
@@ -147,13 +201,37 @@ mod win_job {
         pub fn CloseHandle(handle: *mut c_void) -> i32;
         pub fn GetLastError() -> u32;
     }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        pub fn NtQueryInformationProcess(
+            process_handle: *mut c_void,
+            process_information_class: u32,
+            process_information: *mut c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
 }
 
-/// Вычисляет стартовый потолок `CpuRate` (в сотых долях процента, 1..=10000) для вложенного Win32 Job Object.
-/// По умолчанию возвращает `10_000` (100% — БЕЗ троттлинга холодного старта, мгновенный нативный запуск!),
-/// а `engine::governor` динамически снижает потолок только в настоящем простое/трее.
+/// Вычисляет стартовый потолок `CpuRate` (в сотых долях процента, 1..=10000) для `WinCpuCapJob` (`Parent`).
+/// В штатном режиме старт не ограничивается (`10_000` = 100% CPU), чтобы не замедлять холодный старт
+/// и не провоцировать фризы; ограничение включается только при `LITTLECHROME_STRICT_1PCT_CPU=1` или тихом сворачивании.
 fn compute_initial_startup_cpu_rate(_logical_cpus: u32) -> u32 {
     10_000
+}
+
+#[cfg(target_os = "windows")]
+fn build_cpu_rate_min_max_params(rate: u32) -> (u32, u32) {
+    let clamped = rate.clamp(30, 10_000);
+    let min_rate = (clamped / 4).clamp(30, 60);
+    let max_rate = clamped.max(min_rate);
+    let packed = ((max_rate as u16 as u32) << 16) | (min_rate as u16 as u32);
+    (
+        win_job::JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
+            | win_job::JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE,
+        packed,
+    )
 }
 
 fn is_strict_1pct_cpu_env() -> bool {
@@ -163,9 +241,20 @@ fn is_strict_1pct_cpu_env() -> bool {
         .unwrap_or(false)
 }
 
-/// Именованный вложенный Win32 Job Object (`Local\LittleChromeCpuCap_<launcher_pid>`)
-/// исключительно для аппаратного `JobObjectCpuRateControlInformation` (НИКОГДА не ставит `KILL_ON_JOB_CLOSE`!).
-/// Создаётся ДО запуска `vault-server.exe` и привязывается к `firefox.exe` в `t = 0 мс` без гонки с песочницей Gecko.
+fn is_no_os_branding_enabled(cli_flag: bool, env_val: Option<&str>) -> bool {
+    cli_flag
+        || env_val
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+}
+
+/// Именованный вложенный Win32 Job Object (`Local\LittleChromeCpuCap_<launcher_pid>` или
+/// `Local\LittleChromeChildCpuCap_<launcher_pid>`) для аппаратного `JobObjectCpuRateControlInformation`
+/// (НИКОГДА не ставит `KILL_ON_JOB_CLOSE`!).
+/// Для `Parent` стартует без `SILENT_BREAKAWAY_OK` (`new_for_parent_capture`), чтобы реальный `Gecko Parent`
+/// (получающий жёсткий DACL от Windows launcher stub `firefox.exe`) автоматически наследовал job на t=0ms;
+/// сразу после захвата реального `Parent` (~20–40ms) watcher включает `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`,
+/// чтобы аудио-процессы (`rdd`, `gmp`, аудио `utility`) и дети свободно выходили из-под капа `Parent`.
 struct WinCpuCapJob {
     #[cfg(target_os = "windows")]
     handle: *mut std::ffi::c_void,
@@ -174,19 +263,23 @@ struct WinCpuCapJob {
 }
 
 impl WinCpuCapJob {
-    fn new(logger: Option<&Logger>) -> Self {
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get() as u32)
-            .unwrap_or(4)
-            .max(1);
-        let initial_rate = if is_strict_1pct_cpu_env() {
-            85
-        } else {
-            compute_initial_startup_cpu_rate(cpus)
-        };
+    fn new_with_options(
+        prefix: &str,
+        initial_rate: u32,
+        silent_breakaway: bool,
+        use_hard_cap: bool,
+        logger: Option<&Logger>,
+    ) -> Self {
         #[cfg(target_os = "windows")]
         {
-            let job_name = format!("Local\\LittleChromeCpuCap_{}", std::process::id());
+            static NEXT_JOB_SEQ: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            let seq = NEXT_JOB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let job_name = if seq == 0 {
+                format!("Local\\{prefix}_{}", std::process::id())
+            } else {
+                format!("Local\\{prefix}_{}_{}", std::process::id(), seq)
+            };
             let mut wide: Vec<u16> = job_name.encode_utf16().collect();
             wide.push(0);
             let handle = unsafe { win_job::CreateJobObjectW(std::ptr::null_mut(), wide.as_ptr()) };
@@ -203,19 +296,95 @@ impl WinCpuCapJob {
                     initial_rate,
                 };
             }
-            let info = JobObjectCpuRateControlInformation {
-                control_flags: win_job::JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
-                    | win_job::JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
-                cpu_rate: initial_rate,
-            };
-            let ok = unsafe {
-                win_job::SetInformationJobObject(
-                    handle,
-                    win_job::JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION,
-                    (&info as *const JobObjectCpuRateControlInformation)
-                        as *const std::ffi::c_void,
-                    std::mem::size_of::<JobObjectCpuRateControlInformation>() as u32,
-                ) != 0
+            if silent_breakaway {
+                let mut ext_info = JobObjectExtendedLimitInformation::default();
+                ext_info.basic_limit_information.limit_flags =
+                    win_job::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+                let ok_breakaway = unsafe {
+                    win_job::SetInformationJobObject(
+                        handle,
+                        win_job::JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                        (&ext_info as *const JobObjectExtendedLimitInformation)
+                            as *const std::ffi::c_void,
+                        std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                    ) != 0
+                };
+                if !ok_breakaway {
+                    let err = unsafe { win_job::GetLastError() };
+                    if let Some(l) = logger {
+                        l.log(&format!(
+                            "[предупреждение] SetInformationJobObject(SILENT_BREAKAWAY_OK) для {job_name} err={err}"
+                        ));
+                    }
+                }
+            }
+            let clamped_rate = initial_rate.clamp(30, 10_000);
+            let ok = if use_hard_cap {
+                let hard_info = JobObjectCpuRateControlInformation {
+                    control_flags: win_job::JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
+                        | win_job::JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+                    cpu_rate: clamped_rate,
+                };
+                let ok_hard = unsafe {
+                    win_job::SetInformationJobObject(
+                        handle,
+                        win_job::JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION,
+                        (&hard_info as *const JobObjectCpuRateControlInformation)
+                            as *const std::ffi::c_void,
+                        std::mem::size_of::<JobObjectCpuRateControlInformation>() as u32,
+                    ) != 0
+                };
+                if ok_hard {
+                    true
+                } else {
+                    let (min_max_flags, packed_rate) = build_cpu_rate_min_max_params(clamped_rate);
+                    let min_max_info = JobObjectCpuRateControlInformation {
+                        control_flags: min_max_flags,
+                        cpu_rate: packed_rate,
+                    };
+                    unsafe {
+                        win_job::SetInformationJobObject(
+                            handle,
+                            win_job::JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION,
+                            (&min_max_info as *const JobObjectCpuRateControlInformation)
+                                as *const std::ffi::c_void,
+                            std::mem::size_of::<JobObjectCpuRateControlInformation>() as u32,
+                        ) != 0
+                    }
+                }
+            } else {
+                let (min_max_flags, packed_rate) = build_cpu_rate_min_max_params(clamped_rate);
+                let min_max_info = JobObjectCpuRateControlInformation {
+                    control_flags: min_max_flags,
+                    cpu_rate: packed_rate,
+                };
+                let ok_mm = unsafe {
+                    win_job::SetInformationJobObject(
+                        handle,
+                        win_job::JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION,
+                        (&min_max_info as *const JobObjectCpuRateControlInformation)
+                            as *const std::ffi::c_void,
+                        std::mem::size_of::<JobObjectCpuRateControlInformation>() as u32,
+                    ) != 0
+                };
+                if ok_mm {
+                    true
+                } else {
+                    let hard_info = JobObjectCpuRateControlInformation {
+                        control_flags: win_job::JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
+                            | win_job::JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+                        cpu_rate: clamped_rate,
+                    };
+                    unsafe {
+                        win_job::SetInformationJobObject(
+                            handle,
+                            win_job::JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION,
+                            (&hard_info as *const JobObjectCpuRateControlInformation)
+                                as *const std::ffi::c_void,
+                            std::mem::size_of::<JobObjectCpuRateControlInformation>() as u32,
+                        ) != 0
+                    }
+                }
             };
             if !ok {
                 let err = unsafe { win_job::GetLastError() };
@@ -241,11 +410,61 @@ impl WinCpuCapJob {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = logger;
+            let _ = (prefix, silent_breakaway, use_hard_cap, logger);
             Self {
                 name: None,
                 initial_rate,
             }
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn new(logger: Option<&Logger>) -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(4)
+            .max(1);
+        let initial_rate = if is_strict_1pct_cpu_env() {
+            85
+        } else {
+            compute_initial_startup_cpu_rate(cpus)
+        };
+        Self::new_with_options("LittleChromeCpuCap", initial_rate, true, false, logger)
+    }
+
+    /// Создаёт `WinCpuCapJob` для захвата реального `Gecko Parent` через наследование от launcher stub
+    /// (начинает с `limit_flags = 0`, затем `spawn_startup_cpu_cap_watcher` включает `SILENT_BREAKAWAY_OK`
+    /// на ~20–40ms до спавна дочерних процессов GPU/TAB/RDD/GMP; стартует без ограничения CPU: `10_000`).
+    fn new_for_parent_capture(logger: Option<&Logger>) -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(4)
+            .max(1);
+        let initial_rate = if is_strict_1pct_cpu_env() {
+            30
+        } else {
+            compute_initial_startup_cpu_rate(cpus)
+        };
+        Self::new_with_options("LittleChromeCpuCap", initial_rate, false, false, logger)
+    }
+
+    /// Создаёт вторичный именованный `WinCpuCapJob` (`Local\LittleChromeChildCpuCap_<pid>`)
+    /// для не-аудио дочерних процессов (`gpu`, `tab`, `extension`) с `initial_rate = 10_000` (без капа на старте)
+    /// и `SILENT_BREAKAWAY_OK` (или `30` при `LITTLECHROME_STRICT_1PCT_CPU=1`).
+    fn new_child_cap(logger: Option<&Logger>) -> Self {
+        let initial_rate = if is_strict_1pct_cpu_env() { 30 } else { 10_000 };
+        Self::new_with_options("LittleChromeChildCpuCap", initial_rate, true, false, logger)
+    }
+
+    #[cfg(test)]
+    fn enable_silent_breakaway(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            enable_silent_breakaway_on_handle(self.handle)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
         }
     }
 
@@ -317,6 +536,310 @@ impl Drop for WinCpuCapJob {
             }
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn contains_utf16_ascii_ci(haystack: &[u16], needle_lower_ascii: &[u8]) -> bool {
+    if needle_lower_ascii.is_empty() || haystack.len() < needle_lower_ascii.len() {
+        return false;
+    }
+    haystack.windows(needle_lower_ascii.len()).any(|win| {
+        win.iter()
+            .zip(needle_lower_ascii.iter())
+            .all(|(&w, &b)| w <= 0x7F && (w as u8).to_ascii_lowercase() == b)
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn enable_silent_breakaway_on_handle(job_handle: *mut std::ffi::c_void) -> bool {
+    if job_handle.is_null() {
+        return false;
+    }
+    let mut ext_info = JobObjectExtendedLimitInformation::default();
+    ext_info.basic_limit_information.limit_flags = win_job::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+    unsafe {
+        win_job::SetInformationJobObject(
+            job_handle,
+            win_job::JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            (&ext_info as *const JobObjectExtendedLimitInformation) as *const std::ffi::c_void,
+            std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+        ) != 0
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_process_cmdline_utf16(pid: u32) -> Option<Vec<u16>> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h_proc = win_job::OpenProcess(win_job::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h_proc.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u8; 4096];
+        let mut ret_len = 0u32;
+        let mut status = win_job::NtQueryInformationProcess(
+            h_proc,
+            win_job::PROCESS_COMMAND_LINE_INFORMATION,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            buf.len() as u32,
+            &mut ret_len,
+        );
+        if status < 0 && ret_len > buf.len() as u32 && ret_len <= 65_536 {
+            buf.resize(ret_len as usize, 0);
+            status = win_job::NtQueryInformationProcess(
+                h_proc,
+                win_job::PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                buf.len() as u32,
+                &mut ret_len,
+            );
+        }
+        win_job::CloseHandle(h_proc);
+        if status < 0 || buf.len() < std::mem::size_of::<UnicodeString>() {
+            return None;
+        }
+        let us = &*(buf.as_ptr() as *const UnicodeString);
+        if us.length == 0 || us.buffer.is_null() {
+            return None;
+        }
+        let base_addr = buf.as_ptr() as usize;
+        let end_addr = base_addr + buf.len();
+        let ptr_addr = us.buffer as usize;
+        let byte_len = us.length as usize;
+        if ptr_addr < base_addr
+            || ptr_addr.saturating_add(byte_len) > end_addr
+            || (ptr_addr % std::mem::align_of::<u16>()) != 0
+        {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(us.buffer, byte_len / 2);
+        Some(slice.to_vec())
+    }
+}
+
+#[cfg(all(target_os = "windows", test))]
+fn is_firefox_parent_cmdline(pid: u32) -> bool {
+    read_process_cmdline_utf16(pid)
+        .map(|cmd| !contains_utf16_ascii_ci(&cmd, b"-contentproc"))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn is_eligible_startup_child_cmdline(cmd: &[u16]) -> bool {
+    if !contains_utf16_ascii_ci(cmd, b"-contentproc") {
+        return false;
+    }
+    // Никогда не ограничиваем аудио/DRM/сетевые процессы на старте!
+    if contains_utf16_ascii_ci(cmd, b" rdd")
+        || contains_utf16_ascii_ci(cmd, b" gmplugin")
+        || contains_utf16_ascii_ci(cmd, b" socket")
+        || contains_utf16_ascii_ci(cmd, b" utility")
+        || contains_utf16_ascii_ci(cmd, b" vr")
+    {
+        return false;
+    }
+    contains_utf16_ascii_ci(cmd, b" gpu")
+        || contains_utf16_ascii_ci(cmd, b" tab")
+        || contains_utf16_ascii_ci(cmd, b" extension")
+}
+
+#[cfg(target_os = "windows")]
+fn query_job_pids(job_handle: *mut std::ffi::c_void) -> Vec<u32> {
+    if job_handle.is_null() {
+        return Vec::new();
+    }
+    let mut info = JobObjectBasicProcessIdList::default();
+    let mut ret_len = 0u32;
+    let ok = unsafe {
+        win_job::QueryInformationJobObject(
+            job_handle,
+            win_job::JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+            (&mut info as *mut JobObjectBasicProcessIdList) as *mut std::ffi::c_void,
+            std::mem::size_of::<JobObjectBasicProcessIdList>() as u32,
+            &mut ret_len,
+        ) != 0
+    };
+    if !ok {
+        return Vec::new();
+    }
+    let count = (info.number_of_process_ids_in_list as usize).min(info.process_id_list.len());
+    info.process_id_list[..count]
+        .iter()
+        .filter_map(|&pid| u32::try_from(pid).ok().filter(|&p| p != 0))
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn assign_pid_to_job_handle(job_handle: *mut std::ffi::c_void, pid: u32) -> bool {
+    if job_handle.is_null() || pid == 0 {
+        return false;
+    }
+    unsafe {
+        let h_proc = win_job::OpenProcess(
+            win_job::PROCESS_SET_QUOTA
+                | win_job::PROCESS_TERMINATE
+                | win_job::PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        );
+        if h_proc.is_null() {
+            return false;
+        }
+        let mut in_job = 0i32;
+        if win_job::IsProcessInJob(h_proc, job_handle, &mut in_job) != 0 && in_job != 0 {
+            win_job::CloseHandle(h_proc);
+            return true;
+        }
+        let ok = win_job::AssignProcessToJobObject(job_handle, h_proc) != 0;
+        win_job::CloseHandle(h_proc);
+        ok
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_startup_cpu_cap_watcher(
+    browser_job: &BrowserJob,
+    cpu_cap_job: &WinCpuCapJob,
+    child_cpu_cap_job: &WinCpuCapJob,
+    stub_pid: u32,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    logger: Logger,
+) -> Option<std::thread::JoinHandle<()>> {
+    if browser_job.handle.is_null() || cpu_cap_job.handle.is_null() {
+        return None;
+    }
+    let (dup_browser, dup_cpu, dup_child) = unsafe {
+        let cur = win_job::GetCurrentProcess();
+        let mut h_browser: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut h_cpu: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut h_child: *mut std::ffi::c_void = std::ptr::null_mut();
+        let ok1 = win_job::DuplicateHandle(
+            cur,
+            browser_job.handle,
+            cur,
+            &mut h_browser,
+            0,
+            0,
+            win_job::DUPLICATE_SAME_ACCESS,
+        ) != 0;
+        let ok2 = win_job::DuplicateHandle(
+            cur,
+            cpu_cap_job.handle,
+            cur,
+            &mut h_cpu,
+            0,
+            0,
+            win_job::DUPLICATE_SAME_ACCESS,
+        ) != 0;
+        let ok3 = if !child_cpu_cap_job.handle.is_null() {
+            win_job::DuplicateHandle(
+                cur,
+                child_cpu_cap_job.handle,
+                cur,
+                &mut h_child,
+                0,
+                0,
+                win_job::DUPLICATE_SAME_ACCESS,
+            ) != 0
+        } else {
+            true
+        };
+        if !ok1 || !ok2 || !ok3 || h_browser.is_null() || h_cpu.is_null() {
+            if !h_browser.is_null() {
+                win_job::CloseHandle(h_browser);
+            }
+            if !h_cpu.is_null() {
+                win_job::CloseHandle(h_cpu);
+            }
+            if !h_child.is_null() {
+                win_job::CloseHandle(h_child);
+            }
+            return None;
+        }
+        (h_browser as usize, h_cpu as usize, h_child as usize)
+    };
+
+    Some(std::thread::spawn(move || {
+        struct HandleGuard(usize, usize, usize);
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    win_job::CloseHandle(self.0 as *mut std::ffi::c_void);
+                    win_job::CloseHandle(self.1 as *mut std::ffi::c_void);
+                    if self.2 != 0 {
+                        win_job::CloseHandle(self.2 as *mut std::ffi::c_void);
+                    }
+                }
+            }
+        }
+        let _guard = HandleGuard(dup_browser, dup_cpu, dup_child);
+        let browser_h = dup_browser as *mut std::ffi::c_void;
+        let cpu_h = dup_cpu as *mut std::ffi::c_void;
+        let child_h = dup_child as *mut std::ffi::c_void;
+        let started = Instant::now();
+        let mut parent_pids = std::collections::HashSet::new();
+        parent_pids.insert(stub_pid);
+        let mut seen_child_pids = std::collections::HashSet::new();
+
+        // Этап 1 (шаг 2 мс, до 120 мс): ловим наследование реального Gecko Parent от launcher stub,
+        // затем мгновенно включаем SILENT_BREAKAWAY_OK на cpu_cap_job до спавна GPU/TAB/RDD/GMP!
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let cpu_pids = query_job_pids(cpu_h);
+            let captured_real_parent = cpu_pids.iter().copied().find(|&p| p != stub_pid);
+            let elapsed_ms = started.elapsed().as_millis();
+            if let Some(real_pid) = captured_real_parent {
+                parent_pids.insert(real_pid);
+                let ok_flip = enable_silent_breakaway_on_handle(cpu_h);
+                logger.log(&format!(
+                    "[littlechrome] cpu_cap_job захватил Gecko Parent (pid={real_pid}) и включил SILENT_BREAKAWAY_OK (ok={ok_flip}, t={elapsed_ms}ms)"
+                ));
+                break;
+            }
+            if elapsed_ms >= 120 {
+                let ok_flip = enable_silent_breakaway_on_handle(cpu_h);
+                logger.log(&format!(
+                    "[littlechrome] cpu_cap_job включил SILENT_BREAKAWAY_OK без stub (pid={stub_pid}, ok={ok_flip}, t={elapsed_ms}ms)"
+                ));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Этап 2 (шаг 5 мс до 3.0 с): сразу привязываем свежесозданные GPU/TAB/Extension к child_cpu_cap_job!
+        if !child_h.is_null() {
+            while started.elapsed() < Duration::from_secs(3)
+                && !stop.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                for pid in query_job_pids(browser_h) {
+                    if parent_pids.contains(&pid) || seen_child_pids.contains(&pid) {
+                        continue;
+                    }
+                    let Some(cmd) = read_process_cmdline_utf16(pid) else {
+                        continue;
+                    };
+                    seen_child_pids.insert(pid);
+                    if is_eligible_startup_child_cmdline(&cmd) {
+                        let _ = assign_pid_to_job_handle(child_h, pid);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_startup_cpu_cap_watcher(
+    _browser_job: &BrowserJob,
+    _cpu_cap_job: &WinCpuCapJob,
+    _child_cpu_cap_job: &WinCpuCapJob,
+    _stub_pid: u32,
+    _stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _logger: Logger,
+) -> Option<std::thread::JoinHandle<()>> {
+    None
 }
 
 impl BrowserJob {
@@ -540,6 +1063,7 @@ impl Logger {
 
 struct CliOptions {
     firefox_path: Option<String>,
+    data_dir: Option<String>,
     profile_dir: Option<String>,
     server_bind: String,
     rdp_port: Option<u16>,
@@ -550,6 +1074,9 @@ struct CliOptions {
     register_default_browser: bool,
     unregister_default_browser: bool,
     detached: bool,
+    no_detach: bool,
+    no_os_branding: bool,
+    help_requested: bool,
     urls: Vec<String>,
 }
 
@@ -646,34 +1173,47 @@ fn normalize_cli_target_to_url(raw: &str) -> String {
     trimmed.to_string()
 }
 
-fn parse_cli() -> CliOptions {
+fn parse_cli_from<I, S>(iter: I, default_bind: String, default_perf_log: Option<String>) -> CliOptions
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let mut opts = CliOptions {
         firefox_path: None,
+        data_dir: None,
         profile_dir: None,
-        server_bind: std::env::var("VAULT_BIND").unwrap_or_else(|_| "127.0.0.1:8765".to_string()),
+        server_bind: default_bind,
         rdp_port: None,
-        perf_log: std::env::var("LITTLECHROME_PERF_LOG").ok().filter(|s| !s.trim().is_empty()),
+        perf_log: default_perf_log,
         no_server: false,
         keep_server: false,
         open_vault: false,
         register_default_browser: false,
         unregister_default_browser: false,
         detached: false,
+        no_detach: false,
+        no_os_branding: false,
+        help_requested: false,
         urls: Vec::new(),
     };
 
-    let mut args = std::env::args().skip(1);
+    let mut args = iter.into_iter().map(Into::into);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--firefox" => {
-                opts.firefox_path = args.next();
+                opts.firefox_path = args.next().filter(|s| !s.trim().is_empty());
+            }
+            "--data-dir" => {
+                opts.data_dir = args.next().filter(|s| !s.trim().is_empty());
             }
             "--profile" => {
-                opts.profile_dir = args.next();
+                opts.profile_dir = args.next().filter(|s| !s.trim().is_empty());
             }
             "--server" => {
                 if let Some(v) = args.next() {
-                    opts.server_bind = v;
+                    if !v.trim().is_empty() {
+                        opts.server_bind = v;
+                    }
                 }
             }
             "--rdp-port" => {
@@ -682,7 +1222,7 @@ fn parse_cli() -> CliOptions {
                 }
             }
             "--perf-log" => {
-                opts.perf_log = args.next();
+                opts.perf_log = args.next().filter(|s| !s.trim().is_empty());
             }
             "--no-server" => opts.no_server = true,
             "--keep-server" => opts.keep_server = true,
@@ -690,19 +1230,10 @@ fn parse_cli() -> CliOptions {
             "--register-default-browser" => opts.register_default_browser = true,
             "--unregister-default-browser" => opts.unregister_default_browser = true,
             "--lc-detached" => opts.detached = true,
+            "--no-detach" => opts.no_detach = true,
+            "--no-os-branding" => opts.no_os_branding = true,
             "--help" | "-h" => {
-                win_brand::show_error_dialog(
-                    "LittleChrome — Справка",
-                    "Использование: littlechrome.exe [опции] [URL...]\n\n\
-                     --firefox <путь>            Явный путь к движку браузера\n\
-                     --server <host:p>           Адрес vault-server (по умолчанию 127.0.0.1:8765)\n\
-                     --perf-log <путь.csv>       Тестовый лог ОЗУ/ЦП каждые 250 мс\n\
-                     --open-vault                Сразу открыть веб-менеджер паролей\n\
-                     --register-default-browser  Зарегистрировать LittleChrome в Windows\n\
-                     --no-server                 Не запускать локальный vault-server\n\
-                     --keep-server               Не останавливать vault-server после выхода",
-                );
-                std::process::exit(0);
+                opts.help_requested = true;
             }
             other => {
                 let norm = normalize_cli_target_to_url(other);
@@ -715,9 +1246,38 @@ fn parse_cli() -> CliOptions {
     opts
 }
 
+fn parse_cli() -> CliOptions {
+    let default_bind =
+        std::env::var("VAULT_BIND").unwrap_or_else(|_| "127.0.0.1:8765".to_string());
+    let default_perf_log = std::env::var("LITTLECHROME_PERF_LOG")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let opts = parse_cli_from(std::env::args().skip(1), default_bind, default_perf_log);
+    if opts.help_requested {
+        win_brand::show_error_dialog(
+            "LittleChrome — Справка",
+            "Использование: littlechrome.exe [опции] [URL...]\n\n\
+             --firefox <путь>            Явный путь к движку браузера\n\
+             --data-dir <путь>           Изолированная папка данных (профиль + vault.db)\n\
+             --profile <путь>            Явный путь к профилю Gecko\n\
+             --server <host:p>           Адрес vault-server (по умолчанию 127.0.0.1:8765)\n\
+             --perf-log <путь.csv>       Тестовый лог ОЗУ/ЦП каждые 250 мс\n\
+             --open-vault                Сразу открыть веб-менеджер паролей\n\
+             --register-default-browser  Зарегистрировать LittleChrome в Windows\n\
+             --no-detach                 Не перезапускать через Explorer COM\n\
+             --no-os-branding            Не записывать Start Menu / MuiCache\n\
+             --no-server                 Не запускать локальный vault-server\n\
+             --keep-server               Не останавливать vault-server после выхода",
+        );
+        std::process::exit(0);
+    }
+    opts
+}
+
 /// Определяет директорию пользовательских данных (профиль + vault.db + логи):
+/// - Если передан `--data-dir <path>` или `LITTLECHROME_DATA_DIR`, использует его;
 /// - В установленной версии (`<root>/.installed`): `%LOCALAPPDATA%\LittleChrome\UserData`
-///   (обновления установщиком НИКОГДА не удаляют и не перезаписывают данные пользователя!).
+///   (обновления установщиком НИКОГДА не удаляют и не перезаписывают данные пользователя!);
 /// - В портативной / dev-папке: `<root>/data`.
 fn resolve_user_data_dir(project_root: &Path) -> PathBuf {
     if project_root.join(".installed").is_file() {
@@ -728,6 +1288,24 @@ fn resolve_user_data_dir(project_root: &Path) -> PathBuf {
         }
     }
     project_root.join("data")
+}
+
+fn resolve_user_data_dir_with_override(
+    project_root: &Path,
+    cli_data_dir: Option<&str>,
+    env_data_dir: Option<&str>,
+) -> PathBuf {
+    if let Some(p) = cli_data_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(p) = env_data_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(p);
+    }
+    resolve_user_data_dir(project_root)
+}
+
+fn should_skip_explorer_detach(opts: &CliOptions) -> bool {
+    opts.detached || opts.no_detach || opts.rdp_port.is_some()
 }
 
 /// Передаёт URL в уже запущенное окно LittleChrome через локальный `vault-server` (`/api/system/command`),
@@ -850,6 +1428,7 @@ fn spawn_vault_server(
     bind: &str,
     perf_log: Option<&str>,
     cpu_cap_job_name: Option<&str>,
+    child_cpu_cap_job_name: Option<&str>,
     logger: &Logger,
 ) -> Result<Option<Child>, String> {
     if is_port_open(bind) {
@@ -883,6 +1462,9 @@ fn spawn_vault_server(
     }
     if let Some(job_name) = cpu_cap_job_name {
         cmd.env("LITTLECHROME_CPU_CAP_JOB", job_name);
+    }
+    if let Some(child_job_name) = child_cpu_cap_job_name {
+        cmd.env("LITTLECHROME_CHILD_CPU_CAP_JOB", child_job_name);
     }
 
     #[cfg(target_os = "windows")]
@@ -1154,7 +1736,56 @@ const LITTLECHROME_CFG_CONTENT: &str = concat!(
     "defaultPref(\"signon.autofillForms\", false);\n",
     "defaultPref(\"signon.generation.enabled\", false);\n",
     "defaultPref(\"signon.management.page.breach-alerts.enabled\", false);\n",
+    "defaultPref(\"datareporting.healthreport.uploadEnabled\", false);\n",
+    "defaultPref(\"datareporting.usage.uploadEnabled\", false);\n",
+    "defaultPref(\"datareporting.policy.dataSubmissionEnabled\", false);\n",
+    "defaultPref(\"datareporting.policy.dataSubmissionPolicyBypassNotification\", true);\n",
+    "lockPref(\"telemetry.fog.init_on_shutdown\", false);\n",
+    "defaultPref(\"toolkit.telemetry.enabled\", false);\n",
+    "defaultPref(\"toolkit.telemetry.unified\", false);\n",
+    "defaultPref(\"toolkit.telemetry.shutdownPingSender.enabled\", false);\n",
+    "defaultPref(\"app.normandy.enabled\", false);\n",
+    "defaultPref(\"app.shield.optoutstudies.enabled\", false);\n",
+    "defaultPref(\"nimbus.rollouts.enabled\", false);\n",
+    "lockPref(\"app.update.auto\", false);\n",
+    "lockPref(\"app.update.url\", \"\");\n",
+    "defaultPref(\"app.update.url.manual\", \"\");\n",
+    "defaultPref(\"app.update.url.details\", \"\");\n",
+    "defaultPref(\"app.update.background.enabled\", false);\n",
+    "defaultPref(\"app.update.background.scheduling.enabled\", false);\n",
+    "defaultPref(\"app.update.background.messaging.targeting.snapshot.intervalSec\", 2147483);\n",
+    "defaultPref(\"browser.newtabpage.ping.enabled\", false);\n",
+    "defaultPref(\"browser.newtabpage.activity-stream.newtabWallpapers.enabled\", false);\n",
+    "defaultPref(\"browser.newtabpage.activity-stream.newtabWallpapers.customWallpaper.enabled\", false);\n",
 );
+
+fn apply_firefox_child_env(cmd: &mut Command) {
+    cmd.env("MOZ_ALLOW_DOWNGRADE", "1")
+        .env("MOZ_CRASHREPORTER_DISABLE", "1")
+        .env("MOZ_CRASHREPORTER_NO_REPORT", "1")
+        .env("MOZ_DISABLE_CONTENT_SANDBOX_TELEMETRY", "1")
+        .env("MOZ_REMOTE_SETTINGS_DISABLED", "1");
+}
+
+fn prefs_file_sig(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let (secs, nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    Some(format!("{}:{secs}:{nanos}", meta.len()))
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
 
 /// Гарантирует встроенные настройки по умолчанию через Gecko AutoConfig
 /// (`runtime\defaults\pref\autoconfig.js` + `runtime\littlechrome.cfg`, строго LF `\n`).
@@ -1163,15 +1794,43 @@ const LITTLECHROME_CFG_CONTENT: &str = concat!(
 fn ensure_bundled_default_prefs(runtime_dir: &Path) {
     let pref_dir = runtime_dir.join("defaults").join("pref");
     let autoconfig_path = pref_dir.join("autoconfig.js");
+    let cfg_path = runtime_dir.join("littlechrome.cfg");
+    let stamp_path = runtime_dir.join(".lc_prefs_stamp");
+    let content_hash = fnv1a_64(AUTOCONFIG_JS_CONTENT.as_bytes())
+        ^ fnv1a_64(LITTLECHROME_CFG_CONTENT.as_bytes()).rotate_left(13);
+
+    if let (Some(ac_sig), Some(cfg_sig), Ok(actual_stamp)) = (
+        prefs_file_sig(&autoconfig_path),
+        prefs_file_sig(&cfg_path),
+        std::fs::read_to_string(&stamp_path),
+    ) {
+        let expected_prefix = format!(
+            "v={}|h={content_hash:016x}|ac={ac_sig}|cfg={cfg_sig}\n",
+            APP_VERSION
+        );
+        if actual_stamp == expected_prefix {
+            return;
+        }
+    }
+
     if std::fs::read(&autoconfig_path).ok().as_deref() != Some(AUTOCONFIG_JS_CONTENT.as_bytes()) {
         if std::fs::create_dir_all(&pref_dir).is_ok() {
             let _ = std::fs::write(&autoconfig_path, AUTOCONFIG_JS_CONTENT.as_bytes());
         }
     }
 
-    let cfg_path = runtime_dir.join("littlechrome.cfg");
     if std::fs::read(&cfg_path).ok().as_deref() != Some(LITTLECHROME_CFG_CONTENT.as_bytes()) {
         let _ = std::fs::write(&cfg_path, LITTLECHROME_CFG_CONTENT.as_bytes());
+    }
+
+    if let (Some(ac_sig), Some(cfg_sig)) =
+        (prefs_file_sig(&autoconfig_path), prefs_file_sig(&cfg_path))
+    {
+        let stamp = format!(
+            "v={}|h={content_hash:016x}|ac={ac_sig}|cfg={cfg_sig}\n",
+            APP_VERSION
+        );
+        let _ = std::fs::write(&stamp_path, stamp);
     }
 }
 
@@ -1181,22 +1840,58 @@ fn ensure_bundled_default_prefs(runtime_dir: &Path) {
 fn heal_pending_service_updates(runtime_dir: &Path, logger: &Logger) {
     #[cfg(target_os = "windows")]
     {
+        let raw_dir = runtime_dir.to_string_lossy().to_string();
+        let heal_stamp_path = runtime_dir.join(".lc_heal_stamp");
         let mut hashes: Vec<String> = Vec::new();
-        let mut push_path_hashes = |p: &Path| {
-            let raw = p.to_string_lossy().to_string();
-            let h_orig = cityhash_v103::mozilla_install_hash_utf16le(&raw);
-            if !hashes.contains(&h_orig) {
-                hashes.push(h_orig);
+        if let Ok(cached) = std::fs::read_to_string(&heal_stamp_path) {
+            if cached.ends_with('\n') {
+                let mut lines = cached.lines();
+                if lines.next() == Some(raw_dir.as_str()) {
+                    let mut saw_end = false;
+                    let mut valid = true;
+                    for line in lines {
+                        if line == "ok" {
+                            saw_end = true;
+                            break;
+                        }
+                        if line.len() != 16 || !line.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            valid = false;
+                            break;
+                        }
+                        if !hashes.contains(&line.to_string()) {
+                            hashes.push(line.to_string());
+                        }
+                    }
+                    if !valid || !saw_end || hashes.is_empty() {
+                        hashes.clear();
+                    }
+                }
             }
-            let h_lower = cityhash_v103::mozilla_install_hash_utf16le(&raw.to_lowercase());
-            if !hashes.contains(&h_lower) {
-                hashes.push(h_lower);
-            }
-        };
-        if let Ok(canon) = std::fs::canonicalize(runtime_dir) {
-            push_path_hashes(&canon);
         }
-        push_path_hashes(runtime_dir);
+        if hashes.is_empty() {
+            let mut push_path_hashes = |p: &Path| {
+                let raw = p.to_string_lossy().to_string();
+                let h_orig = cityhash_v103::mozilla_install_hash_utf16le(&raw);
+                if !hashes.contains(&h_orig) {
+                    hashes.push(h_orig);
+                }
+                let h_lower = cityhash_v103::mozilla_install_hash_utf16le(&raw.to_lowercase());
+                if !hashes.contains(&h_lower) {
+                    hashes.push(h_lower);
+                }
+            };
+            if let Ok(canon) = std::fs::canonicalize(runtime_dir) {
+                push_path_hashes(&canon);
+            }
+            push_path_hashes(runtime_dir);
+            let mut stamp_out = format!("{raw_dir}\n");
+            for h in &hashes {
+                stamp_out.push_str(h);
+                stamp_out.push('\n');
+            }
+            stamp_out.push_str("ok\n");
+            let _ = std::fs::write(&heal_stamp_path, stamp_out);
+        }
 
         let mut base_dirs: Vec<PathBuf> = Vec::new();
         if let Ok(pd) = std::env::var("PROGRAMDATA") {
@@ -1278,6 +1973,28 @@ fn compute_brand_poll_sleep_ms(
     }
 }
 
+fn format_server_origin(server_bind: &str) -> String {
+    let trimmed = server_bind.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        "http://127.0.0.1:8765".to_string()
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+fn prepare_bootstrap_js(src: &str, server_bind: &str, close_rdp_after_init: bool) -> String {
+    let origin = format_server_origin(server_bind);
+    let origin_js = serde_json::to_string(&origin)
+        .unwrap_or_else(|_| "\"http://127.0.0.1:8765\"".to_string());
+    let mut prefix = format!("globalThis.__lcServerOrigin = {origin_js};\n");
+    if close_rdp_after_init {
+        prefix.push_str("globalThis.__lcCloseRdpAfterInit = true;\n");
+    }
+    format!("{prefix}{src}")
+}
+
 fn fatal_exit(logger: Option<&Logger>, msg: &str) -> ! {
     if let Some(l) = logger {
         l.log(&format!("[ошибка] {msg}"));
@@ -1323,6 +2040,7 @@ fn main() {
 
     // Если браузер уже запущен и кликнули по внешней ссылке (браузер по умолчанию) — передаём URL в существующее окно!
     if opts.profile_dir.is_none()
+        && opts.data_dir.is_none()
         && !opts.urls.is_empty()
         && is_port_open(&opts.server_bind)
         && try_handoff_urls_to_running_instance(&opts.server_bind, &opts.urls)
@@ -1333,17 +2051,23 @@ fn main() {
     // Если LittleChrome запущен из стороннего приложения (Discord / Telegram / Steam / чужой Job Object)
     // и ещё не отвязан — перезапускаем через Explorer COM (`IShellDispatch2::ShellExecute`),
     // чтобы процесс жил прямо под `explorer.exe`, полностью вне Job Object хост-приложения!
-    if !opts.detached
-        && opts.rdp_port.is_none()
-        && !win_brand::is_parent_explorer_or_self()
-    {
+    if !should_skip_explorer_detach(&opts) && !win_brand::is_parent_explorer_or_self() {
         let orig_args: Vec<String> = std::env::args().skip(1).collect();
         if win_brand::detach_via_explorer_or_breakaway(&current_exe, &orig_args) {
             return;
         }
     }
 
-    let data_dir = resolve_user_data_dir(&project_root);
+    let env_data_dir = std::env::var("LITTLECHROME_DATA_DIR").ok();
+    let data_dir = resolve_user_data_dir_with_override(
+        &project_root,
+        opts.data_dir.as_deref(),
+        env_data_dir.as_deref(),
+    );
+    let no_os_branding = is_no_os_branding_enabled(
+        opts.no_os_branding,
+        std::env::var("LITTLECHROME_NO_OS_BRANDING").ok().as_deref(),
+    );
     let _ = std::fs::create_dir_all(&data_dir);
     let logger = Logger::open(&data_dir.join("littlechrome.log"));
 
@@ -1357,36 +2081,14 @@ fn main() {
     };
 
     // Создаём собственный Win32 Job Object лаунчера (отдельные дескрипторы для Gecko и vault-server)
-    // и именованный вложенный `cpu_cap_job` для аппаратного `JobObjectCpuRateControlInformation` (без KILL_ON_JOB_CLOSE).
+    // и два именованных вложенных джоба CPU cap (без KILL_ON_JOB_CLOSE):
+    // - `cpu_cap_job` (Parent, двухэтапный SILENT_BREAKAWAY_OK — захватывает реальный Parent при старте!)
+    // - `child_cpu_cap_job` (GPU/TAB/Extension с SILENT_BREAKAWAY_OK)
     let mut browser_job = BrowserJob::new();
-    let cpu_cap_job = WinCpuCapJob::new(Some(&logger));
+    let cpu_cap_job = WinCpuCapJob::new_for_parent_capture(Some(&logger));
+    let child_cpu_cap_job = WinCpuCapJob::new_child_cap(Some(&logger));
 
-    // 1. Параллельный старт: запускаем vault-server ДО sync_profile(), чтобы SQLite и HTTP
-    //    инициализировались одновременно с синхронизацией файлов профиля!
-    let mut vault_child: Option<Child> = None;
-    if !opts.no_server {
-        match spawn_vault_server(
-            &project_root,
-            &data_dir,
-            &opts.server_bind,
-            opts.perf_log.as_deref(),
-            cpu_cap_job.name(),
-            &logger,
-        ) {
-            Ok(child) => {
-                if let Some(ref vc) = child {
-                    // `vault-server.exe` намеренно НЕ привязывается к `cpu_cap_job`:
-                    // он управляет лимитом ЦП Gecko снаружи через `LITTLECHROME_CPU_CAP_JOB`
-                    // без само-троттлинга, оставаясь только в `BrowserJob::vault_handle`.
-                    let _ = browser_job.attach_vault(vc, !opts.keep_server);
-                }
-                vault_child = child;
-            }
-            Err(e) => logger.log(&format!("[предупреждение] {e}")),
-        }
-    }
-
-    // 2. Синхронизация изолированного профиля, Chrome-темы, иконки окна и brand.ftl
+    // 1. Быстрая синхронизация профиля (.lc_sync_stamp пропускает повторное чтение/запись шаблонов)
     let template_dir = project_root.join("firefox-profile");
     let profile_dir = opts
         .profile_dir
@@ -1396,23 +2098,42 @@ fn main() {
     let first_run = match firefox::sync_profile(&template_dir, &profile_dir, Some(&ico_path)) {
         Ok(fr) => fr,
         Err(e) => {
-            if let Some(mut vc) = vault_child {
-                let _ = vc.kill();
-            }
             fatal_exit(Some(&logger), &e);
         }
     };
 
-    // 2.5 Запускаем ОРИГИНАЛЬНЫЙ подписанный `firefox.exe` (встроенный `runtime/firefox.exe` или системный):
-    //     НЕ патчим PE-ресурсы exe, чтобы сохранялась цифровая подпись Mozilla Authenticode + `firefox.exe.sig`
-    //     для 100% работы Widevine DRM (защищённое аудио и видео)!
-    //     Имя «LittleChrome» в Windows/Диспетчере задач и на панели задач обеспечивается синхронной очисткой
-    //     устаревших Firefox*.lnk на наш runtime, ярлыком Меню «Пуск» с AppUserModelID `LittleChrome.Browser`,
-    //     MuiCache + `win_brand.rs` + `main-window.ico` ДО запуска `firefox.exe`!
-    win_brand::init_com_for_thread();
-    win_brand::remove_stale_runtime_firefox_shortcuts(&project_root);
-    win_brand::ensure_start_menu_shortcut(&current_exe, &project_root, &ico_path);
-    win_brand::sync_all_muicache_names(&project_root, &current_exe, Some(&firefox_bin));
+    // 1.5 Если сразу открываем веб-интерфейс хранилища, поднимаем vault-server заранее и ждём порт;
+    //     при обычном запуске (`!opens_vault_tab`) сначала мгновенно стартуем `firefox.exe`,
+    //     а `vault-server.exe` поднимаем сразу после, убирая его из критического пути до HWND!
+    let opens_vault_tab = opts.urls.is_empty() && (first_run || opts.open_vault);
+    let mut vault_child: Option<Child> = None;
+    if opens_vault_tab && !opts.no_server {
+        match spawn_vault_server(
+            &project_root,
+            &data_dir,
+            &opts.server_bind,
+            opts.perf_log.as_deref(),
+            cpu_cap_job.name(),
+            child_cpu_cap_job.name(),
+            &logger,
+        ) {
+            Ok(child) => {
+                if let Some(ref vc) = child {
+                    let _ = browser_job.attach_vault(vc, !opts.keep_server);
+                }
+                vault_child = child;
+            }
+            Err(e) => logger.log(&format!("[предупреждение] {e}")),
+        }
+        if vault_child.is_some() && !wait_for_port(&opts.server_bind, Duration::from_secs(8)) {
+            logger.log(&format!(
+                "[предупреждение] vault-server не начал отвечать на {} в течение 8 секунд",
+                opts.server_bind
+            ));
+        }
+    }
+
+    // 2. Запускаем ОРИГИНАЛЬНЫЙ подписанный `firefox.exe` (встроенный `runtime/firefox.exe` или системный)
     let bundled_runtime_dir = project_root.join("runtime");
     let is_bundled_runtime = firefox_bin
         .parent()
@@ -1424,25 +2145,17 @@ fn main() {
     }
     let launch_bin = firefox_bin.clone();
 
-    // Дожидаемся готовности vault-server ТОЛЬКО если сразу открываем веб-интерфейс хранилища;
-    // в обычном запуске Firefox стартует мгновенно параллельно с инициализацией vault-server!
-    let opens_vault_tab = opts.urls.is_empty() && (first_run || opts.open_vault);
-    if opens_vault_tab
-        && vault_child.is_some()
-        && !wait_for_port(&opts.server_bind, Duration::from_secs(8))
-    {
-        logger.log(&format!(
-            "[предупреждение] vault-server не начал отвечать на {} в течение 8 секунд",
-            opts.server_bind
-        ));
-    }
-
     // 3. Запуск Gecko с профилем LittleChrome и локальным RDP-портом
     let rdp_port = match opts.rdp_port {
         Some(p) => p,
         None => match pick_free_port() {
             Ok(p) => p,
-            Err(e) => fatal_exit(Some(&logger), &e),
+            Err(e) => {
+                if let Some(mut vc) = vault_child {
+                    let _ = vc.kill();
+                }
+                fatal_exit(Some(&logger), &e);
+            }
         },
     };
 
@@ -1454,12 +2167,10 @@ fn main() {
         .arg("--allow-downgrade")
         .arg("--start-debugger-server")
         .arg(rdp_port.to_string())
-        .env("MOZ_ALLOW_DOWNGRADE", "1")
-        .env("MOZ_CRASHREPORTER_DISABLE", "1")
-        .env("MOZ_DISABLE_CONTENT_SANDBOX_TELEMETRY", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    apply_firefox_child_env(&mut cmd);
 
     if !opts.urls.is_empty() {
         for url in &opts.urls {
@@ -1484,30 +2195,60 @@ fn main() {
         }
     };
 
-    // Привязываем дерево процессов Firefox к именованному `cpu_cap_job` (вложенный Job Object —
-    // 100% дочерних процессов наследуют с t=0 мс!), а затем к `browser_job` для lifecycle-учёта.
+    // Привязываем дерево процессов Firefox СНАЧАЛА к `browser_job` (без SILENT_BREAKAWAY_OK —
+    // отслеживает жизненный цикл всех дочерних процессов), а ЗАТЕМ к именованному `cpu_cap_job`
+    // (двухэтапный SILENT_BREAKAWAY_OK: сначала захватывает реальный Gecko Parent от stub, затем
+    // мгновенно включает SILENT_BREAKAWAY_OK, чтобы аудио-процессы `rdd`/`gmp`/аудио `utility` не душились!).
+    let job_attached = browser_job.attach_child(&ff_child);
     if cpu_cap_job.attach_child(&ff_child) {
         logger.log(&format!(
-            "[littlechrome] cpu_cap_job attached ({}), initial_rate={}",
+            "[littlechrome] cpu_cap_job attached ({}), initial_rate={}, child_job={}",
             cpu_cap_job.name().unwrap_or(""),
-            cpu_cap_job.initial_rate()
+            cpu_cap_job.initial_rate(),
+            child_cpu_cap_job.name().unwrap_or("none")
         ));
     } else if cpu_cap_job.name().is_some() {
         logger.log("[предупреждение] Не удалось привязать firefox.exe к cpu_cap_job");
     }
-    let job_attached = browser_job.attach_child(&ff_child);
+    let parent_cap_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let parent_cap_watcher = spawn_startup_cpu_cap_watcher(
+        &browser_job,
+        &cpu_cap_job,
+        &child_cpu_cap_job,
+        ff_child.id(),
+        std::sync::Arc::clone(&parent_cap_stop),
+        logger.clone(),
+    );
     let close_rdp_after_init = opts.rdp_port.is_none() && job_attached;
+
+    // 3.5 При обычном запуске (`!opens_vault_tab`) запускаем `vault-server.exe` параллельно,
+    //     уже после того как `firefox.exe` стартовал и создаёт своё окно!
+    if !opens_vault_tab && !opts.no_server {
+        match spawn_vault_server(
+            &project_root,
+            &data_dir,
+            &opts.server_bind,
+            opts.perf_log.as_deref(),
+            cpu_cap_job.name(),
+            child_cpu_cap_job.name(),
+            &logger,
+        ) {
+            Ok(child) => {
+                if let Some(ref vc) = child {
+                    let _ = browser_job.attach_vault(vc, !opts.keep_server);
+                }
+                vault_child = child;
+            }
+            Err(e) => logger.log(&format!("[предупреждение] {e}")),
+        }
+    }
 
     // 4. Подключение расширения и parent-process runtime (ребрендинг + ОЗУ вкладок + Memory Saver)
     let extension_dir = project_root.join("extension");
     let bootstrap_path = project_root.join("firefox-profile/littlechrome-bootstrap.js");
-    let bootstrap_js = std::fs::read_to_string(&bootstrap_path).ok().map(|src| {
-        if close_rdp_after_init {
-            format!("globalThis.__lcCloseRdpAfterInit = true;\n{src}")
-        } else {
-            src
-        }
-    });
+    let bootstrap_js = std::fs::read_to_string(&bootstrap_path)
+        .ok()
+        .map(|src| prepare_bootstrap_js(&src, &opts.server_bind, close_rdp_after_init));
     let ext_dir_init = extension_dir.clone();
     let bootstrap_js_init = bootstrap_js.clone();
     let ext_logger = logger.clone();
@@ -1549,11 +2290,17 @@ fn main() {
     let brand_root = project_root.clone();
     let brand_firefox_bin = firefox_bin.clone();
     let exe_path = current_exe.clone();
+    let brand_no_os = no_os_branding;
     let brand_thread = std::thread::spawn(move || {
         win_brand::init_com_for_thread();
-        // Обновляем ярлык Меню «Пуск» с PKEY_AppUserModel_ID = "LittleChrome.Browser",
-        // чтобы панель задач Windows всегда отображала «LittleChrome»!
-        win_brand::ensure_start_menu_shortcut(&exe_path, &brand_root, &brand_ico_path);
+        // Очищаем устаревшие ярлыки Firefox, обновляем ярлык Меню «Пуск» с
+        // PKEY_AppUserModel_ID = "LittleChrome.Browser" и синхронизируем MuiCache параллельно со стартом firefox.exe
+        // (пропускаем при `--no-os-branding` / `LITTLECHROME_NO_OS_BRANDING=1` для изолированного QA!).
+        if !brand_no_os {
+            win_brand::remove_stale_runtime_firefox_shortcuts(&brand_root);
+            win_brand::ensure_start_menu_shortcut(&exe_path, &brand_root, &brand_ico_path);
+            win_brand::sync_all_muicache_names(&brand_root, &exe_path, Some(&brand_firefox_bin));
+        }
         let mut icons = win_brand::WindowIconHandles::load(&brand_ico_path);
         let mut last_ico_mtime = std::fs::metadata(&brand_ico_path)
             .ok()
@@ -1605,11 +2352,13 @@ fn main() {
             let visible_seen = seen.values().any(|&(_, vis)| vis);
             if visible_seen && !muicache_refreshed_1 {
                 muicache_refreshed_1 = true;
-                win_brand::sync_all_muicache_names(
-                    &brand_root,
-                    &exe_path,
-                    Some(&brand_firefox_bin),
-                );
+                if !brand_no_os {
+                    win_brand::sync_all_muicache_names(
+                        &brand_root,
+                        &exe_path,
+                        Some(&brand_firefox_bin),
+                    );
+                }
             }
             let all_branded = visible_seen
                 && win_brand::all_windows_branded(&seen)
@@ -1639,9 +2388,14 @@ fn main() {
     // отслеживаем активные процессы через Win32 Job Object и при перезапуске движка после установки
     // обновления автоматически переподключаем bootstrap + расширение LittleChrome!
     let _ = ff_child.wait();
+    parent_cap_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(h) = parent_cap_watcher {
+        let _ = h.join();
+    }
     let _ = ext_thread.join();
 
     let rdp_addr = format!("127.0.0.1:{rdp_port}");
+    let post_wait_started = Instant::now();
     if close_rdp_after_init && browser_job.is_attached() {
         let mut last_reinject_at: Option<Instant> = None;
         while browser_job.active_processes() > 0 {
@@ -1656,7 +2410,9 @@ fn main() {
                     ensure_bundled_default_prefs(&bundled_runtime_dir);
                 }
                 let _ = firefox::sync_profile(&template_dir, &profile_dir, Some(&ico_path));
-                win_brand::sync_all_muicache_names(&project_root, &current_exe, Some(&firefox_bin));
+                if !no_os_branding {
+                    win_brand::sync_all_muicache_names(&project_root, &current_exe, Some(&firefox_bin));
+                }
                 {
                     let (lock, cvar) = &*brand_signal;
                     if let Ok(mut st) = lock.lock() {
@@ -1696,11 +2452,21 @@ fn main() {
                 std::thread::sleep(Duration::from_millis(1500));
                 continue;
             }
-            std::thread::sleep(Duration::from_millis(80));
+            let sleep_ms = if post_wait_started.elapsed() < Duration::from_secs(5) {
+                100
+            } else {
+                500
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
         }
     } else {
         while is_port_open(&rdp_addr) || browser_job.active_processes() > 0 {
-            std::thread::sleep(Duration::from_millis(50));
+            let sleep_ms = if post_wait_started.elapsed() < Duration::from_secs(5) {
+                100
+            } else {
+                500
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
         }
     }
 
@@ -1751,18 +2517,39 @@ mod tests {
 
     #[test]
     fn test_cpu_cap_job_startup_rate_and_creation() {
-        assert_eq!(compute_initial_startup_cpu_rate(12), 10_000);
-        assert_eq!(compute_initial_startup_cpu_rate(16), 10_000);
-        assert_eq!(compute_initial_startup_cpu_rate(8), 10_000);
-        assert_eq!(compute_initial_startup_cpu_rate(4), 10_000);
-        assert_eq!(compute_initial_startup_cpu_rate(24), 10_000);
+        for cpus in [0u32, 4, 8, 12, 16, 24] {
+            let rate = compute_initial_startup_cpu_rate(cpus);
+            assert_eq!(
+                rate, 10_000,
+                "initial startup CPU rate must be 10_000 (uncapped startup), got {rate}"
+            );
+        }
         #[cfg(target_os = "windows")]
         {
             assert_eq!(
                 std::mem::size_of::<JobObjectCpuRateControlInformation>(),
                 8
             );
+            let (mm_flags, mm_packed) = build_cpu_rate_min_max_params(650);
+            assert_eq!(
+                mm_flags,
+                win_job::JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
+                    | win_job::JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE
+            );
+            assert_eq!(mm_packed & 0xFFFF, 60); // min_rate = (650 / 4).clamp(30, 60) = 60
+            assert_eq!(mm_packed >> 16, 650); // max_rate = 650
+
             let cpu_job = WinCpuCapJob::new(None);
+            let cpus = std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(4)
+                .max(1);
+            let expected_init = if is_strict_1pct_cpu_env() {
+                85
+            } else {
+                compute_initial_startup_cpu_rate(cpus)
+            };
+            assert_eq!(cpu_job.initial_rate(), expected_init);
             assert!(
                 cpu_job.name().is_some(),
                 "Named Local\\LittleChromeCpuCap_<pid> job must initialize cleanly on Windows"
@@ -1771,7 +2558,216 @@ mod tests {
                 .name()
                 .unwrap()
                 .starts_with("Local\\LittleChromeCpuCap_"));
+
+            let mut rate_info = JobObjectCpuRateControlInformation {
+                control_flags: 0,
+                cpu_rate: 0,
+            };
+            let mut rate_ret_len = 0u32;
+            let ok_rate = unsafe {
+                win_job::QueryInformationJobObject(
+                    cpu_job.handle,
+                    win_job::JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION,
+                    (&mut rate_info as *mut JobObjectCpuRateControlInformation)
+                        as *mut std::ffi::c_void,
+                    std::mem::size_of::<JobObjectCpuRateControlInformation>() as u32,
+                    &mut rate_ret_len,
+                ) != 0
+            };
+            assert!(ok_rate);
+            assert_ne!(
+                rate_info.control_flags & win_job::JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+                0
+            );
+            let uses_min_max = (rate_info.control_flags
+                & win_job::JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE)
+                != 0;
+            if uses_min_max {
+                let expected_min = (expected_init / 4).clamp(30, 60);
+                assert_eq!(rate_info.cpu_rate & 0xFFFF, expected_min);
+                assert_eq!(rate_info.cpu_rate >> 16, expected_init.max(expected_min));
+            } else {
+                assert_ne!(
+                    rate_info.control_flags & win_job::JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+                    0
+                );
+                assert_eq!(rate_info.cpu_rate, expected_init);
+            }
+
+            // WinCpuCapJob MUST set JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK (never on BrowserJob::handle!)
+            let mut ext_info = JobObjectExtendedLimitInformation::default();
+            let mut ret_len = 0u32;
+            let ok = unsafe {
+                win_job::QueryInformationJobObject(
+                    cpu_job.handle,
+                    win_job::JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&mut ext_info as *mut JobObjectExtendedLimitInformation)
+                        as *mut std::ffi::c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                    &mut ret_len,
+                ) != 0
+            };
+            assert!(ok);
+            assert_ne!(
+                ext_info.basic_limit_information.limit_flags
+                    & win_job::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+                0,
+                "WinCpuCapJob must set JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK"
+            );
+            assert_eq!(
+                ext_info.basic_limit_information.limit_flags
+                    & win_job::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                0,
+                "WinCpuCapJob must NEVER set KILL_ON_JOB_CLOSE"
+            );
         }
+    }
+
+    #[test]
+    fn test_qa_isolation_cli_flags_data_dir_no_detach_and_no_os_branding() {
+        let root = Path::new(r"C:\FakeRepo");
+        let opts = parse_cli_from(
+            [
+                "--data-dir",
+                r"C:\Temp\lc_qa_1\data",
+                "--profile",
+                r"C:\Temp\lc_qa_1\profile",
+                "--no-detach",
+                "--no-os-branding",
+                "https://example.com",
+            ],
+            "127.0.0.1:8765".to_string(),
+            None,
+        );
+        assert_eq!(opts.data_dir.as_deref(), Some(r"C:\Temp\lc_qa_1\data"));
+        assert_eq!(opts.profile_dir.as_deref(), Some(r"C:\Temp\lc_qa_1\profile"));
+        assert!(opts.no_detach);
+        assert!(!opts.detached);
+        assert!(opts.no_os_branding);
+        assert!(should_skip_explorer_detach(&opts));
+        assert!(is_no_os_branding_enabled(opts.no_os_branding, None));
+        assert_eq!(
+            resolve_user_data_dir_with_override(
+                root,
+                opts.data_dir.as_deref(),
+                Some(r"C:\Temp\env_data"),
+            ),
+            PathBuf::from(r"C:\Temp\lc_qa_1\data")
+        );
+
+        // --lc-detached also skips Explorer detach; LITTLECHROME_DATA_DIR & LITTLECHROME_NO_OS_BRANDING=1 act as fallbacks
+        let opts_env = parse_cli_from(
+            ["--lc-detached"],
+            "127.0.0.1:18765".to_string(),
+            None,
+        );
+        assert!(opts_env.detached);
+        assert!(!opts_env.no_detach);
+        assert!(!opts_env.no_os_branding);
+        assert!(should_skip_explorer_detach(&opts_env));
+        assert!(is_no_os_branding_enabled(opts_env.no_os_branding, Some("1")));
+        assert!(is_no_os_branding_enabled(false, Some("true")));
+        assert!(!is_no_os_branding_enabled(false, Some("0")));
+        assert!(!is_no_os_branding_enabled(false, None));
+        assert_eq!(
+            resolve_user_data_dir_with_override(
+                root,
+                opts_env.data_dir.as_deref(),
+                Some(r"C:\Temp\env_data"),
+            ),
+            PathBuf::from(r"C:\Temp\env_data")
+        );
+
+        // Default without overrides falls back to <root>/data (when .installed absent)
+        let default_opts = parse_cli_from(
+            Vec::<String>::new(),
+            "127.0.0.1:8765".to_string(),
+            None,
+        );
+        assert!(!should_skip_explorer_detach(&default_opts));
+        assert_eq!(
+            resolve_user_data_dir_with_override(root, None, None),
+            root.join("data")
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_browser_job_tracks_grandchildren_while_cpu_cap_job_silent_breaks_away() {
+        let mut browser_job = BrowserJob::new();
+        let cpu_cap_job = WinCpuCapJob::new(None);
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+        // Parent cmd.exe spawns child sort.exe (which blocks reading piped stdin).
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "sort.exe"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut parent = spawn_with_optional_breakaway(&mut cmd, DETACHED_PROCESS).unwrap();
+
+        // Attach BrowserJob FIRST (no SILENT_BREAKAWAY_OK), then WinCpuCapJob SECOND (with SILENT_BREAKAWAY_OK)
+        assert!(browser_job.attach_child(&parent));
+        assert!(cpu_cap_job.attach_child(&parent));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while browser_job.active_processes() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        assert!(
+            browser_job.active_processes() >= 2,
+            "BrowserJob (without SILENT_BREAKAWAY_OK) must track parent + child processes, got {}",
+            browser_job.active_processes()
+        );
+        assert_eq!(
+            cpu_cap_job.active_processes(),
+            1,
+            "WinCpuCapJob (with SILENT_BREAKAWAY_OK attached after BrowserJob) must hold ONLY parent, letting children break away"
+        );
+
+        drop(parent.stdin.take());
+        let _ = parent.kill();
+        let _ = parent.wait();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_parent_cpu_cap_watcher_helpers_attach_and_filter_contentproc() {
+        use std::process::Stdio;
+        let parent_cmd: Vec<u16> = r#""C:\runtime\firefox.exe" -profile data -no-remote"#
+            .encode_utf16()
+            .collect();
+        let child_cmd: Vec<u16> = r#""C:\runtime\firefox.exe" -contentproc --channel=1 -parentBuildID 1 rdd"#
+            .encode_utf16()
+            .collect();
+        assert!(!contains_utf16_ascii_ci(&parent_cmd, b"-contentproc"));
+        assert!(contains_utf16_ascii_ci(&child_cmd, b"-contentproc"));
+
+        let mut browser_job = BrowserJob::new();
+        let cpu_cap_job = WinCpuCapJob::new(None);
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "more"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy cmd");
+        let pid = child.id();
+
+        assert!(browser_job.attach_child(&child));
+        let pids = query_job_pids(browser_job.handle);
+        assert!(pids.contains(&pid));
+        assert!(is_firefox_parent_cmdline(pid));
+        assert_eq!(cpu_cap_job.active_processes(), 0);
+        assert!(assign_pid_to_job_handle(cpu_cap_job.handle, pid));
+        // Second call hits IsProcessInJob fast-path cleanly
+        assert!(assign_pid_to_job_handle(cpu_cap_job.handle, pid));
+        assert_eq!(cpu_cap_job.active_processes(), 1);
+
+        drop(child.stdin.take());
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]
@@ -1837,6 +2833,46 @@ mod tests {
         assert!(cfg_text.contains("defaultPref(\"signon.autofillForms\", false);"));
         assert!(cfg_text.contains("defaultPref(\"signon.generation.enabled\", false);"));
         assert!(cfg_text.contains("defaultPref(\"signon.management.page.breach-alerts.enabled\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"datareporting.healthreport.uploadEnabled\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"datareporting.usage.uploadEnabled\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"datareporting.policy.dataSubmissionEnabled\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"datareporting.policy.dataSubmissionPolicyBypassNotification\", true);"));
+        assert!(cfg_text.contains("lockPref(\"telemetry.fog.init_on_shutdown\", false);"));
+        assert!(!cfg_text.contains("defaultPref(\"telemetry.fog.init_on_shutdown\""));
+        assert!(cfg_text.contains("defaultPref(\"toolkit.telemetry.enabled\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"toolkit.telemetry.unified\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"toolkit.telemetry.shutdownPingSender.enabled\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"app.normandy.enabled\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"app.shield.optoutstudies.enabled\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"nimbus.rollouts.enabled\", false);"));
+        assert!(cfg_text.contains("lockPref(\"app.update.auto\", false);"));
+        assert!(cfg_text.contains("lockPref(\"app.update.url\", \"\");"));
+        assert!(cfg_text.contains("defaultPref(\"app.update.url.manual\", \"\");"));
+        assert!(cfg_text.contains("defaultPref(\"app.update.url.details\", \"\");"));
+        assert!(cfg_text.contains("defaultPref(\"app.update.background.enabled\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"app.update.background.scheduling.enabled\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"app.update.background.messaging.targeting.snapshot.intervalSec\", 2147483);"));
+        assert!(!cfg_text.contains("intervalSec\", 0)"));
+        assert!(cfg_text.contains("defaultPref(\"browser.newtabpage.ping.enabled\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"browser.newtabpage.activity-stream.newtabWallpapers.enabled\", false);"));
+        assert!(cfg_text.contains("defaultPref(\"browser.newtabpage.activity-stream.newtabWallpapers.customWallpaper.enabled\", false);"));
+
+        let mut probe_cmd = Command::new("firefox.exe");
+        apply_firefox_child_env(&mut probe_cmd);
+        let envs: std::collections::HashMap<String, String> = probe_cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(envs.get("MOZ_ALLOW_DOWNGRADE").map(String::as_str), Some("1"));
+        assert_eq!(envs.get("MOZ_CRASHREPORTER_DISABLE").map(String::as_str), Some("1"));
+        assert_eq!(envs.get("MOZ_CRASHREPORTER_NO_REPORT").map(String::as_str), Some("1"));
+        assert_eq!(envs.get("MOZ_DISABLE_CONTENT_SANDBOX_TELEMETRY").map(String::as_str), Some("1"));
+        assert_eq!(envs.get("MOZ_REMOTE_SETTINGS_DISABLED").map(String::as_str), Some("1"));
 
         // Idempotent second call leaves exact bytes intact
         ensure_bundled_default_prefs(&tmp);
@@ -1858,7 +2894,7 @@ mod tests {
 
     #[test]
     fn test_normalize_cli_target_to_url() {
-        assert_eq!(APP_VERSION, "1.1.9");
+        assert_eq!(APP_VERSION, "2.0.0");
         assert_eq!(
             normalize_cli_target_to_url("https://example.com/a?b=1#top"),
             "https://example.com/a?b=1#top"
@@ -2077,5 +3113,169 @@ mod tests {
         );
         let _ = mock_vault_2.kill();
         let _ = mock_vault_2.wait();
+    }
+
+    #[test]
+    fn test_prepare_bootstrap_js_injects_server_origin_and_rdp_flag() {
+        let custom = prepare_bootstrap_js("console.log(1);", "127.0.0.1:18765", true);
+        assert!(custom.starts_with(
+            "globalThis.__lcServerOrigin = \"http://127.0.0.1:18765\";\nglobalThis.__lcCloseRdpAfterInit = true;\nconsole.log(1);"
+        ));
+
+        let no_rdp = prepare_bootstrap_js("console.log(2);", "127.0.0.1:9000/", false);
+        assert_eq!(
+            no_rdp,
+            "globalThis.__lcServerOrigin = \"http://127.0.0.1:9000\";\nconsole.log(2);"
+        );
+
+        let fallback = prepare_bootstrap_js("x();", "   ", false);
+        assert_eq!(
+            fallback,
+            "globalThis.__lcServerOrigin = \"http://127.0.0.1:8765\";\nx();"
+        );
+
+        // Special characters in bind string must be JSON/JS-escaped cleanly
+        let escaped = prepare_bootstrap_js("x();", "127.0.0.1:8765\";alert(1)//", false);
+        assert!(escaped.contains("\\\""));
+        assert!(!escaped.contains("8765\";alert"));
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_two_stage_parent_capture_and_child_cap_job() {
+        let parent_cap = WinCpuCapJob::new_for_parent_capture(None);
+        let child_cap = WinCpuCapJob::new_child_cap(None);
+        assert!(parent_cap.name().unwrap().starts_with("Local\\LittleChromeCpuCap_"));
+        assert!(child_cap
+            .name()
+            .unwrap()
+            .starts_with("Local\\LittleChromeChildCpuCap_"));
+        let expected_parent = if is_strict_1pct_cpu_env() { 30 } else { 10_000 };
+        let expected_child = if is_strict_1pct_cpu_env() { 30 } else { 10_000 };
+        assert_eq!(parent_cap.initial_rate(), expected_parent);
+        assert_eq!(child_cap.initial_rate(), expected_child);
+
+        let mut rate_info = JobObjectCpuRateControlInformation {
+            control_flags: 0,
+            cpu_rate: 0,
+        };
+        let mut rate_ret = 0u32;
+        assert_ne!(
+            unsafe {
+                win_job::QueryInformationJobObject(
+                    parent_cap.handle,
+                    win_job::JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION,
+                    (&mut rate_info as *mut JobObjectCpuRateControlInformation)
+                        as *mut std::ffi::c_void,
+                    std::mem::size_of::<JobObjectCpuRateControlInformation>() as u32,
+                    &mut rate_ret,
+                )
+            },
+            0
+        );
+        if (rate_info.control_flags & win_job::JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE) != 0 {
+            let expected_min = (expected_parent / 4).clamp(30, 60);
+            assert_eq!(rate_info.cpu_rate & 0xFFFF, expected_min);
+            assert_eq!(rate_info.cpu_rate >> 16, expected_parent.max(expected_min));
+        }
+
+        let mut child_rate_info = JobObjectCpuRateControlInformation {
+            control_flags: 0,
+            cpu_rate: 0,
+        };
+        let mut child_rate_ret = 0u32;
+        assert_ne!(
+            unsafe {
+                win_job::QueryInformationJobObject(
+                    child_cap.handle,
+                    win_job::JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION,
+                    (&mut child_rate_info as *mut JobObjectCpuRateControlInformation)
+                        as *mut std::ffi::c_void,
+                    std::mem::size_of::<JobObjectCpuRateControlInformation>() as u32,
+                    &mut child_rate_ret,
+                )
+            },
+            0
+        );
+        if (child_rate_info.control_flags & win_job::JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE) != 0 {
+            let expected_min = (expected_child / 4).clamp(30, 60);
+            assert_eq!(child_rate_info.cpu_rate & 0xFFFF, expected_min);
+            assert_eq!(
+                child_rate_info.cpu_rate >> 16,
+                expected_child.max(expected_min)
+            );
+        } else {
+            assert_ne!(
+                child_rate_info.control_flags & win_job::JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+                0
+            );
+            assert_eq!(child_rate_info.cpu_rate, expected_child);
+        }
+
+        // Stage 1: parent_cap starts with limit_flags = 0 (inherits into real Gecko Parent from stub)
+        let mut ext = JobObjectExtendedLimitInformation::default();
+        let mut ret = 0u32;
+        assert_ne!(
+            unsafe {
+                win_job::QueryInformationJobObject(
+                    parent_cap.handle,
+                    win_job::JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&mut ext as *mut JobObjectExtendedLimitInformation) as *mut std::ffi::c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                    &mut ret,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            ext.basic_limit_information.limit_flags & win_job::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+            0
+        );
+        // Stage 2: flipping SILENT_BREAKAWAY_OK succeeds without KILL_ON_JOB_CLOSE
+        assert!(parent_cap.enable_silent_breakaway());
+        assert_ne!(
+            unsafe {
+                win_job::QueryInformationJobObject(
+                    parent_cap.handle,
+                    win_job::JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&mut ext as *mut JobObjectExtendedLimitInformation) as *mut std::ffi::c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                    &mut ret,
+                )
+            },
+            0
+        );
+        assert_ne!(
+            ext.basic_limit_information.limit_flags & win_job::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+            0
+        );
+        assert_eq!(
+            ext.basic_limit_information.limit_flags & win_job::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            0
+        );
+
+        // Startup child command-line filter must allow gpu/tab/extension and reject rdd/gmplugin/socket/utility
+        let to_u16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert!(is_eligible_startup_child_cmdline(&to_u16(
+            "firefox.exe -contentproc --channel=1 gpu"
+        )));
+        assert!(is_eligible_startup_child_cmdline(&to_u16(
+            "firefox.exe -contentproc --channel=2 tab"
+        )));
+        assert!(!is_eligible_startup_child_cmdline(&to_u16(
+            "firefox.exe -contentproc --channel=3 rdd"
+        )));
+        assert!(!is_eligible_startup_child_cmdline(&to_u16(
+            "firefox.exe -contentproc --channel=4 gmplugin"
+        )));
+        assert!(!is_eligible_startup_child_cmdline(&to_u16(
+            "firefox.exe -contentproc --channel=5 socket"
+        )));
+        assert!(!is_eligible_startup_child_cmdline(&to_u16(
+            "firefox.exe -contentproc --channel=6 utility"
+        )));
+        assert!(!is_eligible_startup_child_cmdline(&to_u16(
+            "firefox.exe -profile C:\\tmp"
+        )));
     }
 }

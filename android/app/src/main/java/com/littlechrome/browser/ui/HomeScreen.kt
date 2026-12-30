@@ -1,6 +1,5 @@
 package com.littlechrome.browser.ui
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -37,17 +36,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.littlechrome.browser.R
+import com.littlechrome.browser.engine.AppIconManager
 import com.littlechrome.browser.engine.BrowserSettingsState
 import com.littlechrome.browser.engine.UpdatePhase
 import com.littlechrome.browser.engine.UpdateUiState
@@ -66,6 +63,8 @@ fun HomeScreen(
     onLensClick: () -> Unit = {},
     updateState: UpdateUiState = UpdateUiState(),
     onClickUpdate: () -> Unit = {},
+    appIconId: String = AppIconManager.ICON_DEFAULT,
+    customIconUpdatedAt: Long = 0L,
     modifier: Modifier = Modifier,
 ) {
     var query by remember { mutableStateOf("") }
@@ -96,11 +95,11 @@ fun HomeScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
-            Image(
-                painter = painterResource(id = R.drawable.ic_littlechrome_logo),
-                contentDescription = "LittleChrome",
-                modifier = Modifier.size(84.dp),
-                colorFilter = ColorFilter.tint(colors.onBackground),
+            ActiveBrowserIcon(
+                appIconId = appIconId,
+                customIconUpdatedAt = customIconUpdatedAt,
+                size = 84.dp,
+                useMinimalHomeDefault = true,
             )
 
             Spacer(modifier = Modifier.height(14.dp))

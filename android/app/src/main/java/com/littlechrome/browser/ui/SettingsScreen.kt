@@ -1,5 +1,15 @@
 package com.littlechrome.browser.ui
 
+import android.app.role.RoleManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -41,8 +51,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,11 +64,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.littlechrome.browser.BuildConfig
+import com.littlechrome.browser.engine.AppIconManager
 import com.littlechrome.browser.engine.BrowserSettingsState
 import com.littlechrome.browser.engine.MemorySnapshot
 import com.littlechrome.browser.engine.TorEngine
@@ -79,12 +96,37 @@ fun SettingsScreen(
     onCleanMemoryNow: () -> Unit,
     onClearAllData: (wipeLocalVault: Boolean) -> Unit,
     onOpenVault: () -> Unit = {},
+    onSelectAppIconPreset: (String) -> Unit = {},
+    onPickCustomIcon: () -> Unit = {},
+    onPinCustomIconShortcut: () -> Unit = {},
+    onResetAppIcon: () -> Unit = {},
     onBack: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var showClearDialog by remember { mutableStateOf(false) }
     var wipeVaultChecked by remember { mutableStateOf(false) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var defaultBrowserRefreshTick by remember { mutableIntStateOf(0) }
+    val isDefaultBrowser = remember(defaultBrowserRefreshTick) {
+        DefaultBrowserHelper.isDefaultBrowser(context)
+    }
+    val defaultBrowserLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) {
+        defaultBrowserRefreshTick++
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                defaultBrowserRefreshTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(settings.autoCleanEnabled, autoCleanNextAtMs) {
         if (!settings.autoCleanEnabled) return@LaunchedEffect
@@ -446,13 +488,19 @@ fun SettingsScreen(
                 }
             }
 
-            // 2. DNS-over-HTTPS (Cloudflare / Google / OpenDNS / Custom / System)
+            // 2. In-App DNS-over-HTTPS (Cloudflare / Google / OpenDNS / Custom / System)
             SettingsCard(title = "DNS-сервер (DNS-over-HTTPS)") {
                 val activeDns = BrowserSettingsState.resolveDns(settings.dnsProvider, settings.customDohUri)
                 Text(
                     text = "Активный сервер: ${activeDns.label} (${activeDns.subtitle})",
                     color = colors.onSurfaceVariant,
                     fontSize = 12.sp,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Шифрование DNS работает внутри LittleChrome без изменения системных настроек устройства.",
+                    color = colors.onSurfaceVariant,
+                    fontSize = 11.sp,
                 )
                 Spacer(Modifier.height(8.dp))
                 Row(
@@ -492,17 +540,83 @@ fun SettingsScreen(
                         Button(
                             onClick = {
                                 val clean = dohInput.trim()
-                                if (clean.startsWith("https://")) {
+                                if (clean.startsWith("https://", ignoreCase = true)) {
                                     onUpdateSettings {
                                         it.copy(
                                             dnsProvider = BrowserSettingsState.DNS_CUSTOM,
                                             customDohUri = clean,
                                         )
                                     }
+                                    Toast.makeText(context, "DoH-сервер применён", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "Введите URL вида https://...", Toast.LENGTH_SHORT).show()
                                 }
                             },
                             shape = RoundedCornerShape(14.dp),
                         ) { Text("ОК") }
+                    }
+                }
+            }
+
+            // 2.5 Default Browser Role & External Links / Custom Tabs
+            SettingsCard(
+                title = "Браузер по умолчанию",
+                icon = LittleChromeIcons.Public,
+            ) {
+                Text(
+                    text = if (isDefaultBrowser) {
+                        "LittleChrome выбран браузером по умолчанию"
+                    } else {
+                        "LittleChrome не выбран браузером по умолчанию"
+                    },
+                    color = if (isDefaultBrowser) colors.secondary else colors.onSurface,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Внешние ссылки из Telegram и других приложений (включая встроенные окна Custom Tabs) будут открываться в LittleChrome.",
+                    color = colors.onSurfaceVariant,
+                    fontSize = 12.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                if (isDefaultBrowser) {
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                defaultBrowserLauncher.launch(
+                                    Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)
+                                )
+                            }.onFailure {
+                                Toast.makeText(context, "Не удалось открыть настройки приложений", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Настройки приложений по умолчанию")
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            val reqIntent = DefaultBrowserHelper.createDefaultBrowserRequestIntent(context)
+                            val launched = runCatching {
+                                defaultBrowserLauncher.launch(reqIntent)
+                            }.isSuccess
+                            if (!launched) {
+                                runCatching {
+                                    defaultBrowserLauncher.launch(
+                                        Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)
+                                    )
+                                }.onFailure {
+                                    Toast.makeText(context, "Не удалось открыть выбор браузера", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Сделать браузером по умолчанию")
                     }
                 }
             }
@@ -674,7 +788,7 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = bridgesDraft,
                         onValueChange = { bridgesDraft = it },
-                        label = { Text("Строки мостов obfs4 / snowflake", fontSize = 12.sp) },
+                        label = { Text("Строки мостов obfs4 / snowflake / webtunnel / meek_lite", fontSize = 12.sp) },
                         placeholder = { Text("obfs4 IP:PORT FINGERPRINT cert=... iat-mode=0", fontSize = 12.sp) },
                         minLines = 3,
                         maxLines = 6,
@@ -685,7 +799,7 @@ fun SettingsScreen(
                         text = if (parsedCount > 0) {
                             "Распознано рабочих строк мостов: $parsedCount"
                         } else {
-                            "Вставьте одну или несколько строк obfs4 / snowflake (при сбое сработает авто-откат на встроенные мосты)"
+                            "Вставьте одну или несколько строк obfs4 / snowflake / webtunnel / meek_lite (при сбое сработает авто-откат на встроенные мосты)"
                         },
                         color = colors.onSurfaceVariant,
                         fontSize = 11.sp,
@@ -856,6 +970,150 @@ fun SettingsScreen(
                 }
             }
 
+            // 5.2 App Icon Switcher (matching Windows built-in presets + custom image)
+            SettingsCard(title = "Иконка браузера") {
+                val activeIconId = AppIconManager.sanitizeIconId(settings.appIconId)
+                val activeIconLabel = AppIconManager.labelForIconId(activeIconId)
+                val canPinCustom = remember(context) { AppIconManager.canPinShortcut(context) }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(62.dp)
+                            .clip(CircleShape)
+                            .border(1.5.dp, colors.outline.copy(alpha = 0.7f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        ActiveBrowserIcon(
+                            appIconId = activeIconId,
+                            customIconUpdatedAt = settings.customIconUpdatedAt,
+                            size = 56.dp,
+                            useMinimalHomeDefault = false,
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Текущая иконка: $activeIconLabel",
+                            color = colors.onSurface,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "Выберите готовый стиль (меняет значок на рабочем столе Android) или загрузите свою картинку PNG/JPG/WEBP.",
+                            color = colors.onSurfaceVariant,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Text("Готовые стили (как на Windows)", color = colors.onSurfaceVariant, fontSize = 12.sp)
+                Spacer(Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    for (preset in AppIconManager.PRESETS) {
+                        val selected = activeIconId == preset.id
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .width(76.dp)
+                                .clickable { onSelectAppIconPreset(preset.id) },
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(52.dp)
+                                    .clip(CircleShape)
+                                    .border(
+                                        width = if (selected) 2.5.dp else 1.dp,
+                                        color = if (selected) colors.primary else colors.outline.copy(alpha = 0.6f),
+                                        shape = CircleShape,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                PresetIconBadge(preset = preset, size = 44.dp)
+                                if (selected) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .size(18.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.primary),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Check,
+                                            contentDescription = null,
+                                            tint = colors.onPrimary,
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(5.dp))
+                            Text(
+                                text = preset.label,
+                                fontSize = 11.sp,
+                                lineHeight = 13.sp,
+                                color = if (selected) colors.primary else colors.onSurfaceVariant,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 2,
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = onPickCustomIcon,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Свой значок", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = onResetAppIcon,
+                        enabled = activeIconId != AppIconManager.ICON_DEFAULT,
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        Text("Сбросить", maxLines = 1)
+                    }
+                }
+
+                if (activeIconId == AppIconManager.ICON_CUSTOM && canPinCustom) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onPinCustomIconShortcut,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Закрепить ярлык со своим значком на рабочем столе")
+                    }
+                }
+
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Лаунчер Android обновляет значок на рабочем столе за 1–3 секунды. Для своего изображения можно также закрепить отдельный ярлык на экране.",
+                    color = colors.onSurfaceVariant,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                )
+            }
+
             // 5.5 Password Manager & CSV Import Shortcut
             SettingsCard(title = "Пароли и импорт CSV", icon = LittleChromeIcons.Key) {
                 Text(
@@ -939,7 +1197,7 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "Движок: LittleChrome Engine (Rust + WebRender)\nБез ИИ-функций и телеметрии.",
+                    text = "Движок: System WebView + Rust Core\nБез ИИ-функций и телеметрии.",
                     color = colors.onSurfaceVariant,
                     fontSize = 12.sp,
                 )
@@ -1042,5 +1300,33 @@ private fun SettingSwitchRow(
             Text(subtitle, color = colors.onSurfaceVariant, fontSize = 12.sp)
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+object DefaultBrowserHelper {
+    fun isDefaultBrowser(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val rm = context.getSystemService(RoleManager::class.java)
+            if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_BROWSER)) {
+                return rm.isRoleHeld(RoleManager.ROLE_BROWSER)
+            }
+        }
+        val probe = Intent(Intent.ACTION_VIEW, Uri.parse("http://example.com")).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+        val resolved = runCatching {
+            context.packageManager.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY)
+        }.getOrNull()
+        return resolved?.activityInfo?.packageName == context.packageName
+    }
+
+    fun createDefaultBrowserRequestIntent(context: Context): Intent {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val rm = context.getSystemService(RoleManager::class.java)
+            if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_BROWSER)) {
+                return rm.createRequestRoleIntent(RoleManager.ROLE_BROWSER)
+            }
+        }
+        return Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)
     }
 }

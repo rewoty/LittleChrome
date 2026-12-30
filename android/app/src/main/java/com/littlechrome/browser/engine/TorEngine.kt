@@ -5,6 +5,7 @@ import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
@@ -29,6 +30,7 @@ data class TorStatus(
     val phase: TorPhase = TorPhase.IDLE,
     val bootstrapPct: Int = 0,
     val port: Int = 0,
+    val httpProxyPort: Int = 0,
     val transport: String = "",
     val available: Boolean = false,
     val message: String = "",
@@ -55,7 +57,7 @@ data class TorStatus(
 class TorEngine(
     context: Context,
     private val customBridgesProvider: () -> Pair<Boolean, String> = { false to "" },
-    private val onProxyStateChanged: (enabled: Boolean, port: Int) -> Unit = { _, _ -> },
+    private val onProxyStateChanged: (enabled: Boolean, httpPort: Int) -> Boolean = { _, _ -> true },
 ) {
     private val appContext: Context = context.applicationContext
 
@@ -90,10 +92,13 @@ class TorEngine(
     @Volatile
     private var supervisorThread: Thread? = null
 
+    @Volatile
+    private var kotlinBridge: TorHttpBridge? = null
+
     private val _status = MutableStateFlow(buildIdleStatus())
     val status: StateFlow<TorStatus> = _status.asStateFlow()
 
-    fun isAvailable(): Boolean = torBinary.isFile
+    fun isAvailable(): Boolean = torBinary.isFile && lyrebirdBinary.isFile
 
     fun setCustomBridges(enabled: Boolean, raw: String) {
         customBridgesOverride = enabled to raw
@@ -135,7 +140,7 @@ class TorEngine(
                 destroyProcessAsync(stale)
             }
 
-            val hasBinary = torBinary.isFile
+            val hasBinary = isAvailable()
             _status.value = TorStatus(
                 phase = TorPhase.CONNECTING,
                 bootstrapPct = 5,
@@ -155,8 +160,8 @@ class TorEngine(
     }
 
     /**
-     * Stops the Tor daemon immediately, resets state to IDLE, and disables GeckoView SOCKS5 proxy
-     * (`network.proxy.type = 0`). Safe to call from any thread (non-blocking on Main thread).
+     * Stops the Tor daemon immediately, clears WebView ProxyOverride FIRST, stops the HTTP->SOCKS5
+     * bridge, and resets state to IDLE. Safe to call from any thread (non-blocking on Main thread).
      */
     fun stop() {
         val procToKill: Process?
@@ -168,11 +173,36 @@ class TorEngine(
             supervisorThread = null
         }
 
+        onProxyStateChanged(false, 0)
+        stopHttpBridge()
         if (procToKill != null) {
             destroyProcessAsync(procToKill)
         }
-        onProxyStateChanged(false, 0)
         _status.value = buildIdleStatus()
+    }
+
+    private fun startHttpBridge(socksPort: Int): Int {
+        stopHttpBridge()
+        val nativePort = LittleChromeNative.startTorHttpBridge(socksPort)
+        if (nativePort != null && nativePort > 0) {
+            return nativePort
+        }
+        val bridge = TorHttpBridge(socksPort = socksPort)
+        val port = bridge.start()
+        if (port > 0) {
+            kotlinBridge = bridge
+        } else {
+            bridge.stop()
+        }
+        return port
+    }
+
+    private fun stopHttpBridge() {
+        LittleChromeNative.stopTorHttpBridge()
+        kotlinBridge?.let {
+            kotlinBridge = null
+            runCatching { it.stop() }
+        }
     }
 
     /**
@@ -201,32 +231,16 @@ class TorEngine(
 
     private fun runSupervisor(gen: Long) {
         if (!torBinary.isFile) {
-            val extPort = detectExternalTorPort()
-            if (sessionGen.get() != gen) return
-            if (extPort != null) {
-                touchActivity()
-                onProxyStateChanged(true, extPort)
-                _status.value = TorStatus(
-                    phase = TorPhase.CONNECTED,
-                    bootstrapPct = 100,
-                    port = extPort,
-                    transport = TRANSPORT_EXTERNAL,
-                    available = true,
-                    message = "Подключено через локальный Tor SOCKS5 (127.0.0.1:$extPort)",
-                    isExternal = true,
-                )
-            } else {
-                onProxyStateChanged(false, 0)
-                _status.value = TorStatus(
-                    phase = TorPhase.ERROR,
-                    bootstrapPct = 0,
-                    port = 0,
-                    transport = "",
-                    available = false,
-                    message = "Встроенный Tor не найден в этой сборке и локальный SOCKS5 (9150/9050) не запущен.",
-                    isExternal = false,
-                )
-            }
+            onProxyStateChanged(false, 0)
+            _status.value = TorStatus(
+                phase = TorPhase.ERROR,
+                bootstrapPct = 0,
+                port = 0,
+                transport = "",
+                available = false,
+                message = "Встроенный Tor (libtor.so) не найден в этой сборке.",
+                isExternal = false,
+            )
             return
         }
 
@@ -256,6 +270,19 @@ class TorEngine(
             hasLyrebird = hasLyrebird,
             hasCustomBridges = customBridges.isNotEmpty(),
         )
+        if (plan.isEmpty()) {
+            onProxyStateChanged(false, 0)
+            _status.value = TorStatus(
+                phase = TorPhase.ERROR,
+                bootstrapPct = 0,
+                port = 0,
+                transport = "",
+                available = false,
+                message = "Подключение Tor без мостов запрещено.",
+                isExternal = false,
+            )
+            return
+        }
 
         var lastFailureReason: String? = null
 
@@ -289,23 +316,6 @@ class TorEngine(
 
         if (sessionGen.get() != gen) return
 
-        // Clean last-resort check for an already running external Tor proxy (e.g. Orbot)
-        val extPort = detectExternalTorPort()
-        if (extPort != null && sessionGen.get() == gen) {
-            touchActivity()
-            onProxyStateChanged(true, extPort)
-            _status.value = TorStatus(
-                phase = TorPhase.CONNECTED,
-                bootstrapPct = 100,
-                port = extPort,
-                transport = TRANSPORT_EXTERNAL,
-                available = true,
-                message = "Подключено через локальный Tor SOCKS5 (127.0.0.1:$extPort)",
-                isExternal = true,
-            )
-            return
-        }
-
         onProxyStateChanged(false, 0)
         val detail = lastFailureReason?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
         _status.value = TorStatus(
@@ -314,7 +324,7 @@ class TorEngine(
             port = 0,
             transport = "",
             available = true,
-            message = "Не удалось подключиться к сети Tor. Проверьте интернет и попробуйте снова.$detail",
+            message = "Не удалось подключиться к сети Tor через мосты. Проверьте интернет и попробуйте снова.$detail",
             isExternal = false,
         )
     }
@@ -332,6 +342,7 @@ class TorEngine(
         customBridges: List<String>,
     ): AttemptOutcome {
         val cmd = buildTorCommand(port, transport, customBridges)
+            ?: return AttemptOutcome.Failed("Не найдены мосты или liblyrebird.so для транспорта $transport")
         val proc = try {
             ProcessBuilder(cmd).apply {
                 redirectErrorStream(true)
@@ -403,8 +414,16 @@ class TorEngine(
             if (pct >= 100 && isPortOpen(port, 250)) {
                 saveWorkingTransport(transport)
                 touchActivity()
-                onProxyStateChanged(true, port)
+                val httpPort = startHttpBridge(port)
+                if (httpPort <= 0 || !onProxyStateChanged(true, httpPort)) {
+                    stopHttpBridge()
+                    onProxyStateChanged(false, 0)
+                    clearAndDestroy(proc)
+                    return AttemptOutcome.Failed("WebView ProxyOverride недоступен (обновите Android System WebView)")
+                }
                 if (sessionGen.get() != gen) {
+                    onProxyStateChanged(false, 0)
+                    stopHttpBridge()
                     clearAndDestroy(proc)
                     return AttemptOutcome.Cancelled
                 }
@@ -412,6 +431,7 @@ class TorEngine(
                     phase = TorPhase.CONNECTED,
                     bootstrapPct = 100,
                     port = port,
+                    httpProxyPort = httpPort,
                     transport = transport,
                     available = true,
                     message = "Tor подключён (${transportLabel(transport)})",
@@ -494,6 +514,7 @@ class TorEngine(
             }
         }
         onProxyStateChanged(false, 0)
+        stopHttpBridge()
         _status.value = buildIdleStatus()
     }
 
@@ -510,42 +531,26 @@ class TorEngine(
         port: Int,
         transport: String,
         customBridges: List<String> = emptyList(),
-    ): List<String> {
-        val cmd = mutableListOf(
-            torBinary.absolutePath,
-            "--SocksPort", "127.0.0.1:$port",
-            "--DataDirectory", torDataDir.absolutePath,
-            "--ClientOnly", "1",
+    ): List<String>? {
+        if (!lyrebirdBinary.isFile) return null
+        val bridges = when (transport) {
+            TRANSPORT_CUSTOM -> customBridges
+            TRANSPORT_OBFS4, TRANSPORT_SNOWFLAKE -> loadBridges(transport)
+            else -> emptyList()
+        }
+        if (bridges.isEmpty()) return null
+
+        val geoip = File(torAssetsDir, "geoip").takeIf { it.isFile && it.length() > 0L }
+        val geoip6 = File(torAssetsDir, "geoip6").takeIf { it.isFile && it.length() > 0L }
+        return buildBridgeTorCommandArgs(
+            torPath = torBinary.absolutePath,
+            lyrebirdPath = lyrebirdBinary.absolutePath,
+            dataDirPath = torDataDir.absolutePath,
+            socksPort = port,
+            bridges = bridges,
+            geoipPath = geoip?.absolutePath,
+            geoip6Path = geoip6?.absolutePath,
         )
-
-        val geoip = File(torAssetsDir, "geoip")
-        val geoip6 = File(torAssetsDir, "geoip6")
-        if (geoip.isFile && geoip.length() > 0L) {
-            cmd += listOf("--GeoIPFile", geoip.absolutePath)
-        }
-        if (geoip6.isFile && geoip6.length() > 0L) {
-            cmd += listOf("--GeoIPv6File", geoip6.absolutePath)
-        }
-
-        if (lyrebirdBinary.isFile) {
-            val bridges = when (transport) {
-                TRANSPORT_CUSTOM -> customBridges
-                TRANSPORT_OBFS4, TRANSPORT_SNOWFLAKE -> loadBridges(transport)
-                else -> emptyList()
-            }
-            if (bridges.isNotEmpty()) {
-                cmd += listOf("--UseBridges", "1")
-                cmd += listOf(
-                    "--ClientTransportPlugin",
-                    "obfs4,snowflake,meek_lite,webtunnel exec ${lyrebirdBinary.absolutePath}",
-                )
-                for (bridge in bridges) {
-                    cmd += listOf("--Bridge", bridge)
-                }
-            }
-        }
-
-        return cmd
     }
 
     private fun extractAssetsIfNeeded() {
@@ -610,7 +615,7 @@ class TorEngine(
     }
 
     private fun buildIdleStatus(): TorStatus {
-        val avail = torBinary.isFile
+        val avail = isAvailable()
         return TorStatus(
             phase = TorPhase.IDLE,
             bootstrapPct = 0,
@@ -647,15 +652,6 @@ class TorEngine(
         } catch (_: Exception) {
             false
         }
-    }
-
-    private fun detectExternalTorPort(): Int? {
-        for (port in PREFERRED_TOR_PORTS) {
-            if (isPortOpen(port, 140)) {
-                return port
-            }
-        }
-        return null
     }
 
     private fun isPortOpen(port: Int, timeoutMs: Int): Boolean {
@@ -698,7 +694,16 @@ class TorEngine(
         const val TRANSPORT_CUSTOM = "custom"
         const val TRANSPORT_OBFS4 = "obfs4"
         const val TRANSPORT_SNOWFLAKE = "snowflake"
+        const val TRANSPORT_WEBTUNNEL = "webtunnel"
+        const val TRANSPORT_MEEK_LITE = "meek_lite"
         const val TRANSPORT_EXTERNAL = "external"
+
+        private val SUPPORTED_CUSTOM_TRANSPORTS = setOf(
+            TRANSPORT_OBFS4,
+            TRANSPORT_SNOWFLAKE,
+            TRANSPORT_WEBTUNNEL,
+            TRANSPORT_MEEK_LITE,
+        )
 
         private val PREFERRED_TOR_PORTS = intArrayOf(9150, 9050)
 
@@ -733,30 +738,130 @@ class TorEngine(
             else -> "Авто"
         }
 
-        fun parseCustomBridges(raw: String): List<String> {
-            if (raw.isBlank()) return emptyList()
-            val out = LinkedHashSet<String>()
-            for (rawLine in raw.lineSequence()) {
-                var line = rawLine.trim()
-                if (line.isEmpty() || line.startsWith("#") || line.startsWith("//")) continue
-                if (line.startsWith("Bridge ", ignoreCase = true)) {
-                    line = line.substring("Bridge ".length).trim()
-                }
-                val parts = line.split(Regex("\\s+")).filter { it.isNotEmpty() }
-                if (parts.size < 3) continue
-                val kind = parts[0].lowercase()
-                if (kind == TRANSPORT_OBFS4 || kind == TRANSPORT_SNOWFLAKE) {
-                    val normalized = buildString {
-                        append(kind)
-                        for (i in 1 until parts.size) {
-                            append(' ')
-                            append(parts[i])
-                        }
+        private fun isUnicodeWhitespace(c: Char): Boolean =
+            Character.isSpaceChar(c) ||
+                c == '\t' ||
+                c == '\n' ||
+                c == '\u000B' ||
+                c == '\u000C' ||
+                c == '\r' ||
+                c == '\u0085'
+
+        private fun splitUnicodeWhitespace(input: String): List<String> {
+            val tokens = ArrayList<String>()
+            var start = -1
+            for (i in input.indices) {
+                if (isUnicodeWhitespace(input[i])) {
+                    if (start >= 0) {
+                        tokens.add(input.substring(start, i))
+                        start = -1
                     }
-                    out.add(normalized)
+                } else if (start < 0) {
+                    start = i
                 }
             }
+            if (start >= 0) {
+                tokens.add(input.substring(start))
+            }
+            return tokens
+        }
+
+        private fun isValidStrictPort(portStr: String): Boolean {
+            if (portStr.isEmpty() || !portStr.all { it in '0'..'9' }) return false
+            val port = portStr.toIntOrNull() ?: return false
+            return port in 1..65535
+        }
+
+        fun parseCustomBridges(raw: String): List<String> {
+            if (raw.isEmpty()) return emptyList()
+            LittleChromeNative.parseCustomBridgesJson(raw)?.let { json ->
+                val parsed = runCatching {
+                    val arr = JSONArray(json)
+                    List(arr.length()) { i -> arr.optString(i, "").trim { isUnicodeWhitespace(it) } }
+                        .filter { it.isNotEmpty() }
+                }.getOrNull()
+                if (parsed != null) return parsed
+            }
+            val out = LinkedHashSet<String>()
+            for (rawLine in raw.lineSequence()) {
+                var line = rawLine.trim { isUnicodeWhitespace(it) }
+                if (line.isEmpty() || line.startsWith("#") || line.startsWith("//")) continue
+                if (line.length >= 7 &&
+                    line.substring(0, 6).equals("bridge", ignoreCase = true) &&
+                    isUnicodeWhitespace(line[6])
+                ) {
+                    line = line.substring(6).trim { isUnicodeWhitespace(it) }
+                }
+                if (line.isEmpty() || line.startsWith("#") || line.startsWith("//")) continue
+                val parts = splitUnicodeWhitespace(line)
+                if (parts.size < 3) continue
+                val kind = parts[0].lowercase()
+                if (kind !in SUPPORTED_CUSTOM_TRANSPORTS) continue
+                if (!isValidBridgeEndpoint(parts[1])) continue
+                val normalized = buildString {
+                    append(kind)
+                    for (i in 1 until parts.size) {
+                        append(' ')
+                        append(parts[i])
+                    }
+                }
+                out.add(normalized)
+            }
             return out.toList()
+        }
+
+        private fun isValidBridgeEndpoint(endpoint: String): Boolean {
+            val trimmed = endpoint.trim { isUnicodeWhitespace(it) }
+            if (trimmed.isEmpty() || trimmed.any { isUnicodeWhitespace(it) }) return false
+            if (trimmed.startsWith("[")) {
+                val closeIdx = trimmed.indexOf(']')
+                if (closeIdx <= 1) return false
+                val host = trimmed.substring(1, closeIdx).trim { isUnicodeWhitespace(it) }
+                if (host.isEmpty()) return false
+                val after = trimmed.substring(closeIdx + 1)
+                if (!after.startsWith(":")) return false
+                return isValidStrictPort(after.substring(1))
+            }
+            val colonIdx = trimmed.lastIndexOf(':')
+            if (colonIdx <= 0) return false
+            val host = trimmed.substring(0, colonIdx)
+            if (host.contains(':')) return false
+            return isValidStrictPort(trimmed.substring(colonIdx + 1))
+        }
+
+        internal fun buildBridgeTorCommandArgs(
+            torPath: String,
+            lyrebirdPath: String,
+            dataDirPath: String,
+            socksPort: Int,
+            bridges: List<String>,
+            geoipPath: String? = null,
+            geoip6Path: String? = null,
+        ): List<String>? {
+            if (torPath.isBlank() || lyrebirdPath.isBlank() || bridges.isEmpty()) {
+                return null
+            }
+            val cmd = mutableListOf(
+                torPath,
+                "--SocksPort", "127.0.0.1:$socksPort",
+                "--DataDirectory", dataDirPath,
+                "--ClientOnly", "1",
+            )
+            if (!geoipPath.isNullOrBlank()) {
+                cmd += listOf("--GeoIPFile", geoipPath)
+            }
+            if (!geoip6Path.isNullOrBlank()) {
+                cmd += listOf("--GeoIPv6File", geoip6Path)
+            }
+            cmd += listOf("--UseBridges", "1")
+            cmd += listOf(
+                "--ClientTransportPlugin",
+                "obfs4,snowflake,meek_lite,webtunnel exec $lyrebirdPath",
+            )
+            for (bridge in bridges) {
+                cmd += listOf("--Bridge", bridge)
+            }
+            return cmd
         }
 
         internal fun formatConnectingMessage(transport: String, pct: Int): String =
@@ -767,6 +872,13 @@ class TorEngine(
             hasLyrebird: Boolean,
             hasCustomBridges: Boolean = false,
         ): List<String> {
+            LittleChromeNative.buildTransportPlanJson(savedTransport, hasLyrebird, hasCustomBridges)?.let { json ->
+                val parsed = runCatching {
+                    val arr = JSONArray(json)
+                    List(arr.length()) { i -> arr.optString(i, "").trim() }.filter { it.isNotEmpty() }
+                }.getOrNull()
+                if (parsed != null) return parsed
+            }
             if (!hasLyrebird) return emptyList()
             val basePlan = when (savedTransport.lowercase()) {
                 TRANSPORT_SNOWFLAKE -> listOf(TRANSPORT_SNOWFLAKE, TRANSPORT_OBFS4)
@@ -780,6 +892,7 @@ class TorEngine(
         }
 
         internal fun parseBootstrapPct(line: String): Int? {
+            LittleChromeNative.parseBootstrapPct(line)?.let { return it }
             val idx = line.indexOf("Bootstrapped ")
             if (idx < 0) return null
             val rest = line.substring(idx + "Bootstrapped ".length)

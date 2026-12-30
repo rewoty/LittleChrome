@@ -12,6 +12,10 @@
   globalThis.__littleChromeBootstrapped = true;
 
   const BRAND_NAME = "LittleChrome";
+  const LC_SERVER_ORIGIN =
+    typeof globalThis.__lcServerOrigin === "string" && globalThis.__lcServerOrigin.trim()
+      ? globalThis.__lcServerOrigin.trim().replace(/\/+$/, "")
+      : "http://127.0.0.1:8765";
   const LC_ICON_SVG =
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAM9SURBVFhH7ZdLiM9RFMfHY8YjJTZEyYJSRJMNycJCIlIjZae8d7KwligLUeQRRSgLpSykbJSUYqa8hgyllAVZeOT9mPno+59z/p3/+d+f/6Rs5Fu3+597z/e87rnn/qat7V8AMMLm3cDpuPbXEYzvZRA/gPlx748ADNPI6xHB+FYz/s3mh8Bo7bfSUUSJlB0ChtvaNOAj8BMYsFk4Z3IjGxS1ghsx7yfb7yYlvgYcCal3+O9dLpsDKMKFgDHANWBHSPMUOWT7HbY2FngF9NuIcCc2ZDtFmGJF3Q5cNfJ221tnhuYlTlcwGNMf/9ZYCCwCxldmIkR63BSIeBRYHxROsizsAy4AV4BbwItgOGbCfz9WJoDz0VYTgCVG8PR9tdkLbDYwHdgCTA28cca9bPKC5J0rnASeAJsarRosNTcqUqlINPcAExKnIZ12XN9N3p3Q/A64DzwHRkWOExcEQ9G4w9P5yBuN8eSErqTuvTKzVtVvTuTC/GLzqkbrg4r222aMPsP3Ppv8DCtcOaChI3oGvAQ+Ja7gAZ7K9uXAzSBUQj4aQUfS4Q6YHl1XOeicCNfdm+2LqGsmZFJee2tneQmYaVw33m7zQZONzSnifbYvUpWwG38NbNZVzFyH935gmXFyxhz9mStyKfV+AxR1Z5Kvpz2u2dwZ+CUMRJ6TdU1qm0HQI7huMuqSzV3MEDKw2HiloIQPmSvyPduMJHfmDTCxFHVEeKB2Gi8fq+vry1yRYguO8L/3mJyqvikLFr2PPuPkDHhHPZv5UrDUhPK5eR2I3BXkZUjPrEa9twOHjZcDEdyh1XXDgajz7Q0GI7Tm6+py9XYc+Hojzph8lXHpeKqumfk1hJcvn50QM6NOdxE4AByy51tfRUJ23uE6t2W7NViBKa23TbAUhVC1LlTt+boamDLdXMjhDs/SNak4Cof2pFRRaXhxlSAdGnqI5pqNyu8B/yhZEbyuimooiNxaAVcad4S7vFI928iKsiobJUjWz1yv4pqouyWCE3PCKyl46r2i47pf1bje7S18yMYd4ThUnBuBu0FxKzywf1Y8kN+nvQqxWq3hLAeOAXesPXuB6bFSKz9hR1f7bM86/qOEX9zfzzu7NyaRAAAAAElFTkSuQmCC";
 
@@ -64,11 +68,14 @@
       }
       try { Services.prefs.setBoolPref("littlechrome.httpsOnly.v117Migrated", true); } catch {}
     }
-    // 2. Полное отключение телеметрии, Glean/Usage Ping, DAP, PPA, Crash Reports и Studies
+    // 2. Полное отключение телеметрии, Glean/Usage Ping, DAP, PPA, Crash Reports, Targeting Snapshot и Studies
     const zeroTelemetryBools = [
       ["datareporting.usage.uploadEnabled", false],
       ["datareporting.healthreport.uploadEnabled", false],
+      ["datareporting.healthreport.service.enabled", false],
       ["datareporting.policy.dataSubmissionEnabled", false],
+      ["datareporting.policy.dataSubmissionPolicyBypassNotification", true],
+      ["telemetry.fog.init_on_shutdown", false],
       ["toolkit.telemetry.enabled", false],
       ["toolkit.telemetry.unified", false],
       ["toolkit.telemetry.archive.enabled", false],
@@ -79,22 +86,65 @@
       ["toolkit.telemetry.firstShutdownPing.enabled", false],
       ["toolkit.telemetry.updatePing.enabled", false],
       ["toolkit.telemetry.user_characteristics_ping.opt-out", true],
+      ["toolkit.telemetry.pioneer-new-studies-available", false],
+      ["toolkit.telemetry.geckoview.streaming", false],
+      ["toolkit.telemetry.rejected", true],
+      ["toolkit.telemetry.reportingpolicy.firstRun", false],
+      ["toolkit.telemetry.ecosystemtelemetry.enabled", false],
+      ["toolkit.telemetry.hybridContent.enabled", false],
       ["toolkit.telemetry.dap_enabled", false],
       ["toolkit.telemetry.coverage.opt-out", true],
       ["toolkit.coverage.opt-out", true],
       ["dom.private-attribution.submission.enabled", false],
+      ["network.trr.confirmation_telemetry_enabled", false],
       ["browser.ping-centre.telemetry", false],
       ["browser.newtabpage.activity-stream.telemetry", false],
       ["browser.newtabpage.activity-stream.feeds.telemetry", false],
       ["browser.newtabpage.activity-stream.telemetry.privatePing.enabled", false],
       ["browser.newtabpage.activity-stream.telemetry.structuredIngestion", false],
       ["browser.newtabpage.activity-stream.telemetry.ut.events", false],
+      ["browser.newtabpage.ping.enabled", false],
+      ["browser.newtabpage.activity-stream.newtabWallpapers.enabled", false],
+      ["browser.newtabpage.activity-stream.newtabWallpapers.customWallpaper.enabled", false],
+      ["browser.newtabpage.activity-stream.asrouter.devtoolsEnabled", false],
+      ["browser.newtabpage.activity-stream.asrouter.useRemoteL10n", false],
+      ["browser.newtabpage.activity-stream.asrouter.userprefs.cfr.addons", false],
+      ["browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features", false],
+      ["browser.newtabpage.activity-stream.feeds.asrouterfeed", false],
+      ["browser.newtabpage.activity-stream.discoverystream.enabled", false],
+      ["browser.newtabpage.activity-stream.feeds.discoverystreamfeed", false],
+      ["browser.newtabpage.activity-stream.feeds.snippets", false],
+      ["browser.newtabpage.activity-stream.feeds.systemtick", false],
+      ["browser.newtabpage.activity-stream.showSponsored", false],
+      ["browser.newtabpage.activity-stream.showSponsoredTopSites", false],
+      ["browser.newtabpage.activity-stream.showSponsoredCheckboxes", false],
+      ["browser.topsites.contile.enabled", false],
+      ["browser.topsites.useRemoteSetting", false],
       ["browser.search.serpEventTelemetry.enabled", false],
       ["browser.search.serpEventTelemetryCategorization.enabled", false],
       ["browser.urlbar.eventTelemetry.enabled", false],
+      ["browser.urlbar.quicksuggest.enabled", false],
+      ["browser.urlbar.quicksuggest.remoteSettings.enabled", false],
+      ["browser.urlbar.suggest.quicksuggest.all", false],
+      ["browser.urlbar.suggest.quicksuggest.sponsored", false],
+      ["browser.urlbar.suggest.quicksuggest.nonsponsored", false],
+      ["browser.urlbar.merino.enabled", false],
+      ["browser.urlbar.suggest.trending", false],
+      ["browser.urlbar.trending.featureGate", false],
+      ["browser.urlbar.sponsoredTopSites", false],
+      ["browser.preferences.moreFromMozilla", false],
+      ["browser.vpn_promo.enabled", false],
+      ["browser.promo.focus.enabled", false],
+      ["browser.promo.pin.enabled", false],
+      ["browser.messaging-system.whatsNewPanel.enabled", false],
+      ["browser.messaging-system.fxatoolbar.enabled", false],
+      ["messaging-system.rsexperimentloader.enabled", false],
       ["app.shield.optoutstudies.enabled", false],
       ["app.normandy.enabled", false],
+      ["app.normandy.first_run", false],
       ["nimbus.rollouts.enabled", false],
+      ["nimbus.debug", false],
+      ["nimbus.validation.enabled", false],
       ["nimbus.telemetry.targetingContextEnabled", false],
       ["identity.fxaccounts.telemetry.clientAssociationPing.enabled", false],
       ["identity.fxaccounts.telemetry.clientInfoPing.enabled", false],
@@ -102,27 +152,92 @@
       ["browser.crashReports.unsubmittedCheck.enabled", false],
       ["browser.crashReports.unsubmittedCheck.autoSubmit2", false],
       ["browser.tabs.crashReporting.sendReport", false],
+      ["dom.ipc.plugins.reportCrashURL", false],
+      ["security.certerrors.recordEventTelemetry", false],
+      ["security.protectionspopup.recordEventTelemetry", false],
+      ["security.app_menu.recordEventTelemetry", false],
+      ["security.identitypopup.recordEventTelemetry", false],
+      ["extensions.webcompat-reporter.enabled", false],
+      ["extensions.pocket.enabled", false],
+      ["browser.send_pings", false],
+      ["beacon.enabled", false],
+      ["network.captive-portal-service.enabled", false],
+      ["network.connectivity-service.enabled", false],
+      ["browser.region.update.enabled", false],
+      ["browser.uitour.enabled", false],
       ["default-browser-agent.enabled", false],
+      ["app.update.auto", false],
+      ["app.update.checkInstallTime", false],
+      ["app.update.background.enabled", false],
+      ["app.update.background.scheduling.enabled", false],
+      ["app.update.bits.enabled", false],
       ["app.update.service.enabled", false],
       ["app.update.staging.enabled", true],
     ];
     for (const [k, v] of zeroTelemetryBools) {
-      try { if (Services.prefs.prefIsLocked(k)) Services.prefs.unlockPref(k); } catch {}
-      try { defBranch.setBoolPref(k, v); } catch {}
-      try { Services.prefs.setBoolPref(k, v); } catch {}
+      try {
+        if (!Services.prefs.prefIsLocked(k)) {
+          try { defBranch.setBoolPref(k, v); } catch {}
+          try { Services.prefs.setBoolPref(k, v); } catch {}
+        }
+      } catch {}
+    }
+    const zeroTelemetryInts = [
+      ["app.update.background.messaging.targeting.snapshot.intervalSec", 2147483],
+      ["toolkit.telemetry.prompted", 2],
+      ["toolkit.telemetry.initDelay", 86400],
+      ["services.settings.poll_interval", 86400],
+      ["app.update.timerFirstInterval", 600000],
+      ["app.update.timerMinimumDelay", 300],
+    ];
+    for (const [k, v] of zeroTelemetryInts) {
+      try {
+        if (!Services.prefs.prefIsLocked(k)) {
+          try { defBranch.setIntPref(k, v); } catch {}
+          try { Services.prefs.setIntPref(k, v); } catch {}
+        }
+      } catch {}
     }
     const zeroTelemetryStrings = [
+      ["datareporting.healthreport.infoURL", ""],
+      ["datareporting.policy.firstRunURL", ""],
       ["toolkit.telemetry.server", "data:,"],
+      ["toolkit.telemetry.infoURL", ""],
+      ["toolkit.telemetry.server_owner", ""],
       ["toolkit.telemetry.dap.leader.url", ""],
       ["toolkit.telemetry.dap.helper.url", ""],
       ["toolkit.coverage.endpoint.base", ""],
+      ["dom.private-attribution.submission.url", ""],
+      ["browser.newtabpage.activity-stream.telemetry.surfaceId", ""],
+      ["browser.newtabpage.activity-stream.telemetry.structuredIngestion.endpoint", ""],
+      ["browser.newtabpage.activity-stream.asrouter.providers.cfr", "{}"],
+      ["browser.newtabpage.activity-stream.asrouter.providers.onboarding", "{}"],
+      ["browser.newtabpage.activity-stream.asrouter.providers.message-groups", "{}"],
+      ["browser.newtabpage.activity-stream.asrouter.providers.snippets", "{}"],
+      ["browser.newtabpage.activity-stream.asrouter.providers.whats-new-panel", "{}"],
+      ["browser.newtabpage.activity-stream.asrouter.providers.messaging-experiments", "{}"],
+      ["app.normandy.api_url", ""],
+      ["app.normandy.shieldLearnMoreUrl", ""],
+      ["app.update.url", ""],
+      ["app.update.url.manual", ""],
+      ["app.update.url.details", ""],
+      ["browser.urlbar.merino.endpointURL", ""],
       ["breakpad.reportURL", ""],
       ["app.feedback.baseURL", ""],
+      ["captivedetect.canonicalURL", ""],
+      ["network.connectivity-service.IPv4.url", ""],
+      ["network.connectivity-service.IPv6.url", ""],
+      ["browser.region.network.url", ""],
+      ["browser.search.geoip.url", ""],
+      ["services.settings.server", ""],
     ];
     for (const [k, v] of zeroTelemetryStrings) {
-      try { if (Services.prefs.prefIsLocked(k)) Services.prefs.unlockPref(k); } catch {}
-      try { defBranch.setStringPref(k, v); } catch {}
-      try { Services.prefs.setStringPref(k, v); } catch {}
+      try {
+        if (!Services.prefs.prefIsLocked(k)) {
+          try { defBranch.setStringPref(k, v); } catch {}
+          try { Services.prefs.setStringPref(k, v); } catch {}
+        }
+      } catch {}
     }
   } catch {}
 
@@ -179,28 +294,33 @@
       `  globalThis.__lcContentL10nRegistered = true;\n` +
       `  const BRAND_FTL = ${JSON.stringify(inlineBrandFtl)};\n` +
       `  const BRANDINGS_FTL = ${JSON.stringify(inlineBrandingsFtl)};\n` +
-      `  try {\n` +
-      `    if (typeof L10nFileSource !== "undefined" && typeof L10nRegistry !== "undefined") {\n` +
-      `      const reg = L10nRegistry.getInstance();\n` +
-      `      let s = null;\n` +
-      `      if (typeof L10nFileSource.createMock === "function") {\n` +
-      `        const files = [];\n` +
-      `        for (const loc of ["ru", "en-US"]) {\n` +
-      `          files.push({ path: "resource://lc-brand/" + loc + "/branding/brand.ftl", source: BRAND_FTL });\n` +
-      `          files.push({ path: "resource://lc-brand/" + loc + "/browser/branding/brandings.ftl", source: BRANDINGS_FTL });\n` +
-      `          files.push({ path: "resource://lc-brand/" + loc + "/toolkit/branding/brandings.ftl", source: BRANDINGS_FTL });\n` +
+      `  let lcBrandL10nDone = false;\n` +
+      `  const ensureAboutBrandL10n = () => {\n` +
+      `    if (lcBrandL10nDone) return;\n` +
+      `    lcBrandL10nDone = true;\n` +
+      `    try {\n` +
+      `      if (typeof L10nFileSource !== "undefined" && typeof L10nRegistry !== "undefined") {\n` +
+      `        const reg = L10nRegistry.getInstance();\n` +
+      `        let s = null;\n` +
+      `        if (typeof L10nFileSource.createMock === "function") {\n` +
+      `          const files = [];\n` +
+      `          for (const loc of ["ru", "en-US"]) {\n` +
+      `            files.push({ path: "resource://lc-brand/" + loc + "/branding/brand.ftl", source: BRAND_FTL });\n` +
+      `            files.push({ path: "resource://lc-brand/" + loc + "/browser/branding/brandings.ftl", source: BRANDINGS_FTL });\n` +
+      `            files.push({ path: "resource://lc-brand/" + loc + "/toolkit/branding/brandings.ftl", source: BRANDINGS_FTL });\n` +
+      `          }\n` +
+      `          s = L10nFileSource.createMock("littlechrome-brand-override", "app", ["ru", "en-US"], "resource://lc-brand/{locale}/", files);\n` +
       `        }\n` +
-      `        s = L10nFileSource.createMock("littlechrome-brand-override", "app", ["ru", "en-US"], "resource://lc-brand/{locale}/", files);\n` +
-      `      }\n` +
-      `      if (s) {\n` +
-      `        if (typeof reg.hasSource === "function" && reg.hasSource("littlechrome-brand-override")) {\n` +
-      `          if (typeof reg.updateSources === "function") reg.updateSources([s]);\n` +
-      `        } else {\n` +
-      `          reg.registerSources([s]);\n` +
+      `        if (s) {\n` +
+      `          if (typeof reg.hasSource === "function" && reg.hasSource("littlechrome-brand-override")) {\n` +
+      `            if (typeof reg.updateSources === "function") reg.updateSources([s]);\n` +
+      `          } else {\n` +
+      `            reg.registerSources([s]);\n` +
+      `          }\n` +
       `        }\n` +
       `      }\n` +
-      `    }\n` +
-      `  } catch {}\n` +
+      `    } catch {}\n` +
+      `  };\n` +
       `  try {\n` +
       `    const re = /\\b(?:Mozilla\\s+Firefox(?:\\s+Developer\\s+Edition|\\s+Nightly|\\s+Developer|\\s+Aurora)?|Firefox\\s+Developer\\s+Edition|Firefox\\s+Nightly|Firefox\\s+Develope(?:r)?|Firefox\\s+Aurora|Firefox\\s+Labs|Developer\\s+Edition|DevEdition|Firefox)\\b/gi;\n` +
       `    const scrub = (doc) => {\n` +
@@ -232,6 +352,125 @@
       `      try {\n` +
       `        if (typeof addMessageListener === "function") { addMessageListener(name, fn); return; }\n` +
       `        if (cpmm && typeof cpmm.addMessageListener === "function") cpmm.addMessageListener(name, fn);\n` +
+      `      } catch {}\n` +
+      `    };\n` +
+      `    const _Cc = typeof Cc !== "undefined" ? Cc : Components.classes;\n` +
+      `    const _Ci = typeof Ci !== "undefined" ? Ci : Components.interfaces;\n` +
+      `    const AUTOSCROLL_AGENT_CSS = ":root[lc-autoscrolling=\\"true\\"], :root[lc-autoscrolling=\\"true\\"] *, :root[lc-autoscrolling=\\"true\\"] *::before, :root[lc-autoscrolling=\\"true\\"] *::after { cursor: none !important; }";\n` +
+      `    let lcAutoscrollSheetRegistered = false;\n` +
+      `    let lcAutoscrollSheetUri = null;\n` +
+      `    const ensureContentAutoscrollAgentSheet = () => {\n` +
+      `      if (lcAutoscrollSheetRegistered) return;\n` +
+      `      try {\n` +
+      `        if (!lcAutoscrollSheetUri) {\n` +
+      `          lcAutoscrollSheetUri = Services.io.newURI("data:text/css;charset=utf-8," + encodeURIComponent(AUTOSCROLL_AGENT_CSS));\n` +
+      `        }\n` +
+      `        const sss = _Cc["@mozilla.org/content/style-sheet-service;1"].getService(_Ci.nsIStyleSheetService);\n` +
+      `        if (!sss.sheetRegistered(lcAutoscrollSheetUri, sss.AGENT_SHEET)) {\n` +
+      `          sss.loadAndRegisterSheet(lcAutoscrollSheetUri, sss.AGENT_SHEET);\n` +
+      `        }\n` +
+      `        lcAutoscrollSheetRegistered = true;\n` +
+      `      } catch {}\n` +
+      `    };\n` +
+      `    let lcAutoscrollActive = Boolean(cpmm?.initialProcessData?.lcAutoscrollActive || Services?.ppmm?.initialProcessData?.lcAutoscrollActive);\n` +
+      `    const trackedContentDocs = new Set();\n` +
+      `    const syncDocAutoscrollAttr = (doc) => {\n` +
+      `      try {\n` +
+      `        if (!doc || !doc.documentElement) return;\n` +
+      `        if (doc.defaultView && doc.defaultView.closed) {\n` +
+      `          trackedContentDocs.delete(doc);\n` +
+      `          return;\n` +
+      `        }\n` +
+      `        if (lcAutoscrollActive) {\n` +
+      `          if (doc.documentElement.getAttribute("lc-autoscrolling") !== "true") {\n` +
+      `            doc.documentElement.setAttribute("lc-autoscrolling", "true");\n` +
+      `          }\n` +
+      `        } else if (doc.documentElement.hasAttribute("lc-autoscrolling")) {\n` +
+      `          doc.documentElement.removeAttribute("lc-autoscrolling");\n` +
+      `        }\n` +
+      `      } catch {}\n` +
+      `    };\n` +
+      `    const registerTrackedDoc = (doc) => {\n` +
+      `      if (!doc || trackedContentDocs.has(doc)) return;\n` +
+      `      trackedContentDocs.add(doc);\n` +
+      `      try {\n` +
+      `        const w = doc.defaultView;\n` +
+      `        if (w) w.addEventListener("unload", () => trackedContentDocs.delete(doc), { once: true });\n` +
+      `      } catch {}\n` +
+      `    };\n` +
+      `    const collectChildWinDocs = (w, seenWins, outDocs) => {\n` +
+      `      if (!w || seenWins.has(w)) return;\n` +
+      `      seenWins.add(w);\n` +
+      `      try {\n` +
+      `        if (w.closed) return;\n` +
+      `        if (w.document) outDocs.add(w.document);\n` +
+      `        const frames = w.frames;\n` +
+      `        if (frames && typeof frames.length === "number") {\n` +
+      `          for (let i = 0; i < frames.length; i++) {\n` +
+      `            try { collectChildWinDocs(frames[i], seenWins, outDocs); } catch {}\n` +
+      `          }\n` +
+      `        }\n` +
+      `        if (w.docShell) {\n` +
+      `          try {\n` +
+      `            const dsEnum = w.docShell.getAllDocShellsInSubtree(_Ci.nsIDocShellTreeItem.typeAll, _Ci.nsIDocShell.ENUMERATE_FORWARDS);\n` +
+      `            for (const ds of dsEnum) {\n` +
+      `              try {\n` +
+      `                const cw = ds.domWindow;\n` +
+      `                if (cw && !seenWins.has(cw)) collectChildWinDocs(cw, seenWins, outDocs);\n` +
+      `              } catch {}\n` +
+      `            }\n` +
+      `          } catch {}\n` +
+      `        }\n` +
+      `      } catch {}\n` +
+      `    };\n` +
+      `    const setContentAutoscrollCursor = (active) => {\n` +
+      `      ensureContentAutoscrollAgentSheet();\n` +
+      `      lcAutoscrollActive = Boolean(active);\n` +
+      `      const seenWins = new Set();\n` +
+      `      const outDocs = new Set();\n` +
+      `      for (const d of Array.from(trackedContentDocs)) {\n` +
+      `        if (!d || (d.defaultView && d.defaultView.closed)) {\n` +
+      `          trackedContentDocs.delete(d);\n` +
+      `        } else {\n` +
+      `          outDocs.add(d);\n` +
+      `        }\n` +
+      `      }\n` +
+      `      try {\n` +
+      `        const winEnum = Services.ww.getWindowEnumerator();\n` +
+      `        while (winEnum.hasMoreElements()) {\n` +
+      `          collectChildWinDocs(winEnum.getNext(), seenWins, outDocs);\n` +
+      `        }\n` +
+      `      } catch {}\n` +
+      `      for (const d of outDocs) {\n` +
+      `        registerTrackedDoc(d);\n` +
+      `        syncDocAutoscrollAttr(d);\n` +
+      `      }\n` +
+      `    };\n` +
+      `    ensureContentAutoscrollAgentSheet();\n` +
+      `    if (lcAutoscrollActive) {\n` +
+      `      setContentAutoscrollCursor(true);\n` +
+      `    }\n` +
+      `    listenParent("LittleChrome:Autoscroll", (msg) => {\n` +
+      `      setContentAutoscrollCursor(Boolean(msg?.data?.active));\n` +
+      `    });\n` +
+      `    let lcExternalThemeOverride = null;\n` +
+      `    const syncHomeExternalTheme = (doc) => {\n` +
+      `      try {\n` +
+      `        const root = doc?.documentElement;\n` +
+      `        if (!root) return;\n` +
+      `        let isExt = false;\n` +
+      `        if (typeof lcExternalThemeOverride === "boolean") {\n` +
+      `          isExt = lcExternalThemeOverride;\n` +
+      `        } else if (cpmm?.initialProcessData && typeof cpmm.initialProcessData.lcExternalThemeActive === "boolean") {\n` +
+      `          isExt = cpmm.initialProcessData.lcExternalThemeActive;\n` +
+      `        }\n` +
+      `        if (!isExt) {\n` +
+      `          const aid = Services.prefs.getStringPref("extensions.activeThemeID", "default-theme@mozilla.org");\n` +
+      `          if (aid && aid !== "default-theme@mozilla.org") isExt = true;\n` +
+      `          else if (root.hasAttribute("lwtheme") && (root.getAttribute("theme-effective-id") || "default-theme@mozilla.org") !== "default-theme@mozilla.org") isExt = true;\n` +
+      `        }\n` +
+      `        if (isExt) root.setAttribute("data-lc-external-theme", "true");\n` +
+      `        else root.removeAttribute("data-lc-external-theme");\n` +
       `      } catch {}\n` +
       `    };\n` +
       `    let latestUpdateState = null;\n` +
@@ -325,24 +564,217 @@
       `      latestUpdateState = msg && msg.data ? msg.data : null;\n` +
       `      renderAllHomeDocs();\n` +
       `    });\n` +
+      `    listenParent("LittleChrome:ExternalTheme", (msg) => {\n` +
+      `      lcExternalThemeOverride = Boolean(msg?.data?.active);\n` +
+      `      for (const d of Array.from(homeDocs)) syncHomeExternalTheme(d);\n` +
+      `    });\n` +
       `    const attachHomeDoc = (doc) => {\n` +
       `      if (!doc || homeDocs.has(doc)) return;\n` +
       `      homeDocs.add(doc);\n` +
+      `      syncHomeExternalTheme(doc);\n` +
       `      const win = doc.defaultView;\n` +
       `      if (win) {\n` +
       `        win.addEventListener("unload", () => homeDocs.delete(doc), { once: true });\n` +
       `      }\n` +
       `      const mount = () => {\n` +
-      `        renderHomeUpdateButton(doc);\n` +
-      `        win?.setTimeout(() => renderHomeUpdateButton(doc), 250);\n` +
-      `        win?.setTimeout(() => renderHomeUpdateButton(doc), 900);\n` +
+      `        syncHomeExternalTheme(doc);\n` +
+      `        if (latestUpdateState && latestUpdateState.update_available === true) {\n` +
+      `          renderHomeUpdateButton(doc);\n` +
+      `          win?.setTimeout(() => renderHomeUpdateButton(doc), 250);\n` +
+      `        }\n` +
       `      };\n` +
       `      if (doc.readyState === "loading") doc.addEventListener("DOMContentLoaded", mount, { once: true });\n` +
       `      else mount();\n` +
       `      sendParent("LittleChrome:GetUpdateState", {});\n` +
       `    };\n` +
+      `    let videoStateByBc = null;\n` +
+      `    let videoTrackedDocs = null;\n` +
+      `    let docToBcKey = null;\n` +
+      `    let docVideoObserverMap = null;\n` +
+      `    const ensureVideoMaps = () => {\n` +
+      `      if (!videoStateByBc) {\n` +
+      `        videoStateByBc = new Map();\n` +
+      `        videoTrackedDocs = new WeakSet();\n` +
+      `        docToBcKey = new WeakMap();\n` +
+      `        docVideoObserverMap = new WeakMap();\n` +
+      `      }\n` +
+      `    };\n` +
+      `    const getDocBcKey = (doc) => {\n` +
+      `      try {\n` +
+      `        const w = doc?.defaultView;\n` +
+      `        const id = w?.browsingContext?.top?.id ?? doc?.browsingContext?.top?.id;\n` +
+      `        if (typeof id === "number" && id > 0) return id;\n` +
+      `      } catch {}\n` +
+      `      return "process";\n` +
+      `    };\n` +
+      `    const stopDocVideoObserver = (doc) => {\n` +
+      `      if (!doc || !docVideoObserverMap) return;\n` +
+      `      const obs = docVideoObserverMap.get(doc);\n` +
+      `      if (obs) {\n` +
+      `        try { obs.disconnect(); } catch {}\n` +
+      `        docVideoObserverMap.delete(doc);\n` +
+      `      }\n` +
+      `    };\n` +
+      `    const emitVideoStateIfFlipped = (bcKey, nextPlaying) => {\n` +
+      `      if (!videoStateByBc) return;\n` +
+      `      let entry = videoStateByBc.get(bcKey);\n` +
+      `      if (!entry) {\n` +
+      `        if (!nextPlaying) return;\n` +
+      `        entry = { videos: new Set(), docs: new Set(), playing: false };\n` +
+      `        videoStateByBc.set(bcKey, entry);\n` +
+      `      }\n` +
+      `      if (entry.playing === nextPlaying) {\n` +
+      `        if (!nextPlaying && entry.videos.size === 0) {\n` +
+      `          for (const d of Array.from(entry.docs)) stopDocVideoObserver(d);\n` +
+      `          entry.docs.clear();\n` +
+      `          videoStateByBc.delete(bcKey);\n` +
+      `        }\n` +
+      `        return;\n` +
+      `      }\n` +
+      `      entry.playing = nextPlaying;\n` +
+      `      if (!nextPlaying && entry.videos.size === 0) {\n` +
+      `        for (const d of Array.from(entry.docs)) stopDocVideoObserver(d);\n` +
+      `        entry.docs.clear();\n` +
+      `        videoStateByBc.delete(bcKey);\n` +
+      `      }\n` +
+      `      sendParent("LittleChrome:VideoState", {\n` +
+      `        bcId: typeof bcKey === "number" ? bcKey : null,\n` +
+      `        playing: nextPlaying,\n` +
+      `      });\n` +
+      `    };\n` +
+      `    const pruneAndCheckPlaying = (bcKey) => {\n` +
+      `      if (!videoStateByBc) return false;\n` +
+      `      const entry = videoStateByBc.get(bcKey);\n` +
+      `      if (!entry) return false;\n` +
+      `      const activeDocs = new Set();\n` +
+      `      for (const v of Array.from(entry.videos)) {\n` +
+      `        try {\n` +
+      `          if (!v || !v.isConnected || v.paused || v.ended || (v.muted && v.loop && !v.controls)) {\n` +
+      `            entry.videos.delete(v);\n` +
+      `          } else if (v.ownerDocument) {\n` +
+      `            activeDocs.add(v.ownerDocument);\n` +
+      `          }\n` +
+      `        } catch {\n` +
+      `          entry.videos.delete(v);\n` +
+      `        }\n` +
+      `      }\n` +
+      `      for (const d of Array.from(entry.docs)) {\n` +
+      `        if (!activeDocs.has(d)) {\n` +
+      `          stopDocVideoObserver(d);\n` +
+      `          entry.docs.delete(d);\n` +
+      `        }\n` +
+      `      }\n` +
+      `      return entry.videos.size > 0;\n` +
+      `    };\n` +
+      `    const ensureDocVideoObserver = (doc, bcKey) => {\n` +
+      `      if (!doc || !docVideoObserverMap || docVideoObserverMap.has(doc)) return;\n` +
+      `      const root = doc.documentElement || doc;\n` +
+      `      if (!root) return;\n` +
+      `      const w = doc.defaultView;\n` +
+      `      const MO = (w && w.MutationObserver) || (typeof MutationObserver !== "undefined" ? MutationObserver : null);\n` +
+      `      if (!MO) return;\n` +
+      `      try {\n` +
+      `        const obs = new MO((mutations) => {\n` +
+      `          let anyRemoved = false;\n` +
+      `          for (let i = 0; i < mutations.length; i++) {\n` +
+      `            if (mutations[i].removedNodes && mutations[i].removedNodes.length > 0) {\n` +
+      `              anyRemoved = true;\n` +
+      `              break;\n` +
+      `            }\n` +
+      `          }\n` +
+      `          if (!anyRemoved) return;\n` +
+      `          const curKey = docToBcKey.get(doc) ?? bcKey;\n` +
+      `          const stillPlaying = pruneAndCheckPlaying(curKey);\n` +
+      `          emitVideoStateIfFlipped(curKey, stillPlaying);\n` +
+      `        });\n` +
+      `        obs.observe(root, { childList: true, subtree: true });\n` +
+      `        docVideoObserverMap.set(doc, obs);\n` +
+      `      } catch {}\n` +
+      `    };\n` +
+      `    const onVideoStopEvent = (ev) => {\n` +
+      `      const t = ev && ev.target;\n` +
+      `      if (!t || t.nodeType !== 1) return;\n` +
+      `      const tag = t.localName || (t.tagName && t.tagName.toLowerCase());\n` +
+      `      if (tag !== "video") return;\n` +
+      `      const doc = ev.currentTarget || t.ownerDocument;\n` +
+      `      if (!doc || !videoStateByBc) return;\n` +
+      `      const key = docToBcKey.get(doc) ?? getDocBcKey(doc);\n` +
+      `      const entry = videoStateByBc.get(key);\n` +
+      `      if (!entry) return;\n` +
+      `      entry.videos.delete(t);\n` +
+      `      const stillPlaying = pruneAndCheckPlaying(key);\n` +
+      `      emitVideoStateIfFlipped(key, stillPlaying);\n` +
+      `    };\n` +
+      `    const activateVideoTrackingForDoc = (doc) => {\n` +
+      `      ensureVideoMaps();\n` +
+      `      if (!doc || videoTrackedDocs.has(doc)) return;\n` +
+      `      videoTrackedDocs.add(doc);\n` +
+      `      const bcKey = getDocBcKey(doc);\n` +
+      `      docToBcKey.set(doc, bcKey);\n` +
+      `      doc.addEventListener("pause", onVideoStopEvent, true);\n` +
+      `      doc.addEventListener("ended", onVideoStopEvent, true);\n` +
+      `      doc.addEventListener("emptied", onVideoStopEvent, true);\n` +
+      `      const w = doc.defaultView;\n` +
+      `      if (w) {\n` +
+      `        const cleanupDocVideos = () => {\n` +
+      `          stopDocVideoObserver(doc);\n` +
+      `          if (!videoStateByBc) return;\n` +
+      `          const key = docToBcKey.get(doc) ?? bcKey;\n` +
+      `          const entry = videoStateByBc.get(key);\n` +
+      `          if (!entry) return;\n` +
+      `          entry.docs.delete(doc);\n` +
+      `          for (const v of Array.from(entry.videos)) {\n` +
+      `            try {\n` +
+      `              if (!v || !v.isConnected || v.ownerDocument === doc || v.paused || v.ended) {\n` +
+      `                entry.videos.delete(v);\n` +
+      `              }\n` +
+      `            } catch {\n` +
+      `              entry.videos.delete(v);\n` +
+      `            }\n` +
+      `          }\n` +
+      `          const stillPlaying = pruneAndCheckPlaying(key);\n` +
+      `          emitVideoStateIfFlipped(key, stillPlaying);\n` +
+      `        };\n` +
+      `        w.addEventListener("pagehide", cleanupDocVideos, { once: true });\n` +
+      `        w.addEventListener("unload", cleanupDocVideos, { once: true });\n` +
+      `      }\n` +
+      `    };\n` +
+      `    const onLazyVideoPlay = (ev) => {\n` +
+      `      const t = ev && ev.target;\n` +
+      `      if (!t || t.nodeType !== 1) return;\n` +
+      `      const tag = t.localName || (t.tagName && t.tagName.toLowerCase());\n` +
+      `      if (tag !== "video" || t.paused || t.ended) return;\n` +
+      `      if (t.muted && t.loop && !t.controls) return;\n` +
+      `      const doc = ev.currentTarget || t.ownerDocument;\n` +
+      `      if (!doc) return;\n` +
+      `      activateVideoTrackingForDoc(doc);\n` +
+      `      const key = docToBcKey.get(doc) ?? getDocBcKey(doc);\n` +
+      `      let entry = videoStateByBc.get(key);\n` +
+      `      if (!entry) {\n` +
+      `        entry = { videos: new Set(), docs: new Set(), playing: false };\n` +
+      `        videoStateByBc.set(key, entry);\n` +
+      `      }\n` +
+      `      entry.videos.add(t);\n` +
+      `      entry.docs.add(doc);\n` +
+      `      ensureDocVideoObserver(doc, key);\n` +
+      `      emitVideoStateIfFlipped(key, true);\n` +
+      `    };\n` +
+      `    const attachVideoTracking = (doc) => {\n` +
+      `      if (!doc) return;\n` +
+      `      const uri = String(doc.documentURI || "");\n` +
+      `      if (!uri.startsWith("http://") && !uri.startsWith("https://")) return;\n` +
+      `      doc.addEventListener("play", onLazyVideoPlay, true);\n` +
+      `    };\n` +
       `    Services.obs.addObserver((subject) => {\n` +
+      `      if (lcAutoscrollActive) {\n` +
+      `        registerTrackedDoc(subject);\n` +
+      `        syncDocAutoscrollAttr(subject);\n` +
+      `      }\n` +
+      `      attachVideoTracking(subject);\n` +
       `      const uri = String(subject?.documentURI || "");\n` +
+      `      if (uri.startsWith("about:")) {\n` +
+      `        ensureAboutBrandL10n();\n` +
+      `      }\n` +
       `      if (/^about:(?:home|newtab)(?:$|[?#])/i.test(uri)) {\n` +
       `        attachHomeDoc(subject);\n` +
       `        return;\n` +
@@ -357,11 +789,20 @@
       `      else run();\n` +
       `    }, "document-element-inserted");\n` +
       `    try {\n` +
+      `      const seenInitWins = new Set();\n` +
+      `      const initDocs = new Set();\n` +
       `      const winEnum = Services.ww.getWindowEnumerator();\n` +
       `      while (winEnum.hasMoreElements()) {\n` +
-      `        const w = winEnum.getNext();\n` +
-      `        const d = w && w.document;\n` +
+      `        collectChildWinDocs(winEnum.getNext(), seenInitWins, initDocs);\n` +
+      `      }\n` +
+      `      for (const d of initDocs) {\n` +
+      `        if (lcAutoscrollActive) {\n` +
+      `          registerTrackedDoc(d);\n` +
+      `          syncDocAutoscrollAttr(d);\n` +
+      `        }\n` +
+      `        attachVideoTracking(d);\n` +
       `        const u = String(d?.documentURI || "");\n` +
+      `        if (u.startsWith("about:")) ensureAboutBrandL10n();\n` +
       `        if (/^about:(?:home|newtab)(?:$|[?#])/i.test(u)) attachHomeDoc(d);\n` +
       `      }\n` +
       `    } catch {}\n` +
@@ -399,9 +840,10 @@
 
   async function checkForAppUpdate() {
     if (updateCheckInFlight) return cachedUpdateInfo;
+    if (areAllBrowserWindowsMinimized()) return cachedUpdateInfo;
     updateCheckInFlight = true;
     try {
-      const resp = await fetch("http://127.0.0.1:8765/api/system/update/check", {
+      const resp = await fetch(`${LC_SERVER_ORIGIN}/api/system/update/check`, {
         cache: "no-store",
       });
       if (resp.ok) {
@@ -428,7 +870,7 @@
       progress_pct: 0,
     });
     try {
-      const resp = await fetch("http://127.0.0.1:8765/api/system/update/install", {
+      const resp = await fetch(`${LC_SERVER_ORIGIN}/api/system/update/install`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: "{}",
@@ -472,7 +914,7 @@
       for (let i = 0; i < 600; i++) {
         await sleepMs(500);
         try {
-          const stResp = await fetch("http://127.0.0.1:8765/api/system/update/status", {
+          const stResp = await fetch(`${LC_SERVER_ORIGIN}/api/system/update/status`, {
             cache: "no-store",
           });
           if (!stResp.ok) {
@@ -637,7 +1079,7 @@
     );
   }
 
-  const TEXT_ATTRS = [
+  const TEXT_ATTR_SET = new Set([
     "label",
     "value",
     "tooltiptext",
@@ -647,55 +1089,99 @@
     "alt",
     "heading",
     "description",
-  ];
+  ]);
+  const IMG_ATTR_SET = new Set(["src", "image", "iconsrc", "imagesrc"]);
+  const PROTECTED_ADDON_SELECTOR = "addon-card, .addon-card, .addon-name, .addon-description";
+  const rebrandedElements = new WeakSet();
 
-  function rebrandElement(el) {
-    if (!el || el.nodeType !== 1) return;
-
-    for (const attr of TEXT_ATTRS) {
-      if (el.hasAttribute && el.hasAttribute(attr)) {
-        const cur = el.getAttribute(attr);
-        const next = replaceBrandText(cur);
-        if (next !== cur) {
-          el.setAttribute(attr, next);
-        }
+  function isProtectedAddonNode(node) {
+    if (!node) return false;
+    try {
+      const doc = node.ownerDocument || (node.nodeType === 9 ? node : null);
+      const uri = String(doc?.documentURI || "");
+      if (!uri.startsWith("about:addons")) return false;
+      const el = node.nodeType === 1 ? node : node.parentElement;
+      if (el && el.closest && el.closest(PROTECTED_ADDON_SELECTOR)) {
+        return true;
       }
+      const root = node.getRootNode ? node.getRootNode() : null;
+      if (
+        root &&
+        root.host &&
+        root.host.closest &&
+        root.host.closest(PROTECTED_ADDON_SELECTOR)
+      ) {
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function rebrandElement(el, forceAttr = false) {
+    if (!el || el.nodeType !== 1) return;
+    if (isProtectedAddonNode(el)) return;
+
+    if (!forceAttr && rebrandedElements.has(el)) {
+      if (el.shadowRoot && !rebrandedElements.has(el.shadowRoot)) {
+        rebrandSubtree(el.shadowRoot);
+      }
+      return;
     }
 
-    const activeIcon = getActiveBrandIconUrl();
-    const docUri = String(el.ownerDocument?.documentURI || "");
-    const skipDataImgForCsp =
-      activeIcon.startsWith("data:") &&
-      (docUri.startsWith("about:home") ||
-        docUri.startsWith("about:newtab") ||
-        docUri.startsWith("chrome://browser/content/spotlight.html"));
-    if (!skipDataImgForCsp) {
-      for (const imgAttr of ["src", "image", "iconsrc", "imagesrc"]) {
-        if (el.hasAttribute && el.hasAttribute(imgAttr)) {
-          const v = el.getAttribute(imgAttr);
+    if (el.hasAttributes && el.hasAttributes()) {
+      const activeIcon = getActiveBrandIconUrl();
+      const docUri = String(el.ownerDocument?.documentURI || "");
+      const skipDataImgForCsp =
+        activeIcon.startsWith("data:") &&
+        (docUri.startsWith("about:home") ||
+          docUri.startsWith("about:newtab") ||
+          docUri.startsWith("chrome://browser/content/spotlight.html"));
+      let setImageDisplay = false;
+      const attrs = el.attributes;
+      for (let i = 0; i < attrs.length; i++) {
+        const attr = attrs[i];
+        const name = attr.name;
+        if (TEXT_ATTR_SET.has(name)) {
+          const cur = attr.value;
+          const next = replaceBrandText(cur);
+          if (next !== cur) {
+            el.setAttribute(name, next);
+          }
+        } else if (!skipDataImgForCsp && IMG_ATTR_SET.has(name)) {
+          const v = attr.value;
           if (isBrandIconUrl(v)) {
-            el.setAttribute(imgAttr, activeIcon);
-            if (imgAttr === "imagesrc") {
-              el.setAttribute("imagedisplay", "contain");
+            el.setAttribute(name, activeIcon);
+            if (name === "imagesrc") {
+              setImageDisplay = true;
               try { el.imageSrc = activeIcon; } catch {}
-            } else if (imgAttr === "iconsrc") {
+            } else if (name === "iconsrc") {
               try { el.iconSrc = activeIcon; } catch {}
             }
           }
         }
       }
+      if (setImageDisplay) {
+        el.setAttribute("imagedisplay", "contain");
+      }
     }
 
-    for (const prop of ["label", "heading", "description"]) {
-      try {
-        if (typeof el[prop] === "string" && BRAND_DETECT_RE.test(el[prop])) {
-          const next = replaceBrandText(el[prop]);
-          if (next !== el[prop]) el[prop] = next;
-        }
-      } catch {}
+    if (
+      el.localName?.includes("-") ||
+      el.namespaceURI === "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+    ) {
+      for (const prop of ["label", "heading", "description"]) {
+        try {
+          if (typeof el[prop] === "string" && BRAND_DETECT_RE.test(el[prop])) {
+            const next = replaceBrandText(el[prop]);
+            if (next !== el[prop]) el[prop] = next;
+          }
+        } catch {}
+      }
     }
 
-    if (el.shadowRoot) {
+    rebrandedElements.add(el);
+
+    if (el.shadowRoot && !rebrandedElements.has(el.shadowRoot)) {
       rebrandSubtree(el.shadowRoot);
     }
   }
@@ -703,13 +1189,32 @@
   function rebrandSubtree(root) {
     if (!root) return;
     try {
-      if (root.nodeType === 1) {
+      if (isProtectedAddonNode(root)) return;
+      if (root.nodeType === 11) {
+        if (root.host && isProtectedAddonNode(root.host)) return;
+        if (root.childNodes && root.childNodes.length > 0) {
+          rebrandedElements.add(root);
+        }
+      } else if (root.nodeType === 1) {
         rebrandElement(root);
       }
-      const walker = (root.ownerDocument || root).createTreeWalker(root, 0x1 | 0x4);
+      const doc = root.ownerDocument || (root.nodeType === 9 ? root : root);
+      const isAddonsDoc = String(doc?.documentURI || "").startsWith("about:addons");
+      const filter = isAddonsDoc
+        ? {
+            acceptNode(node) {
+              if (node.nodeType === 1 && node.matches && node.matches(PROTECTED_ADDON_SELECTOR)) {
+                return 2; // NodeFilter.FILTER_REJECT
+              }
+              return 1; // NodeFilter.FILTER_ACCEPT
+            },
+          }
+        : null;
+      const walker = doc.createTreeWalker(root, 0x1 | 0x4, filter);
       let node;
       while ((node = walker.nextNode())) {
         if (node.nodeType === 3) {
+          if (isAddonsDoc && isProtectedAddonNode(node)) continue;
           const cur = node.nodeValue;
           const next = replaceBrandText(cur);
           if (next !== cur) node.nodeValue = next;
@@ -857,6 +1362,7 @@
         // Единственный лёгкий инкрементальный наблюдатель для about:preferences:
         // НИКОГДА не делает полный TreeWalker по всему DOM и не вызывает syncDefaultBrowserPrefsUI/HTTP на каждую мутацию!
         const pendingPrefsNodes = new Set();
+        const pendingPrefsAttrNodes = new Set();
         let prefsSyncTimer = null;
         let prefsMutating = false;
         let prefsObs = null;
@@ -869,6 +1375,14 @@
               doc.title = replaceBrandText(doc.title);
             }
             let budget = 80;
+            for (const n of Array.from(pendingPrefsAttrNodes)) {
+              pendingPrefsAttrNodes.delete(n);
+              if (--budget < 0) break;
+              if (!n || !n.isConnected) continue;
+              if (n.nodeType === 1) {
+                rebrandElement(n, true);
+              }
+            }
             for (const n of Array.from(pendingPrefsNodes)) {
               pendingPrefsNodes.delete(n);
               if (--budget < 0) break;
@@ -889,7 +1403,7 @@
             try { prefsObs?.takeRecords(); } catch {}
             prefsMutating = false;
           }
-          if (pendingPrefsNodes.size > 0 && !prefsSyncTimer) {
+          if ((pendingPrefsNodes.size > 0 || pendingPrefsAttrNodes.size > 0) && !prefsSyncTimer) {
             prefsSyncTimer = scheduleChrome(flushPrefsIncremental, 180);
           }
         };
@@ -917,12 +1431,13 @@
                   a === "label" ||
                   a === "value" ||
                   a === "title" ||
+                  a === "tooltiptext" ||
                   a === "heading" ||
                   a === "description"
                 ) {
                   const v = rec.target.getAttribute ? rec.target.getAttribute(a) : "";
                   if (v && BRAND_DETECT_RE.test(v)) {
-                    if (pendingPrefsNodes.size < 250) pendingPrefsNodes.add(rec.target);
+                    if (pendingPrefsAttrNodes.size < 250) pendingPrefsAttrNodes.add(rec.target);
                     relevant = true;
                   }
                 }
@@ -942,6 +1457,7 @@
                 "label",
                 "value",
                 "title",
+                "tooltiptext",
                 "heading",
                 "description",
               ],
@@ -977,151 +1493,62 @@
       win.setTimeout(runFull, 300);
     }
 
-    // Для главного окна browser.xhtml НИКОГДА не прогоняем полный TreeWalker по всему DOM
-    // при каждой мутации — иначе появляются микрофризы при перетаскивании вкладок!
-    // Вместо этого точечно обрабатываем только реально добавленные/изменённые узлы.
+    // Для главного окна browser.xhtml НЕ вешаем постоянный subtree/attribute MutationObserver:
+    // начальный runFull() выполняется на старте, а ленивые нативные меню/панели ребрендятся
+    // по событиям popupshowing / ViewShowing (нулевой CPU при движении мыши, прокрутке и вводе).
     if (isBrowserChrome) {
-      const pendingNodes = new Set();
-      let flushTimer = null;
-
-      const flushChromeNodes = () => {
-        flushTimer = null;
-        if (isTabDragActive(win)) {
-          if (pendingNodes.size > 0 && win) {
-            flushTimer = win.setTimeout(flushChromeNodes, 250);
+      if (win) {
+        const rebrandedStaticPopups = new WeakSet();
+        const DYNAMIC_POPUP_IDS = new Set([
+          "contentAreaContextMenu",
+          "tabContextMenu",
+          "placesContext",
+          "BMB_bookmarksPopup",
+          "appMenu-popup",
+          "appMenu-multiView",
+          "toolbar-context-menu",
+        ]);
+        const onChromeLazyShow = (ev) => {
+          const target = ev?.target;
+          if (!target || target.nodeType !== 1) return;
+          const id = target.id || "";
+          if (
+            id === "autoscroller" ||
+            id === "tab-preview-panel" ||
+            id === "lc-memory-saver-btn" ||
+            id === "appMenu-lc-memory-button" ||
+            id === "appMenu-lc-translate-button" ||
+            target.localName === "tooltip"
+          ) {
+            return;
           }
-          return;
-        }
-        if (doc.title && BRAND_DETECT_RE.test(doc.title)) {
-          doc.title = replaceBrandText(doc.title);
-        }
-        let budget = 60;
-        for (const n of Array.from(pendingNodes)) {
-          pendingNodes.delete(n);
-          if (--budget < 0) break;
-          if (!n || !n.isConnected) continue;
-          if (n.nodeType === 3) {
-            const cur = n.nodeValue;
-            const next = replaceBrandText(cur);
-            if (next !== cur) n.nodeValue = next;
-          } else if (n.nodeType === 1) {
-            rebrandElement(n);
+          const isDynamic =
+            DYNAMIC_POPUP_IDS.has(id) ||
+            id.startsWith("PanelUI-") ||
+            id.startsWith("appMenu-") ||
+            target.localName === "menupopup" ||
+            target.localName === "panelview";
+          if (!isDynamic) {
+            if (rebrandedStaticPopups.has(target)) return;
+            rebrandedStaticPopups.add(target);
           }
-        }
-      };
-
-      try {
-        const isMemSaverNode = (node) => {
-          if (!node) return false;
-          const el = node.nodeType === 1 ? node : node.parentElement;
-          return Boolean(
-            el &&
-              (el.id === "lc-memory-saver-btn" ||
-                el.id === "appMenu-lc-memory-button" ||
-                el.id === "appMenu-lc-translate-button" ||
-                el.id === "appMenu-popup" ||
-                (el.closest &&
-                  el.closest(
-                    "#lc-memory-saver-btn, #appMenu-lc-memory-button, #appMenu-lc-translate-button, #appMenu-popup"
-                  )))
-          );
-        };
-        const isWebTabNode = (node) => {
-          if (!node || node.nodeType !== 1) return false;
-          const tab =
-            node.localName === "tab"
-              ? node
-              : node.closest
-                ? node.closest("tab.tabbrowser-tab")
-                : null;
-          if (!tab) return false;
-          const spec = tab.linkedBrowser?.currentURI?.spec || "";
-          return spec.startsWith("http://") || spec.startsWith("https://");
-        };
-        const obs = new (win ? win.MutationObserver : MutationObserver)((records) => {
-          if (!chromeInitialFullDone || isTabDragActive(win)) return;
-          for (const rec of records) {
-            if (rec.type === "attributes" && rec.target) {
-              if (
-                (rec.attributeName === "label" ||
-                  rec.attributeName === "title" ||
-                  rec.attributeName === "value") &&
-                isWebTabNode(rec.target)
-              ) {
-                continue;
-              }
-              const attrVal =
-                rec.attributeName && rec.target.getAttribute
-                  ? rec.target.getAttribute(rec.attributeName)
-                  : "";
-              if (attrVal && BRAND_DETECT_RE.test(attrVal) && !isMemSaverNode(rec.target)) {
-                pendingNodes.add(rec.target);
-              }
-            } else if (rec.type === "childList") {
-              for (const added of rec.addedNodes) {
-                if (!added) continue;
-                if (added.nodeType === 3) {
-                  const text = added.nodeValue || "";
-                  if (text && BRAND_DETECT_RE.test(text) && !isMemSaverNode(added)) {
-                    pendingNodes.add(added);
-                  }
-                } else if (added.nodeType === 1) {
-                  let needsRebrand = false;
-                  if (added.getAttribute) {
-                    for (const a of ["label", "value", "title", "aria-label"]) {
-                      const v = added.getAttribute(a);
-                      if (v && BRAND_DETECT_RE.test(v)) {
-                        needsRebrand = true;
-                        break;
-                      }
-                    }
-                    if (
-                      !needsRebrand &&
-                      (isBrandIconUrl(added.getAttribute("src")) ||
-                        isBrandIconUrl(added.getAttribute("image")))
-                    ) {
-                      needsRebrand = true;
-                    }
-                  }
-                  if (!needsRebrand && added.childNodes && added.childNodes.length <= 16) {
-                    for (let ci = 0; ci < added.childNodes.length; ci++) {
-                      const ch = added.childNodes[ci];
-                      if (ch && ch.nodeType === 3) {
-                        const tv = ch.nodeValue || "";
-                        if (tv && BRAND_DETECT_RE.test(tv)) {
-                          needsRebrand = true;
-                          break;
-                        }
-                      }
-                    }
-                  }
-                  if (needsRebrand && !isMemSaverNode(added)) {
-                    pendingNodes.add(added);
-                  }
-                }
-              }
+          queueMicrotask(() => {
+            if (!win.closed && target.isConnected) {
+              rebrandSubtree(target);
             }
-          }
-          if (pendingNodes.size > 0 && !flushTimer && win) {
-            flushTimer = win.setTimeout(flushChromeNodes, 220);
-          }
-        });
-        startChromeObserver = () => {
-          try {
-            if (doc.documentElement && (!win || !win.closed)) {
-              obs.observe(doc.documentElement, {
-                childList: true,
-                subtree: true,
-                attributes: true,
-                attributeFilter: ["label", "value", "title"],
-              });
-            }
-          } catch {}
+          });
         };
-        if (chromeInitialFullDone) {
-          startChromeObserver();
-        }
-      } catch {}
+        doc.addEventListener("popupshowing", onChromeLazyShow, false);
+        doc.addEventListener("ViewShowing", onChromeLazyShow, false);
+        win.addEventListener(
+          "unload",
+          () => {
+            try { doc.removeEventListener("popupshowing", onChromeLazyShow, false); } catch {}
+            try { doc.removeEventListener("ViewShowing", onChromeLazyShow, false); } catch {}
+          },
+          { once: true }
+        );
+      }
       return;
     }
 
@@ -1130,25 +1557,100 @@
       return;
     }
 
-    let scheduled = false;
-    const schedule = () => {
-      if (scheduled || !win) return;
-      scheduled = true;
-      win.setTimeout(() => {
-        scheduled = false;
-        runFull();
-      }, 220);
+    const pendingNodes = new Set();
+    const pendingAttrNodes = new Set();
+    let flushTimer = null;
+    let secObs = null;
+
+    const flushSecondaryNodes = () => {
+      flushTimer = null;
+      if (!win || win.closed) return;
+      if (doc.title && BRAND_DETECT_RE.test(doc.title)) {
+        doc.title = replaceBrandText(doc.title);
+      }
+      let budget = 60;
+      for (const n of Array.from(pendingAttrNodes)) {
+        pendingAttrNodes.delete(n);
+        if (--budget < 0) break;
+        if (!n || !n.isConnected || isProtectedAddonNode(n)) continue;
+        if (n.nodeType === 1) {
+          rebrandElement(n, true);
+        }
+      }
+      for (const n of Array.from(pendingNodes)) {
+        pendingNodes.delete(n);
+        if (--budget < 0) break;
+        if (!n || !n.isConnected || isProtectedAddonNode(n)) continue;
+        if (n.nodeType === 3) {
+          const cur = n.nodeValue;
+          const next = replaceBrandText(cur);
+          if (next !== cur) n.nodeValue = next;
+        } else if (n.nodeType === 1) {
+          rebrandSubtree(n);
+        }
+      }
+      if ((pendingNodes.size > 0 || pendingAttrNodes.size > 0) && !flushTimer && win && !win.closed) {
+        flushTimer = win.setTimeout(flushSecondaryNodes, 180);
+      }
+    };
+
+    const scheduleSecondaryFlush = () => {
+      if (flushTimer || !win || win.closed) return;
+      flushTimer = win.setTimeout(flushSecondaryFlush, 220);
     };
 
     try {
-      const obs = new (win ? win.MutationObserver : MutationObserver)(() => schedule());
+      secObs = new (win ? win.MutationObserver : MutationObserver)((records) => {
+        if (!win || win.closed) return;
+        let relevant = false;
+        for (const rec of records) {
+          if (rec.type === "attributes" && rec.target) {
+            if (isProtectedAddonNode(rec.target)) continue;
+            const attrVal =
+              rec.attributeName && rec.target.getAttribute
+                ? rec.target.getAttribute(rec.attributeName)
+                : "";
+            if (
+              attrVal &&
+              (BRAND_DETECT_RE.test(attrVal) ||
+                ((rec.attributeName === "src" || rec.attributeName === "image") &&
+                  isBrandIconUrl(attrVal)))
+            ) {
+              if (pendingAttrNodes.size < 250) pendingAttrNodes.add(rec.target);
+              relevant = true;
+            }
+          } else if (rec.type === "childList") {
+            for (const added of rec.addedNodes) {
+              if (!added || isProtectedAddonNode(added)) continue;
+              if (added.nodeType === 1 || added.nodeType === 3) {
+                if (pendingNodes.size < 250) pendingNodes.add(added);
+                relevant = true;
+              }
+            }
+          }
+        }
+        if (relevant) scheduleSecondaryFlush();
+      });
       if (doc.documentElement) {
-        obs.observe(doc.documentElement, {
+        secObs.observe(doc.documentElement, {
           childList: true,
           subtree: true,
           attributes: true,
-          attributeFilter: ["label", "value", "src", "image", "title"],
+          attributeFilter: ["label", "value", "src", "image", "title", "tooltiptext"],
         });
+      }
+      if (win) {
+        win.addEventListener(
+          "unload",
+          () => {
+            if (flushTimer) {
+              try { win.clearTimeout(flushTimer); } catch {}
+              flushTimer = null;
+            }
+            try { secObs?.disconnect(); } catch {}
+          },
+          { once: true }
+        );
       }
     } catch {}
   }
@@ -1160,7 +1662,7 @@
 
   async function getCachedProcInfo(force = false) {
     const now = Date.now();
-    if (!force && cachedProcInfo && now - cachedProcTime < 1200) {
+    if (!force && cachedProcInfo && now - cachedProcTime < 4000) {
       return cachedProcInfo;
     }
     if (pendingProcPromise) {
@@ -1371,7 +1873,7 @@
     if (tab.soundPlaying || tab.hasAttribute("soundplaying")) return false;
     try {
       const uri = tab.linkedBrowser?.currentURI?.spec || "";
-      if (uri.startsWith("http://127.0.0.1:8765")) return false;
+      if (uri.startsWith(LC_SERVER_ORIGIN) || uri.startsWith("http://127.0.0.1:8765")) return false;
       if (uri === "about:blank" || uri === "about:newtab" || uri === "about:home") return false;
     } catch {}
     return true;
@@ -1383,6 +1885,11 @@
     if (tab.hasAttribute("pending") || !tab.linkedPanel) return false;
     if (isTabAlwaysActive(tab)) return false;
     try {
+      const ownerWin = tab.ownerGlobal;
+      if (!ownerWin || ownerWin.closed || ownerWin.windowState === ownerWin.STATE_MINIMIZED) {
+        return false;
+      }
+      if (areAllBrowserWindowsMinimized()) return false;
       const uri = tab.linkedBrowser?.currentURI?.spec || "";
       if (!/^https?:\/\//i.test(uri)) return false;
       if (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(uri)) return false;
@@ -1395,7 +1902,7 @@
   // Мягкая заморозка вкладки БЕЗ перезагрузки страницы и потери несохранённых данных:
   // переводит docShell вкладки в неактивное состояние и освобождает WebRender-слои (`preserveLayers(false)`),
   // благодаря чему сохраняются DOM, формы, лёгкое TCP/WebSocket соединение и мгновенное переключение обратно!
-  async function softFreezeTab(win, tab, procInfoOverride = null) {
+  async function softFreezeTab(win, tab, procInfoOverride = null, skipStats = false) {
     if (!tab || !win?.gBrowser || tab.closing || isTabAlwaysActive(tab)) {
       return false;
     }
@@ -1412,13 +1919,15 @@
       }
       tab.setAttribute("lc-soft-frozen", "true");
       tab.setAttribute("lc-sleeping", "true");
-      getSingleTabEstimatedBytes(win, tab, procInfoOverride)
-        .then((savedBytes) => {
-          if (savedBytes > 0 && tab.hasAttribute("lc-soft-frozen")) {
-            tab.__lcSavedRamBytes = savedBytes;
-          }
-        })
-        .catch(() => {});
+      if (!skipStats && win.windowState !== win.STATE_MINIMIZED) {
+        getSingleTabEstimatedBytes(win, tab, procInfoOverride)
+          .then((savedBytes) => {
+            if (savedBytes > 0 && tab.hasAttribute("lc-soft-frozen")) {
+              tab.__lcSavedRamBytes = savedBytes;
+            }
+          })
+          .catch(() => {});
+      }
       return true;
     } catch {
       return false;
@@ -1427,7 +1936,13 @@
 
   function wakeSoftFrozenTab(tab) {
     if (!tab) return;
-    if (!tab.hasAttribute("lc-soft-frozen") && !tab.hasAttribute("lc-sleeping")) return;
+    if (
+      !tab.hasAttribute("lc-soft-frozen") &&
+      !tab.hasAttribute("lc-sleeping") &&
+      !tab.hasAttribute("lc-min-deactivated")
+    ) {
+      return;
+    }
     try {
       const br = tab.linkedBrowser;
       if (br) {
@@ -1436,6 +1951,7 @@
     } catch {}
     tab.removeAttribute("lc-soft-frozen");
     tab.removeAttribute("lc-sleeping");
+    tab.removeAttribute("lc-min-deactivated");
     delete tab.__lcSavedRamBytes;
   }
 
@@ -1464,7 +1980,8 @@
       }
     }
 
-    // Фоллбэк: ChromeUtils.requestProcInfo(), только если Rust-движок недоступен
+    // Фоллбэк: ChromeUtils.requestProcInfo(), только если Rust-движок недоступен и нет активного звука
+    if (hasAnyAudibleTab()) return 0;
     const info = procInfo || (await getCachedProcInfo());
     if (!info || pid === info.pid) return 0;
     const child = (info.children || []).find((c) => c.pid === pid);
@@ -1472,19 +1989,36 @@
     return shared > 1 ? Math.round(child.memory / shared) : child.memory;
   }
 
-  async function discardTabWithStats(win, tab, procInfoOverride = null) {
-    if (!tab || !win.gBrowser || typeof win.gBrowser.discardBrowser !== "function") {
+  async function discardTabWithStats(win, tab, procInfoOverride = null, skipStats = false, opts = {}) {
+    if (!tab || !win?.gBrowser || typeof win.gBrowser.discardBrowser !== "function") {
+      return false;
+    }
+    // Никогда не выгружаем вкладки при свёрнутом окне, а также активные, звуковые, закреплённые и alwaysActive
+    if (
+      win.windowState === win.STATE_MINIMIZED ||
+      areAllBrowserWindowsMinimized() ||
+      tab.pinned ||
+      tab.closing ||
+      tab.soundPlaying ||
+      tab.hasAttribute("soundplaying") ||
+      isTabAlwaysActive(tab)
+    ) {
       return false;
     }
     if (tab.selected) {
+      if (!opts?.allowSwitchSelected) {
+        return false;
+      }
       // Если пользователь вручную выгрузил активную вкладку — переключаемся на соседнюю
       const other = Array.from(win.gBrowser.tabs).find((t) => t !== tab && !t.closing);
       if (!other) return false;
       win.gBrowser.selectedTab = other;
     }
-    const savedBytes = await getSingleTabEstimatedBytes(win, tab, procInfoOverride);
-    if (savedBytes > 0) {
-      tab.__lcSavedRamBytes = savedBytes;
+    if (!skipStats && win.windowState !== win.STATE_MINIMIZED) {
+      const savedBytes = await getSingleTabEstimatedBytes(win, tab, procInfoOverride);
+      if (savedBytes > 0) {
+        tab.__lcSavedRamBytes = savedBytes;
+      }
     }
     try {
       win.gBrowser.discardBrowser(tab);
@@ -1522,26 +2056,75 @@
     } catch {}
   }
 
-  async function fetchOsWorkingSet(procInfo) {
+  const MINIMIZE_MEMORY_COOLDOWN_MS = 45000;
+  let lastMinimizeMemoryUsageAt = 0;
+  let minimizeMemoryUsageInFlight = false;
+
+  function isAnyTabDragActive() {
     try {
-      const info = procInfo || (await getCachedProcInfo(false));
-      if (!info) return null;
-      const pids = [];
-      if (info.pid) pids.push(info.pid);
-      for (const c of info.children || []) {
-        if (c.pid) pids.push(c.pid);
+      for (const bw of Services.wm.getEnumerator("navigator:browser")) {
+        if (bw && !bw.closed && isTabDragActive(bw)) return true;
       }
-      if (pids.length === 0) return null;
-      const resp = await fetch("http://127.0.0.1:8765/api/system/memory-stats", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pids }),
+    } catch {}
+    return false;
+  }
+
+  async function minimizeMemoryUsageSafe(reason = "manual") {
+    if (minimizeMemoryUsageInFlight) return false;
+    if (
+      areAllBrowserWindowsMinimized() &&
+      reason !== "manual" &&
+      reason !== "tray_minimize"
+    ) {
+      return false;
+    }
+    const now = Date.now();
+    if (now - lastMinimizeMemoryUsageAt < MINIMIZE_MEMORY_COOLDOWN_MS) {
+      return false;
+    }
+    if (
+      hasAnyAudibleTab() ||
+      isAnyActiveVideo() ||
+      isAnyTabDragActive() ||
+      isAnyBrowserWindowLoading()
+    ) {
+      return false;
+    }
+    let memMgr = null;
+    try {
+      memMgr = Cc["@mozilla.org/memory-reporter-manager;1"].getService(Ci.nsIMemoryReporterManager);
+    } catch {}
+    if (!memMgr || typeof memMgr.minimizeMemoryUsage !== "function") {
+      return false;
+    }
+    minimizeMemoryUsageInFlight = true;
+    lastMinimizeMemoryUsageAt = now;
+    try {
+      return await new Promise((resolve) => {
+        let settled = false;
+        let safetyTimer = null;
+        const finish = (ok) => {
+          if (settled) return;
+          settled = true;
+          if (safetyTimer) {
+            try { safetyTimer.cancel(); } catch {}
+            safetyTimer = null;
+          }
+          lastMinimizeMemoryUsageAt = Date.now();
+          resolve(ok);
+        };
+        try {
+          safetyTimer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+          safetyTimer.initWithCallback(() => finish(true), 4000, Ci.nsITimer.TYPE_ONE_SHOT);
+        } catch {}
+        try {
+          memMgr.minimizeMemoryUsage(() => finish(true));
+        } catch {
+          finish(false);
+        }
       });
-      if (!resp.ok) return null;
-      const data = await resp.json();
-      return Number.isFinite(data.working_set_bytes) ? data.working_set_bytes : null;
-    } catch {
-      return null;
+    } finally {
+      minimizeMemoryUsageInFlight = false;
     }
   }
 
@@ -1680,8 +2263,36 @@
     }
   }
 
+  function isExternalThemeActive(doc) {
+    try {
+      const activeId = Services.prefs.getStringPref(
+        "extensions.activeThemeID",
+        "default-theme@mozilla.org"
+      );
+      if (activeId && activeId !== "default-theme@mozilla.org") {
+        return true;
+      }
+      const root = doc?.documentElement;
+      if (root && root.hasAttribute("lwtheme")) {
+        const effId = root.getAttribute("theme-effective-id");
+        if (effId && effId !== "default-theme@mozilla.org") {
+          return true;
+        }
+      }
+    } catch {}
+    return false;
+  }
+
   function applyBrowserThemeToDoc(doc, mode) {
     if (!doc || !doc.documentElement) return;
+    const isExtTheme = isExternalThemeActive(doc);
+    if (isExtTheme) {
+      if (doc.documentElement.getAttribute("data-lc-external-theme") !== "true") {
+        doc.documentElement.setAttribute("data-lc-external-theme", "true");
+      }
+    } else if (doc.documentElement.hasAttribute("data-lc-external-theme")) {
+      doc.documentElement.removeAttribute("data-lc-external-theme");
+    }
     if (!mode || mode === "system") {
       doc.documentElement.removeAttribute("data-lc-theme");
     } else {
@@ -1689,6 +2300,46 @@
     }
     syncBrandIconCssOnDoc(doc);
   }
+
+  function syncExternalThemeStateEverywhere() {
+    try {
+      const mode = getActiveBrowserTheme();
+      let anyExternal = isExternalThemeActive(null);
+      for (const bw of Services.wm.getEnumerator("navigator:browser")) {
+        if (!bw || bw.closed || !bw.document) continue;
+        if (isExternalThemeActive(bw.document)) anyExternal = true;
+        applyBrowserThemeToDoc(bw.document, mode);
+        try {
+          for (const t of bw.gBrowser?.tabs || []) {
+            const cdoc = t.linkedBrowser?.contentDocument;
+            if (cdoc) applyBrowserThemeToDoc(cdoc, mode);
+          }
+        } catch {}
+      }
+      if (Services.ppmm?.initialProcessData) {
+        Services.ppmm.initialProcessData.lcExternalThemeActive = anyExternal;
+      }
+      if (Services.ppmm && typeof Services.ppmm.broadcastAsyncMessage === "function") {
+        Services.ppmm.broadcastAsyncMessage("LittleChrome:ExternalTheme", {
+          active: anyExternal,
+        });
+      }
+    } catch {}
+  }
+
+  try {
+    Services.prefs.addObserver("extensions.activeThemeID", () => {
+      Services.tm.dispatchToMainThread(syncExternalThemeStateEverywhere);
+    });
+    Services.obs.addObserver(
+      {
+        observe() {
+          Services.tm.dispatchToMainThread(syncExternalThemeStateEverywhere);
+        },
+      },
+      "lightweight-theme-styling-update"
+    );
+  } catch {}
 
   function applyBrowserThemePrefs(mode) {
     const clean = ["system", "dark", "light", "amoled", "midnight", "emerald"].includes(mode) ? mode : "system";
@@ -1754,7 +2405,7 @@
   // ==================== ПОИСКОВЫЕ СИСТЕМЫ: TOR И ИНКОГНИТО ТОЛЬКО DDG/TOR ====================
   const PREF_SEARCH_ENGINES_VERSION = "littlechrome.searchEnginesVersion";
   const SEARCH_ENGINES_VERSION = 7;
-  const TOR_SEARCH_URL = "http://127.0.0.1:8765/tor?q={searchTerms}";
+  const TOR_SEARCH_URL = `${LC_SERVER_ORIGIN}/tor?q={searchTerms}`;
   let searchEnginesInitInFlight = null;
   let searchEnginesLazyDone = false;
 
@@ -1825,7 +2476,7 @@
         if (torEngine) {
           // Мигрируем Tor на локальный Tor шлюз (поиск через сеть Tor)
           const oldSpec = String(torEngine.getSubmission?.("test")?.uri?.spec || "");
-          if (!oldSpec.includes("127.0.0.1:8765/tor")) {
+          if (!oldSpec.startsWith(`${LC_SERVER_ORIGIN}/tor`)) {
             try { await ss.removeEngine(torEngine); } catch {}
             torEngine = null;
           }
@@ -2477,6 +3128,17 @@
             }, 30);
           });
           obs.observe(list, { childList: true, subtree: false });
+          win.addEventListener(
+            "unload",
+            () => {
+              if (listDebounce) {
+                try { win.clearTimeout(listDebounce); } catch {}
+                listDebounce = null;
+              }
+              try { obs.disconnect(); } catch {}
+            },
+            { once: true }
+          );
         }
         decorateUrlbarSearchSwitcher(win);
       };
@@ -2681,8 +3343,26 @@
           }
           if (list && !list.__lcHooked) {
             list.__lcHooked = true;
-            const obs = new win.MutationObserver(() => filterIncognitoUrlbarSearchSwitcher(win));
+            let incogDebounce = null;
+            const obs = new win.MutationObserver(() => {
+              if (incogDebounce || win.closed) return;
+              incogDebounce = win.setTimeout(() => {
+                incogDebounce = null;
+                if (!win.closed) filterIncognitoUrlbarSearchSwitcher(win);
+              }, 30);
+            });
             obs.observe(list, { childList: true, subtree: false });
+            win.addEventListener(
+              "unload",
+              () => {
+                if (incogDebounce) {
+                  try { win.clearTimeout(incogDebounce); } catch {}
+                  incogDebounce = null;
+                }
+                try { obs.disconnect(); } catch {}
+              },
+              { once: true }
+            );
           }
           filterIncognitoUrlbarSearchSwitcher(win);
         };
@@ -2800,17 +3480,48 @@
     }
   }
 
+  const bootstrapActiveTimers = new Set();
+  function scheduleBootstrapTimeout(fn, delayMs, preferredWin = null) {
+    const ms = Math.max(0, Math.round(Number(delayMs) || 0));
+    try {
+      const w =
+        preferredWin && !preferredWin.closed && typeof preferredWin.setTimeout === "function"
+          ? preferredWin
+          : findReadyBrowserWindow() || Services.wm.getMostRecentWindow("navigator:browser");
+      if (w && !w.closed && typeof w.setTimeout === "function") {
+        w.setTimeout(fn, ms);
+        return;
+      }
+    } catch {}
+    try {
+      const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+      bootstrapActiveTimers.add(timer);
+      timer.initWithCallback(
+        () => {
+          bootstrapActiveTimers.delete(timer);
+          try { fn(); } catch {}
+        },
+        ms,
+        Ci.nsITimer.TYPE_ONE_SHOT
+      );
+      return;
+    } catch {}
+    try {
+      Services.tm.dispatchToMainThread(() => {
+        try { fn(); } catch {}
+      });
+    } catch {}
+  }
+
   function sleepMs(ms) {
     return new Promise((resolve) => {
-      const w = Services.wm.getMostRecentWindow("navigator:browser");
-      if (w) w.setTimeout(resolve, ms);
-      else resolve();
+      scheduleBootstrapTimeout(resolve, ms);
     });
   }
 
   async function startThemeSyncLoop() {
     try {
-      const resp = await fetch("http://127.0.0.1:8765/api/system/theme");
+      const resp = await fetch(`${LC_SERVER_ORIGIN}/api/system/theme`);
       if (resp.ok) {
         applyUrlbarThemeEverywhere(await resp.json());
       }
@@ -2820,7 +3531,7 @@
       while (true) {
         try {
           const resp = await fetch(
-            `http://127.0.0.1:8765/api/system/theme/wait?v=${currentTheme.version || 0}`
+            `${LC_SERVER_ORIGIN}/api/system/theme/wait?v=${currentTheme.version || 0}`
           );
           if (resp.ok) {
             const next = await resp.json();
@@ -2846,7 +3557,7 @@
 
   async function openWindowsDefaultBrowserSettings(prefsDoc) {
     try {
-      await fetch("http://127.0.0.1:8765/api/system/default-browser/open", {
+      await fetch(`${LC_SERVER_ORIGIN}/api/system/default-browser/open`, {
         method: "POST",
         cache: "no-store",
       });
@@ -2880,7 +3591,7 @@
               };
               svc.setDefaultBrowser = async function (...args) {
                 try {
-                  const r = await fetch("http://127.0.0.1:8765/api/system/default-browser/open", {
+                  const r = await fetch(`${LC_SERVER_ORIGIN}/api/system/default-browser/open`, {
                     method: "POST",
                     cache: "no-store",
                   });
@@ -3086,7 +3797,7 @@
     }
     const req = (async () => {
       try {
-        const resp = await fetch("http://127.0.0.1:8765/api/system/default-browser", {
+        const resp = await fetch(`${LC_SERVER_ORIGIN}/api/system/default-browser`, {
           cache: "no-store",
         });
         if (resp.ok) {
@@ -3260,7 +3971,7 @@
 
   async function refreshActiveCustomIcon() {
     try {
-      const resp = await fetch("http://127.0.0.1:8765/api/system/icon", { cache: "no-store" });
+      const resp = await fetch(`${LC_SERVER_ORIGIN}/api/system/icon`, { cache: "no-store" });
       if (resp.ok) {
         const data = await resp.json();
         if (data && data.ok) {
@@ -3472,8 +4183,8 @@
       const applyPayload = (payload, isReset = false) =>
         applyIconEndpoint(
           isReset
-            ? "http://127.0.0.1:8765/api/system/icon/reset"
-            : "http://127.0.0.1:8765/api/system/icon",
+            ? `${LC_SERVER_ORIGIN}/api/system/icon/reset`
+            : `${LC_SERVER_ORIGIN}/api/system/icon`,
           isReset ? {} : payload,
           isReset ? "default" : "custom"
         );
@@ -3483,7 +4194,7 @@
           return applyPayload(null, true);
         }
         return applyIconEndpoint(
-          "http://127.0.0.1:8765/api/system/icon/preset",
+          `${LC_SERVER_ORIGIN}/api/system/icon/preset`,
           { preset_id: presetId },
           presetId
         );
@@ -3519,7 +4230,7 @@
         if (panel.__lcPresetsLoaded || panel.__lcPresetsLoading) return;
         panel.__lcPresetsLoading = true;
         try {
-          const resp = await fetch("http://127.0.0.1:8765/api/system/icon/presets", {
+          const resp = await fetch(`${LC_SERVER_ORIGIN}/api/system/icon/presets`, {
             cache: "no-store",
           });
           if (resp.ok) {
@@ -3640,6 +4351,307 @@
 
   // ==================== 3.1 НАТИВНЫЙ RUST-ДВИЖОК ПАМЯТИ GECKO ====================
   let lastEngineContextJson = "";
+  let lastActiveMonitorHz = -1;
+  let lastAppliedFrameRate = null;
+  const activeVideoByBcId = new Map();
+  let fallbackProcessVideoPlaying = false;
+  let softGcTrimTimer = null;
+  let softGcTrimWin = null;
+  let lastUserActivityAt = Date.now();
+  function getWindowUserIdleMs() {
+    try {
+      const idleSvc = Cc["@mozilla.org/widget/useridleservice;1"]?.getService(
+        Ci.nsIUserIdleService
+      );
+      if (idleSvc && typeof idleSvc.idleTime === "number" && Number.isFinite(idleSvc.idleTime)) {
+        return Math.max(0, idleSvc.idleTime);
+      }
+    } catch {}
+    return Math.max(0, Date.now() - lastUserActivityAt);
+  }
+  let lastRustEngineSeenAt = 0;
+  let lastQuitResumeAt = 0;
+  let lastQuitResumeWasSync = false;
+  let softGcCheckInFlight = false;
+
+  function computeTopUrlHash(rawUri) {
+    const s = String(rawUri || "").trim();
+    if (!s) return null;
+    let key = "";
+    try {
+      const u = new URL(s);
+      if (u.origin && u.origin !== "null") {
+        key = `${u.origin}${u.pathname}`;
+      } else {
+        key = s.split("#")[0];
+      }
+    } catch {
+      key = s.split("#")[0];
+    }
+    let h = 2166136261;
+    for (let i = 0; i < key.length; i++) {
+      h ^= key.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function isWindowActiveVideoPlaying(win) {
+    if (!win || win.closed) return false;
+    try {
+      if (win.document && win.document.fullscreenElement) return true;
+      const selBcId = win.gBrowser?.selectedBrowser?.browsingContext?.id;
+      if (typeof selBcId === "number" && selBcId > 0 && activeVideoByBcId.get(selBcId)) {
+        return true;
+      }
+    } catch {}
+    return fallbackProcessVideoPlaying;
+  }
+
+  function isAnyActiveVideo() {
+    if (fallbackProcessVideoPlaying || activeVideoByBcId.size > 0) return true;
+    try {
+      for (const bw of Services.wm.getEnumerator("navigator:browser")) {
+        if (bw && !bw.closed && bw.document?.fullscreenElement) return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function isAnyBrowserWindowLoading() {
+    try {
+      for (const bw of Services.wm.getEnumerator("navigator:browser")) {
+        if (bw && !bw.closed && bw.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument) {
+          return true;
+        }
+      }
+    } catch {}
+    return false;
+  }
+
+  try {
+    if (Services.ppmm && typeof Services.ppmm.addMessageListener === "function") {
+      Services.ppmm.addMessageListener("LittleChrome:VideoState", (msg) => {
+        const data = msg && msg.data ? msg.data : null;
+        if (!data) return;
+        const playing = Boolean(data.playing);
+        if (typeof data.bcId === "number" && data.bcId > 0) {
+          if (playing) activeVideoByBcId.set(data.bcId, true);
+          else activeVideoByBcId.delete(data.bcId);
+        } else {
+          fallbackProcessVideoPlaying = playing;
+        }
+        const activeWin = getActiveVisibleBrowserWindow();
+        if (activeWin && !activeWin.closed) {
+          const selBcId = activeWin.gBrowser?.selectedBrowser?.browsingContext?.id;
+          if (data.bcId == null || selBcId === data.bcId) {
+            pushEngineContext(activeWin);
+          }
+        }
+      });
+    }
+  } catch {}
+
+  try {
+    const curFps = Services.prefs.getIntPref("layout.frame_rate", -1);
+    if (curFps >= 0 && curFps < 15) {
+      Services.prefs.setIntPref("layout.frame_rate", -1);
+    }
+    const curThrottled = Services.prefs.getIntPref("layout.throttled_frame_rate", 60);
+    if (curThrottled > 0 && curThrottled < 15) {
+      Services.prefs.setIntPref("layout.throttled_frame_rate", 30);
+    }
+  } catch {}
+
+  function applyTargetFrameRate(fps) {
+    if (!Number.isInteger(fps)) return;
+    // НИКОГДА не ставим layout.frame_rate = 1 (или < 15): это запирает RefreshDriver на 1000 мс
+    // и вызывает 1-секундный зум при выходе из свёрнутого режима.
+    // Для родной герцовки монитора обязательно ставим `-1` (Hardware VSync)!
+    const effectiveFps =
+      fps === -1 ||
+      (fps >= 0 && fps < 15) ||
+      (lastActiveMonitorHz > 0 && fps >= lastActiveMonitorHz)
+        ? -1
+        : fps;
+    if (lastAppliedFrameRate === effectiveFps) return;
+    lastAppliedFrameRate = effectiveFps;
+    try {
+      if (Services.prefs.getIntPref("layout.frame_rate", -1) !== effectiveFps) {
+        Services.prefs.setIntPref("layout.frame_rate", effectiveFps);
+      }
+    } catch {}
+  }
+
+  function requestEngineResumeOnQuit(allowSync = false, force = false, preferredWin = null) {
+    const now = Date.now();
+    if (!force && now - lastQuitResumeAt < 400 && (!allowSync || lastQuitResumeWasSync)) return;
+    lastQuitResumeAt = now;
+    const url = `${LC_SERVER_ORIGIN}/api/engine/resume`;
+    if (allowSync) {
+      try {
+        const w =
+          (preferredWin && !preferredWin.closed ? preferredWin : null) ||
+          Services.wm.getMostRecentWindow("navigator:browser") ||
+          Services.appShell?.hiddenDOMWindow;
+        if (w && typeof w.XMLHttpRequest === "function") {
+          const xhr = new w.XMLHttpRequest();
+          xhr.open("POST", url, false);
+          xhr.setRequestHeader("Content-Type", "application/json");
+          xhr.send("{}");
+          lastQuitResumeWasSync = xhr.status >= 200 && xhr.status < 400;
+          return;
+        }
+      } catch {}
+    }
+    lastQuitResumeWasSync = false;
+    try {
+      const w =
+        (preferredWin && !preferredWin.closed ? preferredWin : null) ||
+        Services.wm.getMostRecentWindow("navigator:browser") ||
+        Services.appShell?.hiddenDOMWindow;
+      if (w?.navigator && typeof w.navigator.sendBeacon === "function") {
+        w.navigator.sendBeacon(url, "{}");
+      }
+    } catch {}
+    try {
+      fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+        keepalive: true,
+      }).catch(() => {});
+    } catch {}
+  }
+
+  function applyMinimizedTabStates(bw) {
+    if (!bw || bw.closed || !bw.gBrowser) return;
+    try {
+      for (const tab of Array.from(bw.gBrowser.tabs || [])) {
+        if (!tab || tab.closing || tab.hasAttribute("pending") || !tab.linkedPanel) continue;
+        const br = tab.linkedBrowser;
+        if (!br) continue;
+        const isSelected = Boolean(tab.selected);
+        const isAudible = Boolean(tab.soundPlaying || tab.hasAttribute("soundplaying"));
+        if (isSelected) {
+          // R3: активная выбранная вкладка сохраняет docShellIsActive и WebRender-слои,
+          // чтобы первый кадр при восстановлении имел точный масштаб и размер окна.
+          try { br.docShellIsActive = true; } catch {}
+          try { br.preserveLayers?.(true); } catch {}
+          tab.removeAttribute("lc-min-deactivated");
+        } else if (isAudible) {
+          // Звуковые фоновые вкладки (Spotify и др.): ТОЛЬКО preserveLayers(false), НИКОГДА не ставим docShellIsActive = false!
+          try { br.docShellIsActive = true; } catch {}
+          try { br.preserveLayers?.(false); } catch {}
+          tab.removeAttribute("lc-min-deactivated");
+        } else {
+          // Незвуковые фоновые вкладки: гасим docShell и сбрасываем слои без перезагрузки
+          try { br.docShellIsActive = false; } catch {}
+          try { br.preserveLayers?.(false); } catch {}
+          tab.setAttribute("lc-min-deactivated", "true");
+        }
+      }
+    } catch {}
+  }
+
+  function restoreWindowActiveTab(bw) {
+    if (!bw || bw.closed || !bw.gBrowser) return;
+    try {
+      const selTab = bw.gBrowser.selectedTab;
+      if (selTab && !selTab.closing && !selTab.hasAttribute("pending") && selTab.linkedPanel) {
+        wakeSoftFrozenTab(selTab);
+        selTab.removeAttribute("lc-min-deactivated");
+        const br = selTab.linkedBrowser;
+        if (br) {
+          try { br.docShellIsActive = true; } catch {}
+          try { br.preserveLayers?.(true); } catch {}
+          try { br.focus?.(); } catch {}
+        }
+      }
+      for (const tab of Array.from(bw.gBrowser.tabs || [])) {
+        if (!tab || tab.closing || tab.hasAttribute("pending") || !tab.linkedPanel) continue;
+        const isAudible = Boolean(tab.soundPlaying || tab.hasAttribute("soundplaying"));
+        if (isAudible || isTabAlwaysActive(tab)) {
+          wakeSoftFrozenTab(tab);
+          tab.removeAttribute("lc-min-deactivated");
+          const br = tab.linkedBrowser;
+          if (br) {
+            try { br.docShellIsActive = true; } catch {}
+            try { br.preserveLayers?.(true); } catch {}
+          }
+        }
+      }
+    } catch {}
+  }
+
+  try {
+    const quitResetFrameRateObserver = {
+      observe(subject, topic) {
+        try {
+          lastAppliedFrameRate = -1;
+          Services.prefs.setIntPref("layout.frame_rate", -1);
+        } catch {}
+        requestEngineResumeOnQuit(
+          (topic === "browser-lastwindow-close-requested" ||
+            topic === "quit-application-requested" ||
+            topic === "quit-application-granted") &&
+            areAllBrowserWindowsMinimized()
+        );
+      },
+    };
+    Services.obs.addObserver(quitResetFrameRateObserver, "browser-lastwindow-close-requested");
+    Services.obs.addObserver(quitResetFrameRateObserver, "quit-application-requested");
+    Services.obs.addObserver(quitResetFrameRateObserver, "quit-application-granted");
+  } catch {}
+
+  function syncInitialDisplayHz() {
+    try {
+      return fetch(`${LC_SERVER_ORIGIN}/api/system/display-hz`, { cache: "no-store" })
+        .then((r) => (r && r.ok ? r.json() : null))
+        .then((data) => {
+          if (data && data.ok) {
+            lastRustEngineSeenAt = Date.now();
+            if (Number.isInteger(data.monitor_hz) && data.monitor_hz > 0) {
+              lastActiveMonitorHz = data.monitor_hz;
+            }
+            if (Number.isInteger(data.target_fps)) {
+              applyTargetFrameRate(data.target_fps);
+            }
+          }
+          return data;
+        })
+        .catch(() => null);
+    } catch {
+      return Promise.resolve(null);
+    }
+  }
+
+  function getActiveVisibleBrowserWindow(preferredWin = null) {
+    try {
+      const focusedWin = Services.focus?.activeWindow;
+      if (
+        focusedWin &&
+        !focusedWin.closed &&
+        focusedWin.document?.documentElement?.getAttribute("windowtype") === "navigator:browser" &&
+        focusedWin.windowState !== focusedWin.STATE_MINIMIZED
+      ) {
+        return focusedWin;
+      }
+      if (
+        preferredWin &&
+        !preferredWin.closed &&
+        preferredWin.windowState !== preferredWin.STATE_MINIMIZED
+      ) {
+        return preferredWin;
+      }
+      for (const w of Services.wm.getEnumerator("navigator:browser")) {
+        if (w && !w.closed && w.windowState !== w.STATE_MINIMIZED) {
+          return w;
+        }
+      }
+    } catch {}
+    return preferredWin || Services.wm.getMostRecentWindow("navigator:browser");
+  }
 
   function getParentOsPid() {
     try {
@@ -3665,6 +4677,7 @@
       u.startsWith("about:home#") ||
       u.startsWith("about:newtab?") ||
       u.startsWith("about:newtab#") ||
+      u.startsWith(LC_SERVER_ORIGIN.toLowerCase()) ||
       u.startsWith("http://127.0.0.1:8765") ||
       u.startsWith("http://localhost:8765")
     );
@@ -3672,7 +4685,11 @@
 
   function pushEngineContext(win, overrides = {}) {
     try {
-      const targetWin = win || Services.wm.getMostRecentWindow("navigator:browser");
+      const allMinimized =
+        overrides.minimized !== undefined
+          ? Boolean(overrides.minimized)
+          : areAllBrowserWindowsMinimized();
+      const targetWin = getActiveVisibleBrowserWindow(win);
       const parentPid = getParentOsPid();
       const activeTabPid = targetWin?.gBrowser?.selectedTab
         ? getTabPid(targetWin.gBrowser.selectedTab)
@@ -3700,13 +4717,10 @@
         overrides.dragging !== undefined
           ? Boolean(overrides.dragging)
           : Boolean(targetWin && isTabDragActive(targetWin));
-      const minimized =
-        overrides.minimized !== undefined
-          ? Boolean(overrides.minimized)
-          : Boolean(targetWin && targetWin.windowState === targetWin.STATE_MINIMIZED);
+      const minimized = allMinimized;
       const focused =
         overrides.focused !== undefined
-          ? Boolean(overrides.focused)
+          ? Boolean(!minimized && overrides.focused)
           : Boolean(!minimized && Services.focus && Services.focus.activeWindow);
       const justRestored = Boolean(overrides.just_restored);
       const selectedBrowser = targetWin?.gBrowser?.selectedBrowser;
@@ -3718,6 +4732,14 @@
           : Boolean(
               selectedBrowser?.webProgress?.isLoadingDocument && !isCalmNonNavUri(activeNavUri)
             );
+      const hasActiveVideo =
+        overrides.has_active_video !== undefined
+          ? Boolean(overrides.has_active_video)
+          : isWindowActiveVideoPlaying(targetWin);
+      const activeTabUrlHash =
+        overrides.active_tab_url_hash !== undefined
+          ? overrides.active_tab_url_hash
+          : computeTopUrlHash(activeNavUri);
 
       const payload = {
         parent_pid: parentPid,
@@ -3729,19 +4751,45 @@
         minimized,
         just_restored: justRestored,
         navigating,
+        has_active_video: hasActiveVideo,
+        active_tab_url_hash: activeTabUrlHash,
       };
-      const body = JSON.stringify(payload);
-      if (!overrides.force && !justRestored && body === lastEngineContextJson) {
-        return;
+      const dedupBody = JSON.stringify(payload);
+      if (
+        typeof overrides.user_idle_ms === "number" &&
+        Number.isFinite(overrides.user_idle_ms) &&
+        overrides.user_idle_ms >= 0
+      ) {
+        payload.user_idle_ms = Math.round(overrides.user_idle_ms);
       }
-      lastEngineContextJson = body;
+      const body = payload.user_idle_ms !== undefined ? JSON.stringify(payload) : dedupBody;
+      if (!overrides.force && !justRestored && dedupBody === lastEngineContextJson) {
+        return Promise.resolve(null);
+      }
+      lastEngineContextJson = dedupBody;
 
-      fetch("http://127.0.0.1:8765/api/engine/context", {
+      return fetch(`${LC_SERVER_ORIGIN}/api/engine/context`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body,
-      }).catch(() => {});
-    } catch {}
+      })
+        .then((resp) => (resp && resp.ok ? resp.json() : null))
+        .then((data) => {
+          if (data && data.ok) {
+            lastRustEngineSeenAt = Date.now();
+            if (!minimized && Number.isInteger(data.monitor_hz) && data.monitor_hz > 0) {
+              lastActiveMonitorHz = data.monitor_hz;
+            }
+            if (Number.isInteger(data.target_fps)) {
+              applyTargetFrameRate(data.target_fps);
+            }
+          }
+          return data;
+        })
+        .catch(() => null);
+    } catch {
+      return Promise.resolve(null);
+    }
   }
 
   let cachedRustMem = null;
@@ -3758,19 +4806,20 @@
 
   async function fetchRustEngineMemory(force = false) {
     const now = Date.now();
-    if (!force && cachedRustMem && now - cachedRustMemAt < 1500) {
+    if (!force && cachedRustMem && now - cachedRustMemAt < 4000) {
       return cachedRustMem;
     }
     if (!force && pendingRustMemPromise) {
       return pendingRustMemPromise;
     }
     const url = force
-      ? "http://127.0.0.1:8765/api/engine/memory?fresh=1"
-      : "http://127.0.0.1:8765/api/engine/memory";
+      ? `${LC_SERVER_ORIGIN}/api/engine/memory?fresh=1`
+      : `${LC_SERVER_ORIGIN}/api/engine/memory`;
     const req = fetch(url, { cache: "no-store" })
       .then((resp) => (resp.ok ? resp.json() : null))
       .then((data) => {
         if (data && data.ok) {
+          lastRustEngineSeenAt = Date.now();
           cachedRustMem = data;
           cachedRustMemAt = Date.now();
           return data;
@@ -3789,19 +4838,20 @@
 
   async function fetchRustEngineMemorySummary(force = false) {
     const now = Date.now();
-    if (!force && cachedRustSummary && now - cachedRustSummaryAt < 1500) {
+    if (!force && cachedRustSummary && now - cachedRustSummaryAt < 4000) {
       return cachedRustSummary;
     }
     if (!force && pendingRustSummaryPromise) {
       return pendingRustSummaryPromise;
     }
     const url = force
-      ? "http://127.0.0.1:8765/api/engine/memory?summary=1&fresh=1"
-      : "http://127.0.0.1:8765/api/engine/memory?summary=1";
+      ? `${LC_SERVER_ORIGIN}/api/engine/memory?summary=1&fresh=1`
+      : `${LC_SERVER_ORIGIN}/api/engine/memory?summary=1`;
     const req = fetch(url, { cache: "no-store" })
       .then((resp) => (resp.ok ? resp.json() : null))
       .then((data) => {
         if (data && data.ok) {
+          lastRustEngineSeenAt = Date.now();
           cachedRustSummary = data;
           cachedRustSummaryAt = Date.now();
           return data;
@@ -3820,48 +4870,25 @@
 
   async function requestOsWorkingSetTrim(procInfo, mode = "all") {
     try {
+      const normalizedMode = String(mode || "all");
       const excludePids = [];
-      if (mode !== "all") {
+      let apiMode = normalizedMode;
+      if (normalizedMode === "no-gpu") {
+        apiMode = "background";
         const info = procInfo || cachedProcInfo;
         for (const c of info?.children || []) {
           if (c.pid && c.type === "gpu") excludePids.push(c.pid);
         }
       }
-      // Основной путь — нативный Rust-движок (/api/engine/purge: ProcessMemoryPriority + K32EmptyWorkingSet)
-      try {
-        const engResp = await fetch("http://127.0.0.1:8765/api/engine/purge", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            mode: mode === "all" ? "all" : "background",
-            exclude_pids: excludePids,
-          }),
-        });
-        if (engResp.ok) {
-          return await engResp.json();
-        }
-      } catch {}
-
-      // Фоллбэк на старый эндпоинт, если запущен старый vault-server до перезапуска
-      const info = procInfo || (await getCachedProcInfo(true));
-      if (!info) return null;
-      const pids = [];
-      if ((mode === "all" || mode === "no-gpu") && info.pid) {
-        pids.push(info.pid);
-      }
-      for (const c of info.children || []) {
-        if (!c.pid) continue;
-        if (mode !== "all" && c.type === "gpu") continue;
-        pids.push(c.pid);
-      }
-      if (pids.length === 0) return null;
-      const resp = await fetch("http://127.0.0.1:8765/api/system/trim-memory", {
+      const engResp = await fetch(`${LC_SERVER_ORIGIN}/api/engine/purge`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pids }),
+        body: JSON.stringify({
+          mode: apiMode,
+          exclude_pids: excludePids,
+        }),
       });
-      if (!resp.ok) return null;
-      return await resp.json();
+      return engResp.ok ? await engResp.json() : null;
     } catch {
       return null;
     }
@@ -3965,6 +4992,36 @@
     } catch {}
   }
 
+  function areAllBrowserWindowsMinimized() {
+    try {
+      let hasAnyWin = false;
+      for (const w of Services.wm.getEnumerator("navigator:browser")) {
+        if (!w || w.closed) continue;
+        hasAnyWin = true;
+        if (w.windowState !== w.STATE_MINIMIZED) return false;
+      }
+      return hasAnyWin;
+    } catch {
+      return false;
+    }
+  }
+
+  function hasOpenOptionsPage() {
+    try {
+      if (autoCleanPrefsSyncers.size > 0) return true;
+      for (const w of Services.wm.getEnumerator("navigator:browser")) {
+        if (!w || w.closed || !w.gBrowser) continue;
+        for (const t of w.gBrowser.tabs || []) {
+          const spec = String(t?.linkedBrowser?.currentURI?.spec || "").toLowerCase();
+          if (spec.startsWith("about:preferences") || spec.startsWith("about:settings")) {
+            return true;
+          }
+        }
+      }
+    } catch {}
+    return false;
+  }
+
   function notifyAutoCleanUI() {
     ensureAutoCleanCountdownTicker();
     for (const fn of Array.from(autoCleanPrefsSyncers)) {
@@ -4013,7 +5070,7 @@
     autoCleanLastSyncKey = key;
     autoCleanLastSyncAt = now;
     try {
-      const resp = await fetch("http://127.0.0.1:8765/api/engine/autoclean", {
+      const resp = await fetch(`${LC_SERVER_ORIGIN}/api/engine/autoclean`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -4043,7 +5100,7 @@
 
   async function fetchRustAutoCleanStatus() {
     try {
-      const resp = await fetch("http://127.0.0.1:8765/api/engine/autoclean", { cache: "no-store" });
+      const resp = await fetch(`${LC_SERVER_ORIGIN}/api/engine/autoclean`, { cache: "no-store" });
       if (!resp.ok) return;
       const data = await resp.json().catch(() => null);
       if (!data || data.ok === false) return;
@@ -4083,7 +5140,10 @@
         if (typeof targetWin.__lcTriggerMemoryClean === "function") {
           await targetWin.__lcTriggerMemoryClean("auto");
         } else {
-          await minimizeMemoryNow(true);
+          await minimizeMemoryNow(true, {
+            skipHeapMinimizeIfAudible: true,
+            isAutoClean: true,
+          });
         }
       } catch {}
       rescheduleAutoClean();
@@ -4253,7 +5313,7 @@
         refreshSearchTorStatus = async () => {
           if (!searchTorSection.isConnected || searchTorSection.hidden) return;
           try {
-            const r = await fetch("http://127.0.0.1:8765/api/system/tor/status", { cache: "no-store" });
+            const r = await fetch(`${LC_SERVER_ORIGIN}/api/system/tor/status`, { cache: "no-store" });
             if (r.ok) {
               const st = await r.json();
               torStatusEl.textContent = st.message || (st.ready ? `Tor подключён (127.0.0.1:${st.port})` : "Tor не запущен");
@@ -4269,7 +5329,7 @@
           torBtn.disabled = true;
           torStatusEl.textContent = "Запуск встроенного Tor SOCKS5…";
           try {
-            const r = await fetch("http://127.0.0.1:8765/api/system/tor/ensure", { method: "POST" });
+            const r = await fetch(`${LC_SERVER_ORIGIN}/api/system/tor/ensure`, { method: "POST" });
             if (r.ok) {
               const st = await r.json();
               torStatusEl.textContent = st.message || "Подключение к сети Tor…";
@@ -4285,7 +5345,7 @@
         torStopBtn.addEventListener("click", async () => {
           torStopBtn.disabled = true;
           try {
-            const r = await fetch("http://127.0.0.1:8765/api/system/tor/stop", { method: "POST" });
+            const r = await fetch(`${LC_SERVER_ORIGIN}/api/system/tor/stop`, { method: "POST" });
             if (r.ok) {
               const st = await r.json();
               torStatusEl.textContent = st.message || "Tor остановлен (0 МБ ОЗУ)";
@@ -4363,7 +5423,7 @@
         refreshSearchTorBridges = async () => {
           if (!searchTorSection.isConnected || searchTorSection.hidden) return;
           try {
-            const r = await fetch("http://127.0.0.1:8765/api/system/tor/bridges", {
+            const r = await fetch(`${LC_SERVER_ORIGIN}/api/system/tor/bridges`, {
               cache: "no-store",
             });
             if (r.ok) {
@@ -4377,7 +5437,7 @@
           saveBtn.disabled = true;
           resetBtn.disabled = true;
           try {
-            const r = await fetch("http://127.0.0.1:8765/api/system/tor/bridges", {
+            const r = await fetch(`${LC_SERVER_ORIGIN}/api/system/tor/bridges`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ bridges: bridgesValue }),
@@ -4643,7 +5703,7 @@
         refreshTorStatus = async () => {
           if (!box.isConnected || box.hidden) return;
           try {
-            const r = await fetch("http://127.0.0.1:8765/api/system/tor/status", { cache: "no-store" });
+            const r = await fetch(`${LC_SERVER_ORIGIN}/api/system/tor/status`, { cache: "no-store" });
             if (r.ok) {
               const st = await r.json();
               torStatusEl.textContent = st.message || (st.ready ? `Tor подключён (127.0.0.1:${st.port})` : "Tor не запущен");
@@ -4658,7 +5718,7 @@
           torBtn.disabled = true;
           torStatusEl.textContent = "Запуск встроенного Tor SOCKS5…";
           try {
-            const r = await fetch("http://127.0.0.1:8765/api/system/tor/ensure", { method: "POST" });
+            const r = await fetch(`${LC_SERVER_ORIGIN}/api/system/tor/ensure`, { method: "POST" });
             if (r.ok) {
               const st = await r.json();
               torStatusEl.textContent = st.message || "Подключение к сети Tor…";
@@ -4673,7 +5733,7 @@
         torStopBtn.addEventListener("click", async () => {
           torStopBtn.disabled = true;
           try {
-            const r = await fetch("http://127.0.0.1:8765/api/system/tor/stop", { method: "POST" });
+            const r = await fetch(`${LC_SERVER_ORIGIN}/api/system/tor/stop`, { method: "POST" });
             if (r.ok) {
               const st = await r.json();
               torStatusEl.textContent = st.message || "Tor остановлен (0 МБ ОЗУ)";
@@ -4752,7 +5812,7 @@
         refreshTorBridges = async () => {
           if (!box.isConnected || box.hidden) return;
           try {
-            const r = await fetch("http://127.0.0.1:8765/api/system/tor/bridges", {
+            const r = await fetch(`${LC_SERVER_ORIGIN}/api/system/tor/bridges`, {
               cache: "no-store",
             });
             if (r.ok) {
@@ -4766,7 +5826,7 @@
           torBridgesSaveBtn.disabled = true;
           torBridgesResetBtn.disabled = true;
           try {
-            const r = await fetch("http://127.0.0.1:8765/api/system/tor/bridges", {
+            const r = await fetch(`${LC_SERVER_ORIGIN}/api/system/tor/bridges`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ bridges: bridgesValue }),
@@ -4829,7 +5889,7 @@
           applyUrlbarThemeEverywhere({ ...currentTheme, browser_theme: mode });
           applyBrowserThemeToDoc(doc, mode);
           try {
-            await fetch("http://127.0.0.1:8765/api/system/theme", {
+            await fetch(`${LC_SERVER_ORIGIN}/api/system/theme`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ browser_theme: mode }),
@@ -5164,6 +6224,20 @@
     } catch {}
   }
 
+  function hasAnyAudibleTab() {
+    try {
+      for (const win of Services.wm.getEnumerator("navigator:browser")) {
+        if (!win || win.closed || !win.gBrowser) continue;
+        for (const tab of win.gBrowser.tabs || []) {
+          if (tab && (tab.soundPlaying || tab.hasAttribute("soundplaying"))) {
+            return true;
+          }
+        }
+      }
+    } catch {}
+    return false;
+  }
+
   function hasVisibleAudibleTab() {
     try {
       for (const win of Services.wm.getEnumerator("navigator:browser")) {
@@ -5181,26 +6255,38 @@
 
   async function minimizeMemoryNow(discardAllBackground = true, opts = {}) {
     const isAuto = Boolean(opts && opts.isAutoClean);
-    const gentleAudibleAuto = Boolean(opts && opts.skipHeapMinimizeIfAudible && hasVisibleAudibleTab());
-    // Фиксируем честный снимок Private WS ДО triggerHeapMinimize() и выгрузки вкладок,
-    // чтобы бейдж «✓ −X МБ» показывал реальное чистое освобождение после стабилизации (без завышения).
-    const beforeRust = await fetchRustEngineMemory(true);
-    const beforeInfo = isAuto && beforeRust ? null : await getCachedProcInfo(true);
-    const beforeProcBytes = beforeInfo ? getTotalBrowserBytes(beforeInfo) : 0;
-    const beforePriv =
-      beforeRust && beforeRust.private_ws_bytes > 0
-        ? beforeRust.private_ws_bytes
-        : beforeRust && beforeRust.working_set_bytes > 0
-          ? beforeRust.working_set_bytes
-          : beforeProcBytes;
-    let discardedCount = 0;
+    const hasAudible = hasAnyAudibleTab();
+    const anyVisibleWin = Array.from(Services.wm.getEnumerator("navigator:browser")).some(
+      (w) => w && !w.closed && w.windowState !== w.STATE_MINIMIZED
+    );
 
+    let beforeRust = null;
+    let beforeInfo = null;
+    let beforePriv = 0;
+    if (!isAuto) {
+      // Фиксируем честный снимок Private WS ДО triggerHeapMinimize() и выгрузки вкладок,
+      // чтобы бейдж «✓ −X МБ» показывал реальное чистое освобождение после стабилизации (без завышения).
+      beforeRust = await fetchRustEngineMemory(true);
+      if (!hasAudible) {
+        beforeInfo = beforeRust ? null : await getCachedProcInfo(true);
+      }
+      const beforeProcBytes = beforeInfo ? getTotalBrowserBytes(beforeInfo) : 0;
+      beforePriv =
+        beforeRust && beforeRust.private_ws_bytes > 0
+          ? beforeRust.private_ws_bytes
+          : beforeRust && beforeRust.working_set_bytes > 0
+            ? beforeRust.working_set_bytes
+            : beforeProcBytes;
+    }
+
+    let discardedCount = 0;
     if (discardAllBackground) {
       for (const win of Services.wm.getEnumerator("navigator:browser")) {
-        if (!win.gBrowser) continue;
+        if (!win.gBrowser || (win.gBrowser.tabs?.length || 0) <= 1) continue;
+        const skipStats = isAuto || win.windowState === win.STATE_MINIMIZED;
         for (const tab of Array.from(win.gBrowser.tabs)) {
           if (isTabDiscardEligible(tab)) {
-            if (await softFreezeTab(win, tab, beforeInfo)) {
+            if (await softFreezeTab(win, tab, beforeInfo, skipStats)) {
               discardedCount++;
             }
           }
@@ -5208,43 +6294,57 @@
       }
     }
 
-    if (gentleAudibleAuto) {
-      // Во время воспроизведения медиа авто-очистка НИКОГДА не дёргает
-      // синхронный heap-minimize/Cu.forceGC, PurgeMode::All и лишние requestProcInfo() —
-      // чистим только фоновые процессы (0% CPU-пиков!).
-      await requestOsWorkingSetTrim(null, "background");
-    } else if (isAuto) {
-      // Фоновая авто-очистка при открытом окне не должна запускать тяжёлый stop-the-world
-      // heap-minimize поверх активной работы пользователя (карт/видео) — достаточно мягкого post_load!
-      const anyVisibleWin = Array.from(Services.wm.getEnumerator("navigator:browser")).some(
-        (w) => w && !w.closed && w.windowState !== w.STATE_MINIMIZED
-      );
-      if (anyVisibleWin) {
-        await requestOsWorkingSetTrim(null, "post_load");
-      } else {
-        await requestOsWorkingSetTrim(null, "all");
-      }
-    } else {
-      triggerHeapMinimize();
-      // Даём дочерним процессам tab и gpu 850 мс завершить асинхронный compacting GC/CC
-      // ДО вызова K32EmptyWorkingSet, чтобы избежать обратного re-fault ~60 МБ сразу после trim!
-      await sleepMs(850);
+    // Синхронизируем свежий контекст (minimized, audible_pids) в Rust governor ДО /api/engine/purge.
+    const forceContextPush = !isAuto || !hasAudible || anyVisibleWin || !lastEngineContextJson;
+    await pushEngineContext(
+      null,
+      forceContextPush ? { force: true, minimized: !anyVisibleWin } : { minimized: !anyVisibleWin }
+    );
 
+    let purgeRes = null;
+    if (hasAudible) {
+      // Во время воспроизведения медиа (как в авто-, так и в ручной очистке) НИКОГДА не дёргаем
+      // 3-проходный minimizeMemoryUsage / heap-minimize и лишние requestProcInfo():
+      // в свёрнутом режиме используем "minimized_audible", при открытом окне — "background".
+      const audibleMode = anyVisibleWin ? "background" : "minimized_audible";
+      purgeRes = await requestOsWorkingSetTrim(null, audibleMode);
+    } else if (isAuto) {
+      // Фоновая авто-очистка без звука: при открытом окне — мягкий "post_load", при свёрнутом — "all".
+      purgeRes = await requestOsWorkingSetTrim(null, anyVisibleWin ? "post_load" : "all");
+    } else {
+      // Ручная тихая очистка: безопасная асинхронная 3-проходная компактификация Gecko (с защитным cooldown >= 45с)
+      await minimizeMemoryUsageSafe("manual");
       const midInfo = await getCachedProcInfo(true);
-      await requestOsWorkingSetTrim(midInfo, "all");
+      purgeRes = await requestOsWorkingSetTrim(midInfo, "all");
+    }
+
+    if (isAuto) {
+      const pBefore = Number(purgeRes?.before_priv_ws_bytes || purgeRes?.before_ws_bytes || 0);
+      const pAfter = Number(purgeRes?.after_priv_ws_bytes || purgeRes?.after_ws_bytes || 0);
+      const pFreed = Number(
+        purgeRes?.freed_priv_ws_bytes ??
+          purgeRes?.freed_ws_bytes ??
+          Math.max(0, pBefore - pAfter)
+      );
+      return {
+        discardedCount,
+        beforeBytes: pBefore,
+        afterBytes: pAfter,
+        freedBytes: Math.max(0, pFreed),
+      };
     }
 
     await sleepMs(350);
 
     const afterRust = await fetchRustEngineMemory(true);
-    const afterInfo = isAuto && afterRust ? null : await getCachedProcInfo(true);
+    const afterInfo = hasAudible || afterRust ? null : await getCachedProcInfo(true);
     const afterProcBytes = afterInfo ? getTotalBrowserBytes(afterInfo) : 0;
     const afterPriv =
       afterRust && afterRust.private_ws_bytes > 0
         ? afterRust.private_ws_bytes
         : afterRust && afterRust.working_set_bytes > 0
           ? afterRust.working_set_bytes
-          : afterProcBytes;
+          : afterProcBytes || Number(purgeRes?.after_priv_ws_bytes || purgeRes?.after_ws_bytes || 0);
     const freedBytes = Math.max(0, beforePriv - afterPriv);
     return { discardedCount, beforeBytes: beforePriv, afterBytes: afterPriv, freedBytes };
   }
@@ -5324,6 +6424,9 @@
     }
 
     // Фоллбэк: ChromeUtils.requestProcInfo(), только если Rust-движок недоступен
+    if (rustMem && rustMem.ok) {
+      return { text: "Использование памяти: измерение…", level: "low" };
+    }
     const procInfo = await getCachedProcInfo();
     if (!procInfo) {
       return { text: "Использование памяти: недоступно", level: "low" };
@@ -5368,6 +6471,74 @@
   }
 
   let startupHomeCleanupScheduled = false;
+
+  const AUTOSCROLL_AGENT_CSS =
+    ':root[lc-autoscrolling="true"], :root[lc-autoscrolling="true"] *, :root[lc-autoscrolling="true"] *::before, :root[lc-autoscrolling="true"] *::after { cursor: none !important; }';
+  const activeAutoscrollWindows = new Set();
+  let parentAutoscrollSheetRegistered = false;
+  let parentAutoscrollSheetUri = null;
+  function ensureParentAutoscrollAgentSheet() {
+    if (parentAutoscrollSheetRegistered) return;
+    try {
+      if (!parentAutoscrollSheetUri) {
+        parentAutoscrollSheetUri = Services.io.newURI(
+          "data:text/css;charset=utf-8," + encodeURIComponent(AUTOSCROLL_AGENT_CSS)
+        );
+      }
+      const sss = Cc["@mozilla.org/content/style-sheet-service;1"].getService(
+        Ci.nsIStyleSheetService
+      );
+      if (!sss.sheetRegistered(parentAutoscrollSheetUri, sss.AGENT_SHEET)) {
+        sss.loadAndRegisterSheet(parentAutoscrollSheetUri, sss.AGENT_SHEET);
+      }
+      parentAutoscrollSheetRegistered = true;
+    } catch {}
+  }
+  function setAutoscrollCursorHidden(active) {
+    ensureParentAutoscrollAgentSheet();
+    const next = Boolean(active);
+    try {
+      const syncParentDocTree = (doc, seen) => {
+        if (!doc || seen.has(doc)) return;
+        seen.add(doc);
+        const root = doc.documentElement;
+        if (root) {
+          if (next) {
+            if (root.getAttribute("lc-autoscrolling") !== "true") {
+              root.setAttribute("lc-autoscrolling", "true");
+            }
+          } else if (root.hasAttribute("lc-autoscrolling")) {
+            root.removeAttribute("lc-autoscrolling");
+          }
+        }
+        const frames = doc.defaultView?.frames;
+        if (frames && typeof frames.length === "number") {
+          for (let i = 0; i < frames.length; i++) {
+            try { syncParentDocTree(frames[i]?.document, seen); } catch {}
+          }
+        }
+      };
+      const seenDocs = new Set();
+      for (const bw of Services.wm.getEnumerator("navigator:browser")) {
+        if (!bw || bw.closed) continue;
+        syncParentDocTree(bw.document, seenDocs);
+        try {
+          for (const t of bw.gBrowser?.tabs || []) {
+            const cdoc = t.linkedBrowser?.contentDocument;
+            if (cdoc) syncParentDocTree(cdoc, seenDocs);
+          }
+        } catch {}
+      }
+    } catch {}
+    try {
+      if (Services.ppmm?.initialProcessData) {
+        Services.ppmm.initialProcessData.lcAutoscrollActive = next;
+      }
+      if (Services.ppmm && typeof Services.ppmm.broadcastAsyncMessage === "function") {
+        Services.ppmm.broadcastAsyncMessage("LittleChrome:Autoscroll", { active: next });
+      }
+    } catch {}
+  }
 
   // ==================== 4. ПОДКЛЮЧЕНИЕ К ОКНАМ БРАУЗЕРА ====================
   function attachBrowserWindow(win) {
@@ -5473,7 +6644,7 @@
         //     или при любом срыве DOM-событий — прямой опрос аппаратного курсора Win32 GetCursorPos
         //     и физической ЛКМ GetAsyncKeyState через vault-server (~2.8 мс RTT, быстрее кадра VSync).
         // Вкладка идёт строго 1-в-1 за курсором по X без дрейфа и не залипает при отпускании за окном.
-        const HW_CURSOR_URL = "http://127.0.0.1:8765/api/system/cursor";
+        const HW_CURSOR_URL = `${LC_SERVER_ORIGIN}/api/system/cursor`;
         const DOM_STALE_MS = 12;
         const HW_IDLE_POLL_MS = 10;
 
@@ -5917,37 +7088,85 @@
         );
       }
 
-      // Отслеживаем активность вкладок, мгновенно сбрасываем WebRender-слои у покинутой вкладки,
-      // пробуждаем мягко-замороженные без перезагрузки и обновляем контекст
+      // Отслеживаем активность вкладок, отложенно сбрасываем WebRender-слои у покинутой вкладки
+      // (без ре-растеризации при быстром Ctrl+Tab), пробуждаем мягко-замороженные и обновляем контекст
       let lastSelectedTab = win.gBrowser?.selectedTab || null;
+      let prevTabLayerTimer = null;
+      let prevTabLayerTarget = null;
       win.gBrowser.tabContainer.addEventListener("TabSelect", (ev) => {
+        lastUserActivityAt = Date.now();
+        if (win.windowState !== win.STATE_MINIMIZED) {
+          applyTargetFrameRate(lastActiveMonitorHz > 0 ? lastActiveMonitorHz : -1);
+        }
         const prev = lastSelectedTab;
         const tab = ev.target;
+        if (prevTabLayerTimer) {
+          win.clearTimeout(prevTabLayerTimer);
+          prevTabLayerTimer = null;
+          prevTabLayerTarget = null;
+        }
         if (prev && prev !== tab && !prev.selected && !prev.closing) {
-          try { prev.linkedBrowser?.preserveLayers?.(false); } catch {}
+          if (win.windowState === win.STATE_MINIMIZED) {
+            try { prev.linkedBrowser?.preserveLayers?.(false); } catch {}
+          } else {
+            prevTabLayerTarget = prev;
+            prevTabLayerTimer = win.setTimeout(() => {
+              prevTabLayerTimer = null;
+              const target = prevTabLayerTarget;
+              prevTabLayerTarget = null;
+              if (
+                target &&
+                !win.closed &&
+                !target.selected &&
+                !target.closing &&
+                target.linkedBrowser
+              ) {
+                try { target.linkedBrowser.preserveLayers?.(false); } catch {}
+              }
+            }, 4500);
+          }
         }
         lastSelectedTab = tab || null;
+        let wasSleepingOrDeactivated = false;
         if (tab) {
+          wasSleepingOrDeactivated =
+            tab.hasAttribute("lc-soft-frozen") ||
+            tab.hasAttribute("lc-sleeping") ||
+            tab.hasAttribute("lc-min-deactivated");
           tab.__lcLastActive = Date.now();
           wakeSoftFrozenTab(tab);
+          if (
+            win.windowState !== win.STATE_MINIMIZED &&
+            !tab.hasAttribute("pending") &&
+            tab.linkedBrowser
+          ) {
+            try {
+              tab.linkedBrowser.docShellIsActive = true;
+              tab.linkedBrowser.preserveLayers?.(true);
+            } catch {}
+          }
           syncTabAlwaysActiveAttr(tab);
           enforceMinimalTabIcon(tab);
         }
-        pushEngineContext(win, { force: true });
+        if (!win.__lcOpeningUrlContextLock) {
+          pushEngineContext(win, { force: true, user_idle_ms: 0 });
+        }
       });
 
       win.gBrowser.tabContainer.addEventListener("TabOpen", (ev) => {
+        lastUserActivityAt = Date.now();
         if (ev.target) {
           ev.target.__lcLastActive = Date.now();
           enforceMinimalTabIcon(ev.target);
           win.setTimeout(() => enforceMinimalTabIcon(ev.target), 60);
         }
+        if (win.__lcOpeningUrlContextLock) return;
         // Не включаем navigating: true для about:home / about:newtab / about:blank / 127.0.0.1:8765,
         // чтобы не сбрасывать is_calm_idle и не активировать in_cpu_nav на пустых/домашних вкладках!
         const openUri = ev.target?.linkedBrowser?.currentURI?.spec || "";
         if (openUri && !isCalmNonNavUri(openUri)) {
           pushEngineContext(win, { navigating: true, force: true });
-        } else {
+        } else if (!win.gBrowser?.selectedBrowser?.__lcActiveNavTargetUri) {
           pushEngineContext(win, { navigating: false });
         }
       });
@@ -5966,6 +7185,12 @@
                 win.clearTimeout(soundStopDebounceTimer);
                 soundStopDebounceTimer = null;
               }
+              if (win.windowState === win.STATE_MINIMIZED && tab && !tab.hasAttribute("pending")) {
+                try {
+                  if (tab.linkedBrowser) tab.linkedBrowser.docShellIsActive = true;
+                } catch {}
+                tab.removeAttribute("lc-min-deactivated");
+              }
               pushEngineContext(win, { force: true });
             } else {
               if (soundStopDebounceTimer) {
@@ -5974,6 +7199,9 @@
               soundStopDebounceTimer = win.setTimeout(() => {
                 soundStopDebounceTimer = null;
                 if (!win.closed) {
+                  if (win.windowState === win.STATE_MINIMIZED && areAllBrowserWindowsMinimized()) {
+                    applyMinimizedTabStates(win);
+                  }
                   pushEngineContext(win);
                 }
               }, 3500);
@@ -6039,12 +7267,17 @@
 
       const runTrayPurge = async (mode) => {
         try {
-          await fetch("http://127.0.0.1:8765/api/engine/purge", {
+          const resp = await fetch(`${LC_SERVER_ORIGIN}/api/engine/purge`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ mode, exclude_pids: [] }),
           });
+          if (resp && resp.ok) {
+            invalidateRustMemCache();
+            return await resp.json().catch(() => null);
+          }
         } catch {}
+        return null;
       };
 
       const handleWindowStateChange = (fromFocus = false) => {
@@ -6053,27 +7286,91 @@
           wasMinimized = true;
           lastBlurAt = Date.now();
           clearTrayTimers();
-          pushEngineContext(win, { focused: false, minimized: true, force: true });
-          // Сразу (+80мс) делаем чистый zero-CPU OS trim БЕЗ синхронного heap-minimize (убирает +58 МБ / 22% CPU отскок!)
-          trayMinTimer = win.setTimeout(async () => {
-            trayMinTimer = null;
-            if (win.windowState !== win.STATE_MINIMIZED) return;
-            await runTrayPurge("tray_minimize");
-          }, 80);
-          // Через 5с в трее: сбрасываем WS через Rust governor (без stop-the-world heap-minimize)
-          trayMinLateTimer = win.setTimeout(async () => {
-            trayMinLateTimer = null;
-            if (win.windowState !== win.STATE_MINIMIZED) return;
-            const snap = await fetchRustEngineMemorySummary(true);
-            const curPriv = snap && snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap?.working_set_bytes || 0;
-            if (curPriv > 55 * 1024 * 1024) {
-              await runTrayPurge("tray_minimize");
-            }
-          }, 5000);
-          // Пока окно в трее, каждые 35с сбрасываем накопившийся Commit через Rust governor
-          // только если память реально выросла > 75 МБ
+          if (ctxDebounceTimer) {
+            win.clearTimeout(ctxDebounceTimer);
+            ctxDebounceTimer = null;
+          }
+          if (prevTabLayerTimer) {
+            win.clearTimeout(prevTabLayerTimer);
+            prevTabLayerTimer = null;
+            prevTabLayerTarget = null;
+          }
+          if (tabCloseTrimTimer) {
+            win.clearTimeout(tabCloseTrimTimer);
+            tabCloseTrimTimer = null;
+          }
+          stopAppMenuLiveTimer();
+          try { win.__lcCancelPostLoadSettle?.(); } catch {}
+          const allMin = areAllBrowserWindowsMinimized();
+          pushEngineContext(win, {
+            focused: !allMin && Boolean(Services.focus?.activeWindow),
+            minimized: allMin,
+            force: true,
+          });
+          if (!allMin) {
+            applyMinimizedTabStates(win);
+            return;
+          }
+          const hasAudOnMin = hasAnyAudibleTab();
+          // R3: НИКОГДА не переводим layout.frame_rate в 1 при сворачивании (сохраняем -1 Hardware VSync).
+          applyTargetFrameRate(-1);
+          for (const bw of Services.wm.getEnumerator("navigator:browser")) {
+            applyMinimizedTabStates(bw);
+          }
+          // Без звука: ~450мс settle -> purge("tray_minimize"),
+          // а тяжёлый minimizeMemoryUsageSafe() запускаем ТОЛЬКО если после trim осталось > 220 МБ
+          // (при <= 220 МБ Rust NtSuspendProcess + FullEmpty сжимают всё на 0% CPU без 3-проходного GC).
+          // При активном звуке: пропускаем minimizeMemoryUsageSafe() и ждём ~1500мс для аудио-буфера -> purge("minimized_audible").
+          if (!hasAudOnMin) {
+            trayMinTimer = win.setTimeout(async () => {
+              trayMinTimer = null;
+              if (win.closed || win.windowState !== win.STATE_MINIMIZED || !areAllBrowserWindowsMinimized()) return;
+              const purgeRes = await runTrayPurge(hasAnyAudibleTab() ? "minimized_audible" : "tray_minimize");
+              if (win.closed || win.windowState !== win.STATE_MINIMIZED || !areAllBrowserWindowsMinimized()) return;
+              if (hasAnyAudibleTab()) return;
+              let curPriv =
+                purgeRes && purgeRes.after_priv_ws_bytes > 0
+                  ? purgeRes.after_priv_ws_bytes
+                  : purgeRes?.after_ws_bytes || 0;
+              if (curPriv <= 0) {
+                const snap = await fetchRustEngineMemorySummary(false);
+                if (win.closed || win.windowState !== win.STATE_MINIMIZED || !areAllBrowserWindowsMinimized()) return;
+                curPriv = snap && snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap?.working_set_bytes || 0;
+              }
+              if (!hasAnyAudibleTab() && curPriv > 220 * 1024 * 1024) {
+                const compacted = await minimizeMemoryUsageSafe("tray_minimize");
+                if (compacted && !win.closed && win.windowState === win.STATE_MINIMIZED && areAllBrowserWindowsMinimized()) {
+                  await runTrayPurge(hasAnyAudibleTab() ? "minimized_audible" : "tray_minimize");
+                }
+              }
+            }, 450);
+          } else {
+            trayMinTimer = win.setTimeout(async () => {
+              trayMinTimer = null;
+              if (win.closed || win.windowState !== win.STATE_MINIMIZED || !areAllBrowserWindowsMinimized()) return;
+              await runTrayPurge(hasAnyAudibleTab() ? "minimized_audible" : "tray_minimize");
+            }, 1500);
+          }
+          // Через 15с в трее (только без звука, вне 4..12с окна покоя): сбрасываем WS через Rust governor при > 55 МБ.
+          // При активном звуке пропускаем (governor.tick() сам удерживает minimized_audible и не мешает восстановлению).
+          if (!hasAudOnMin) {
+            trayMinLateTimer = win.setTimeout(async () => {
+              trayMinLateTimer = null;
+              if (win.closed || win.windowState !== win.STATE_MINIMIZED || !areAllBrowserWindowsMinimized()) return;
+              if (hasAnyAudibleTab()) return;
+              const snap = await fetchRustEngineMemorySummary(true);
+              if (win.closed || win.windowState !== win.STATE_MINIMIZED || !areAllBrowserWindowsMinimized()) return;
+              if (hasAnyAudibleTab()) return;
+              const curPriv = snap && snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap?.working_set_bytes || 0;
+              if (curPriv > 55 * 1024 * 1024) {
+                await runTrayPurge("tray_minimize");
+              }
+            }, 15000);
+          }
+          // Пока окно в трее, каждые 45с сбрасываем накопившийся Commit через Rust governor
+          // только если память реально выросла > 75 МБ (или > 96 МБ при активном звуке)
           trayMaintainTimer = win.setInterval(async () => {
-            if (win.windowState !== win.STATE_MINIMIZED) {
+            if (win.closed || win.windowState !== win.STATE_MINIMIZED || !areAllBrowserWindowsMinimized()) {
               if (trayMaintainTimer) {
                 win.clearInterval(trayMaintainTimer);
                 trayMaintainTimer = null;
@@ -6082,14 +7379,41 @@
             }
             const snap = await fetchRustEngineMemorySummary(true);
             const curPriv = snap && snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap?.working_set_bytes || 0;
-            if (curPriv > 75 * 1024 * 1024) {
-              await runTrayPurge("tray_minimize");
+            const audNow = hasAnyAudibleTab();
+            const maintainLimit = audNow ? 96 * 1024 * 1024 : 75 * 1024 * 1024;
+            if (curPriv > maintainLimit) {
+              await runTrayPurge(audNow ? "minimized_audible" : "tray_minimize");
             }
-          }, 35000);
+          }, 45000);
         } else if (!isMin && wasMinimized) {
           wasMinimized = false;
           lastBlurAt = 0;
+          lastUserActivityAt = Date.now();
           clearTrayTimers();
+          // Синхронно на 0 мс восстанавливаем Hardware VSync (-1) и активную вкладку + принудительный кадр/компоновку!
+          lastAppliedFrameRate = -1;
+          try { Services.prefs.setIntPref("layout.frame_rate", -1); } catch {}
+          applyTargetFrameRate(-1);
+          restoreWindowActiveTab(win);
+          try {
+            const selBr = win.gBrowser?.selectedBrowser;
+            if (selBr) {
+              selBr.docShellIsActive = true;
+              selBr.preserveLayers?.(true);
+            }
+            void win.document?.documentElement?.getBoundingClientRect();
+            win.requestAnimationFrame?.(() => {
+              if (win.closed || win.windowState === win.STATE_MINIMIZED) return;
+              try {
+                const br = win.gBrowser?.selectedBrowser;
+                if (br) {
+                  br.docShellIsActive = true;
+                  br.preserveLayers?.(true);
+                }
+                void win.document?.documentElement?.getBoundingClientRect();
+              } catch {}
+            });
+          } catch {}
           // Мгновенно (0 мс) снимаем свёрнутые MIN-квоты и возвращаем MEMORY_PRIORITY_NORMAL БЕЗ EmptyWorkingSet!
           pushEngineContext(win, { focused: true, minimized: false, just_restored: true, force: true });
           // Обновляем счётчик меню без агрессивного trim на 40/400мс (убирает 5-секундный фриз при переключении вкладок!)
@@ -6112,48 +7436,118 @@
           }, 1200);
         } else if (fromFocus && !isMin) {
           lastBlurAt = 0;
+          lastUserActivityAt = Date.now();
+          applyTargetFrameRate(lastActiveMonitorHz > 0 ? lastActiveMonitorHz : -1);
           if (focusTrimTimer) {
             win.clearTimeout(focusTrimTimer);
             focusTrimTimer = null;
           }
+          restoreWindowActiveTab(win);
           // Обычный возврат фокуса (не из свёрнутого трея): НИКОГДА не отправляем just_restored / tray_restore,
           // чтобы focus_grace защитил клики пользователя (Play/переключение треков) и сохранил hot_floor_ws!
-          pushEngineContext(win, { focused: true, minimized: false });
+          // Используем debounced force-sync для обновления Hz при переключении между окнами на разных мониторах.
+          scheduleContextSync(60, { focused: true, minimized: false, force: true });
         }
+      };
+
+      let ctxDebounceTimer = null;
+      let monitorCheckTimer = null;
+      let lastScreenSig = `${win.screen?.left ?? 0}:${win.screen?.top ?? 0}:${win.screen?.width ?? 0}x${win.screen?.height ?? 0}:${win.devicePixelRatio || 1}`;
+      const scheduleContextSync = (delayMs = 100, overrides = { force: true }) => {
+        if (ctxDebounceTimer) win.clearTimeout(ctxDebounceTimer);
+        ctxDebounceTimer = win.setTimeout(() => {
+          ctxDebounceTimer = null;
+          if (!win.closed) {
+            pushEngineContext(win, overrides);
+          }
+        }, delayMs);
+      };
+      const scheduleMonitorChangeCheck = () => {
+        if (monitorCheckTimer) win.clearTimeout(monitorCheckTimer);
+        monitorCheckTimer = win.setTimeout(() => {
+          monitorCheckTimer = null;
+          if (win.closed || win.windowState === win.STATE_MINIMIZED) return;
+          const sig = `${win.screen?.left ?? 0}:${win.screen?.top ?? 0}:${win.screen?.width ?? 0}x${win.screen?.height ?? 0}:${win.devicePixelRatio || 1}`;
+          if (sig !== lastScreenSig) {
+            lastScreenSig = sig;
+            pushEngineContext(win, { force: true });
+          }
+        }, 140);
       };
 
       win.addEventListener("sizemodechange", () => handleWindowStateChange(false));
       doc.addEventListener("visibilitychange", () => handleWindowStateChange(false));
+      const onFullscreenStateChange = () => {
+        if (!win.closed) pushEngineContext(win);
+      };
+      doc.addEventListener("fullscreenchange", onFullscreenStateChange);
+      win.addEventListener("activate", () => handleWindowStateChange(true));
       win.addEventListener("focus", () => handleWindowStateChange(true));
       win.addEventListener("blur", () => {
         lastBlurAt = Date.now();
-        if (win.windowState === win.STATE_MINIMIZED) {
+        if (win.windowState === win.STATE_MINIMIZED || areAllBrowserWindowsMinimized()) {
           handleWindowStateChange(false);
         } else {
-          pushEngineContext(win, { focused: false, minimized: false });
+          if (ctxDebounceTimer) win.clearTimeout(ctxDebounceTimer);
+          ctxDebounceTimer = win.setTimeout(() => {
+            ctxDebounceTimer = null;
+            if (win.closed) return;
+            if (win.windowState === win.STATE_MINIMIZED || areAllBrowserWindowsMinimized()) {
+              handleWindowStateChange(false);
+              return;
+            }
+            pushEngineContext(win, {
+              focused: Boolean(Services.focus?.activeWindow),
+              minimized: false,
+              force: false,
+            });
+          }, 60);
         }
       });
+      win.addEventListener("MozUpdateWindowPos", scheduleMonitorChangeCheck);
+      win.addEventListener("resize", scheduleMonitorChangeCheck);
+
+      // Без глобальных per-input HTTP POST-будильников (без pointermove/wake-событий):
+      // Rust governor считывает Win32 GetLastInputInfo() нативно, а layout.frame_rate остаётся -1 (Hardware VSync).
 
       // Автоматическая НЕБЛОКИРУЮЩАЯ выгрузка ОЗУ при закрытии любой вкладки (с дебаунсом 1200мс):
       // При > 105 МБ или <= 1 вкладке делает мягкий асинхронный `heap-minimize` (если нет звука) и `mode: "post_load"`
       // purge в Rust-движке (затрагивает и единый общий контент-процесс, в отличие от `"background"`).
       let tabCloseTrimTimer = null;
-      win.gBrowser.tabContainer.addEventListener("TabClose", () => {
+      win.gBrowser.tabContainer.addEventListener("TabClose", (ev) => {
+        const closedBcId = ev?.target?.linkedBrowser?.browsingContext?.id;
+        if (typeof closedBcId === "number" && closedBcId > 0) {
+          activeVideoByBcId.delete(closedBcId);
+        }
         pushEngineContext(win);
         if (tabCloseTrimTimer) win.clearTimeout(tabCloseTrimTimer);
         tabCloseTrimTimer = win.setTimeout(async () => {
           tabCloseTrimTimer = null;
-          if (win.closed || isTabDragActive(win)) return;
+          if (
+            win.closed ||
+            win.windowState === win.STATE_MINIMIZED ||
+            areAllBrowserWindowsMinimized() ||
+            isTabDragActive(win)
+          ) {
+            return;
+          }
           if (win.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument) return;
           pushEngineContext(win);
           const snap = await fetchRustEngineMemorySummary(true);
-          if (win.closed || isTabDragActive(win)) return;
+          if (
+            win.closed ||
+            win.windowState === win.STATE_MINIMIZED ||
+            areAllBrowserWindowsMinimized() ||
+            isTabDragActive(win)
+          ) {
+            return;
+          }
           if (win.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument) return;
           const curPriv =
             snap && snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap?.working_set_bytes || 0;
           const tabCount = win.gBrowser?.tabs?.length || 0;
           if (curPriv > 105 * 1024 * 1024 || tabCount <= 1) {
-            await fetch("http://127.0.0.1:8765/api/engine/purge", {
+            await fetch(`${LC_SERVER_ORIGIN}/api/engine/purge`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ mode: "post_load", exclude_pids: [] }),
@@ -6203,7 +7597,13 @@
           }, 150);
           navFallbackTimer = win.setTimeout(() => {
             navFallbackTimer = null;
-            if (win.closed) return;
+            if (
+              win.closed ||
+              win.windowState === win.STATE_MINIMIZED ||
+              areAllBrowserWindowsMinimized()
+            ) {
+              return;
+            }
             if (selBrowser) selBrowser.__lcActiveNavTargetUri = "";
             pushEngineContext(win, { navigating: false, force: true });
             schedulePostLoadSettle(true, false);
@@ -6256,10 +7656,11 @@
       }
 
       // Кнопка авто-прокрутки (СКМ `#autoscroller`): плавно следует за курсором мыши на VSync,
-      // не нарушая расчёт скорости и направления прокрутки от исходной точки клика в APZ!
+      // полностью скрывает системный курсор через AGENT_SHEET (parent + content) и надёжно восстанавливает его!
       {
         let activeAutoScrollPopup = null;
         let autoScrollRaf = 0;
+        let autoScrollCheckTimer = 0;
         let autoScrollTargetX = 0;
         let autoScrollTargetY = 0;
         let autoScrollHasPos = false;
@@ -6289,9 +7690,44 @@
           }
         };
 
-        const detachAutoScrollFollower = () => {
+        const onAutoScrollBlur = () => {
+          detachAutoScrollFollower();
+        };
+
+        const onAutoScrollKeyDown = (ev) => {
+          if (ev.key === "Escape") {
+            detachAutoScrollFollower();
+          }
+        };
+
+        const onAutoScrollMouseDown = () => {
+          const p = activeAutoScrollPopup || doc.getElementById("autoscroller");
+          if (!p || (p.state !== "open" && p.state !== "showing")) {
+            detachAutoScrollFollower();
+            return;
+          }
+          if (autoScrollCheckTimer) {
+            win.clearTimeout(autoScrollCheckTimer);
+          }
+          autoScrollCheckTimer = win.setTimeout(() => {
+            autoScrollCheckTimer = 0;
+            const cur = activeAutoScrollPopup || doc.getElementById("autoscroller");
+            if (!cur || (cur.state !== "open" && cur.state !== "showing")) {
+              detachAutoScrollFollower();
+            }
+          }, 60);
+        };
+
+        const detachAutoScrollListenersOnly = () => {
           win.removeEventListener("mousemove", onAutoScrollMouseMove, true);
           win.removeEventListener("pointermove", onAutoScrollMouseMove, true);
+          win.removeEventListener("blur", onAutoScrollBlur, true);
+          win.removeEventListener("keydown", onAutoScrollKeyDown, true);
+          win.removeEventListener("mousedown", onAutoScrollMouseDown, true);
+          if (autoScrollCheckTimer) {
+            win.clearTimeout(autoScrollCheckTimer);
+            autoScrollCheckTimer = 0;
+          }
           if (autoScrollRaf) {
             win.cancelAnimationFrame(autoScrollRaf);
             autoScrollRaf = 0;
@@ -6300,12 +7736,20 @@
           autoScrollHasPos = false;
         };
 
+        const detachAutoScrollFollower = () => {
+          detachAutoScrollListenersOnly();
+          const wasActive = activeAutoscrollWindows.delete(win);
+          if (wasActive && activeAutoscrollWindows.size === 0) {
+            setAutoscrollCursorHidden(false);
+          }
+        };
+
         doc.addEventListener(
           "popupshown",
           (ev) => {
             const p = ev.target;
             if (!p || p.id !== "autoscroller") return;
-            detachAutoScrollFollower();
+            detachAutoScrollListenersOnly();
             activeAutoScrollPopup = p;
             try {
               // Определяем точное смещение, чтобы центр кружка совпадал с кончиком курсора
@@ -6318,6 +7762,11 @@
             }
             win.addEventListener("mousemove", onAutoScrollMouseMove, true);
             win.addEventListener("pointermove", onAutoScrollMouseMove, true);
+            win.addEventListener("blur", onAutoScrollBlur, true);
+            win.addEventListener("keydown", onAutoScrollKeyDown, true);
+            win.addEventListener("mousedown", onAutoScrollMouseDown, true);
+            activeAutoscrollWindows.add(win);
+            setAutoscrollCursorHidden(true);
           },
           true
         );
@@ -6402,7 +7851,7 @@
           tBtn.setAttribute("tooltiptext", "Перевести текущую страницу целиком на выбранный язык");
           tBtn.addEventListener("command", () => {
             try { win.PanelUI?.hide?.(); } catch {}
-            fetch("http://127.0.0.1:8765/api/system/command", {
+            fetch(`${LC_SERVER_ORIGIN}/api/system/command`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ action: "translate_active_tab", arg: "" }),
@@ -6434,7 +7883,13 @@
         if (appMenuLiveTimer) return;
         appMenuLiveTimer = win.setInterval(() => {
           const popup = getAppMenuPopup();
-          if (win.closed || !popup || popup.state === "closed") {
+          if (
+            win.closed ||
+            win.windowState === win.STATE_MINIMIZED ||
+            areAllBrowserWindowsMinimized() ||
+            !popup ||
+            popup.state === "closed"
+          ) {
             stopAppMenuLiveTimer();
             return;
           }
@@ -6470,6 +7925,8 @@
 
       // --- 4.1 Карточка ОЗУ при наведении на вкладку ---
       let lastHoveredTab = null;
+      let tabHoverDebounceTimer = null;
+      const tabMemRowCache = new WeakMap();
 
       function ensureMemoryRow() {
         const panel = doc.getElementById("tab-preview-panel");
@@ -6496,13 +7953,49 @@
         const row = ensureMemoryRow();
         if (!row) return;
         const label = row.querySelector(".lc-ram-text");
-        if (label && !label.textContent) {
+        const cached = tabMemRowCache.get(tab);
+        const nowTs = Date.now();
+        if (cached && nowTs - cached.at < 3500) {
+          if (row.getAttribute("data-level") !== cached.info.level) {
+            row.setAttribute("data-level", cached.info.level);
+          }
+          if (label && label.textContent !== cached.info.text) {
+            label.textContent = cached.info.text;
+          }
+          return;
+        }
+        row.removeAttribute("data-level");
+        if (label) {
           label.textContent = "Использование памяти: …";
         }
         const info = await computeTabMemory(win, tab);
-        if (!info || lastHoveredTab !== tab) return;
-        row.setAttribute("data-level", info.level);
-        if (label) label.textContent = info.text;
+        if (!info) return;
+        tabMemRowCache.set(tab, { info, at: Date.now() });
+        if (lastHoveredTab !== tab) return;
+        if (row.getAttribute("data-level") !== info.level) {
+          row.setAttribute("data-level", info.level);
+        }
+        if (label && label.textContent !== info.text) {
+          label.textContent = info.text;
+        }
+      }
+
+      function scheduleTabMemoryUpdate(tab, immediate = false) {
+        if (!tab) return;
+        if (tabHoverDebounceTimer) {
+          win.clearTimeout(tabHoverDebounceTimer);
+          tabHoverDebounceTimer = null;
+        }
+        if (immediate) {
+          updateForTab(tab);
+          return;
+        }
+        tabHoverDebounceTimer = win.setTimeout(() => {
+          tabHoverDebounceTimer = null;
+          if (!win.closed && lastHoveredTab === tab && !isTabDragActive(win)) {
+            updateForTab(tab);
+          }
+        }, 220);
       }
 
       win.gBrowser.tabContainer.addEventListener("TabHoverStart", (ev) => {
@@ -6510,23 +8003,44 @@
         const tab = ev.target && ev.target.closest ? ev.target.closest(".tabbrowser-tab") : null;
         if (!tab) return;
         lastHoveredTab = tab;
-        updateForTab(tab);
+        scheduleTabMemoryUpdate(tab, false);
       });
 
-      win.gBrowser.tabContainer.addEventListener("mouseover", (ev) => {
-        if (isTabDragActive(win)) return;
-        const tab = ev.target && ev.target.closest ? ev.target.closest(".tabbrowser-tab") : null;
-        if (!tab || tab === lastHoveredTab) return;
-        lastHoveredTab = tab;
-        updateForTab(tab);
+      win.gBrowser.tabContainer.addEventListener("TabHoverEnd", () => {
+        if (tabHoverDebounceTimer) {
+          win.clearTimeout(tabHoverDebounceTimer);
+          tabHoverDebounceTimer = null;
+        }
       });
 
       const panel = doc.getElementById("tab-preview-panel");
       if (panel) {
-        panel.addEventListener("popupshowing", () => {
-          if (lastHoveredTab) updateForTab(lastHoveredTab);
+        panel.addEventListener("popupshowing", (ev) => {
+          if (isTabDragActive(win)) {
+            ev.preventDefault();
+            return;
+          }
+          if (lastHoveredTab) {
+            const cached = tabMemRowCache.get(lastHoveredTab);
+            if (cached && Date.now() - cached.at < 3500) {
+              scheduleTabMemoryUpdate(lastHoveredTab, true);
+            } else {
+              scheduleTabMemoryUpdate(lastHoveredTab, false);
+            }
+          }
         });
       }
+
+      win.addEventListener(
+        "unload",
+        () => {
+          if (tabHoverDebounceTimer) {
+            win.clearTimeout(tabHoverDebounceTimer);
+            tabHoverDebounceTimer = null;
+          }
+        },
+        { once: true }
+      );
 
       // --- 4.2 Контекстное меню вкладки: «Всегда активная вкладка» + мягкая заморозка (без перезагрузки) ---
       const tabMenu = doc.getElementById("tabContextMenu");
@@ -6577,8 +8091,10 @@
         hardItem.addEventListener("command", async () => {
           const targetTab = win.TabContextMenu?.contextTab;
           if (targetTab) {
-            await discardTabWithStats(win, targetTab);
-            triggerHeapMinimize();
+            await discardTabWithStats(win, targetTab, null, false, { allowSwitchSelected: true });
+            if (!hasAnyAudibleTab()) {
+              await minimizeMemoryUsageSafe("manual_discard");
+            }
             refreshMemoryBtn(true);
           }
         });
@@ -6644,19 +8160,24 @@
         if (memCleanBusy) return null;
         memCleanBusy = true;
         const startedAt = Date.now();
-        setMenuMemVisual("⏳ Очистка памяти…", "busy");
-
-        await sleepMs(60);
+        const isAuto = source === "auto";
+        const isWinMinimized = win.windowState === win.STATE_MINIMIZED;
+        if (!(isAuto && isWinMinimized)) {
+          setMenuMemVisual("⏳ Очистка памяти…", "busy");
+          await sleepMs(60);
+        }
 
         let res = null;
         try {
           res = await minimizeMemoryNow(true, {
-            skipHeapMinimizeIfAudible: source === "auto",
-            isAutoClean: source === "auto",
+            skipHeapMinimizeIfAudible: isAuto,
+            isAutoClean: isAuto,
           });
-          const elapsed = Date.now() - startedAt;
-          if (elapsed < 750) {
-            await sleepMs(750 - elapsed);
+          if (!(isAuto && isWinMinimized)) {
+            const elapsed = Date.now() - startedAt;
+            if (elapsed < 750) {
+              await sleepMs(750 - elapsed);
+            }
           }
           const freedMb = Math.round((res.freedBytes || 0) / (1024 * 1024));
           let summaryText = "Очищено";
@@ -6669,19 +8190,34 @@
             summaryText = `Усыплено: ${res.discardedCount}`;
           }
           autoCleanLastSummary = summaryText;
-          memFlashUntil = Date.now() + 2400;
-          setMenuMemVisual(`✓ Очищено: ${summaryText}`, "flash");
-          notifyAutoCleanUI();
+          if (isAuto) {
+            fetch(`${LC_SERVER_ORIGIN}/api/engine/autoclean`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ last_summary: summaryText }),
+            }).catch(() => {});
+          }
+          if (!isWinMinimized) {
+            memFlashUntil = Date.now() + 2400;
+            setMenuMemVisual(`✓ Очищено: ${summaryText}`, "flash");
+            notifyAutoCleanUI();
+          } else if (hasOpenOptionsPage()) {
+            notifyAutoCleanUI();
+          }
           invalidateRustMemCache();
-          win.setTimeout(() => {
-            if (Date.now() >= memFlashUntil - 50) {
-              setMenuMemVisual(
-                lastMemSnap ? `Очистить память · ${formatRam(lastMemSnap.displayBytes)}` : "Очистить память",
-                ""
-              );
-              refreshMemoryBtn(true);
-            }
-          }, 2400);
+          if (!isWinMinimized) {
+            win.setTimeout(() => {
+              if (Date.now() >= memFlashUntil - 50) {
+                setMenuMemVisual(
+                  lastMemSnap ? `Очистить память · ${formatRam(lastMemSnap.displayBytes)}` : "Очистить память",
+                  ""
+                );
+                if (!win.closed && win.windowState !== win.STATE_MINIMIZED) {
+                  refreshMemoryBtn(true);
+                }
+              }
+            }, 2400);
+          }
         } finally {
           memCleanBusy = false;
         }
@@ -6718,7 +8254,7 @@
         const btn = getMenuMemBtn();
         if (!btn) return;
         if (isTabDragActive(win)) return;
-        if (!force && win.windowState === win.STATE_MINIMIZED) return;
+        if (win.windowState === win.STATE_MINIMIZED || areAllBrowserWindowsMinimized()) return;
         if (memCleanBusy || Date.now() < memFlashUntil) return;
         const seq = ++refreshMemSeq;
         const rustMem = await fetchRustEngineMemorySummary(force);
@@ -6735,9 +8271,7 @@
           const info = await getCachedProcInfo(force);
           if (!info || seq !== refreshMemSeq) return;
           commitBytes = getTotalBrowserBytes(info);
-          const osWs = await fetchOsWorkingSet(info);
-          if (seq !== refreshMemSeq) return;
-          displayBytes = osWs && osWs > 0 ? osWs : commitBytes;
+          displayBytes = commitBytes;
           wsBytes = displayBytes;
         }
         applyMemSnapToBtn(btn, displayBytes, wsBytes, commitBytes);
@@ -6754,15 +8288,10 @@
         typeof uri === "string" &&
         (uri.startsWith("about:preferences") || uri.startsWith("about:settings"));
 
-      const hasAnyAudibleTab = () =>
-        Array.from(win.gBrowser?.tabs || []).some(
-          (t) => t && (t.soundPlaying || t.hasAttribute("soundplaying"))
-        );
-
       const postLoadPurgeOnce = async (fallbackPriv) => {
         let postPriv = fallbackPriv;
         try {
-          const pResp = await fetch("http://127.0.0.1:8765/api/engine/purge", {
+          const pResp = await fetch(`${LC_SERVER_ORIGIN}/api/engine/purge`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ mode: "post_load", exclude_pids: [] }),
@@ -6808,16 +8337,32 @@
       // холодную память без CPU-нагрузки сжимает Rust PulseLru (`postLoadPurgeOnce`).
       const maybeShedBeforePurge = async () => {};
 
+      const cancelPostLoadTimers = () => {
+        postLoadSettleSeq++;
+        if (postLoadSettleTimer) {
+          win.clearTimeout(postLoadSettleTimer);
+          postLoadSettleTimer = null;
+        }
+        if (navFallbackTimer) {
+          win.clearTimeout(navFallbackTimer);
+          navFallbackTimer = null;
+        }
+      };
+      win.__lcCancelPostLoadSettle = cancelPostLoadTimers;
+
       const schedulePostLoadSettle = (allowStuckLoad = false, fromSpaLocation = false) => {
         if (postLoadSettleTimer) {
           win.clearTimeout(postLoadSettleTimer);
           postLoadSettleTimer = null;
         }
         const seq = ++postLoadSettleSeq;
+        let settleDeferCount = 0;
 
         const isSettledAndSafe = () =>
           seq === postLoadSettleSeq &&
           !win.closed &&
+          win.windowState !== win.STATE_MINIMIZED &&
+          !areAllBrowserWindowsMinimized() &&
           !isTabDragActive(win) &&
           (allowStuckLoad || !win.gBrowser?.selectedBrowser?.webProgress?.isLoadingDocument);
 
@@ -6825,7 +8370,9 @@
           postLoadSettleTimer = null;
           if (!isSettledAndSafe()) return;
           try {
-            const snap = await fetchRustEngineMemorySummary(true);
+            const snap =
+              (await fetchRustEngineMemorySummary(false)) ||
+              (await fetchRustEngineMemorySummary(true));
             if (!isSettledAndSafe() || !snap || !snap.ok) return;
             const curPriv =
               snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap.working_set_bytes || 0;
@@ -6841,8 +8388,15 @@
         const runSettleOnce = async () => {
           postLoadSettleTimer = null;
           if (!isSettledAndSafe()) return;
+          if (getWindowUserIdleMs() < 1800 && settleDeferCount < 2) {
+            settleDeferCount++;
+            postLoadSettleTimer = win.setTimeout(runSettleOnce, 1800);
+            return;
+          }
           try {
-            const snap = await fetchRustEngineMemorySummary(true);
+            const snap =
+              (await fetchRustEngineMemorySummary(false)) ||
+              (await fetchRustEngineMemorySummary(true));
             if (!isSettledAndSafe() || !snap || !snap.ok) return;
             const curPriv =
               snap.private_ws_bytes > 0 ? snap.private_ws_bytes : snap.working_set_bytes || 0;
@@ -6885,12 +8439,17 @@
           const STOP = Ci.nsIWebProgressListener.STATE_STOP;
           const DOC = Ci.nsIWebProgressListener.STATE_IS_DOCUMENT;
           if ((stateFlags & START) && (stateFlags & DOC) && webProgress?.isTopLevel) {
+            const navBcId = browser?.browsingContext?.id;
+            if (typeof navBcId === "number" && navBcId > 0) {
+              activeVideoByBcId.delete(navBcId);
+            }
             const isHomeOrNewtab = (u) => /^about:(?:home|newtab)(?:$|[?#])/i.test(String(u || ""));
             const prevUri = browser?.__lcLastTopUri || browser?.currentURI?.spec || "";
             const nextUri = request?.URI?.spec || request?.name || "";
             if (isHomeOrNewtab(prevUri) && nextUri && !isHomeOrNewtab(nextUri) && nextUri !== "about:blank") {
               ensureLittleChromeSearchEnginesLazy();
             }
+            if (browser !== win.gBrowser?.selectedBrowser) return;
             if (postLoadSettleTimer) {
               win.clearTimeout(postLoadSettleTimer);
               postLoadSettleTimer = null;
@@ -6906,10 +8465,20 @@
             }
             if (isRealExternalNav) {
               pushEngineContext(win, { navigating: true, force: true });
-              win.setTimeout(() => pushEngineContext(win), 150);
+              win.setTimeout(() => {
+                if (!win.closed && win.windowState !== win.STATE_MINIMIZED && !areAllBrowserWindowsMinimized()) {
+                  pushEngineContext(win);
+                }
+              }, 150);
               navFallbackTimer = win.setTimeout(() => {
                 navFallbackTimer = null;
-                if (win.closed) return;
+                if (
+                  win.closed ||
+                  win.windowState === win.STATE_MINIMIZED ||
+                  areAllBrowserWindowsMinimized()
+                ) {
+                  return;
+                }
                 if (browser) browser.__lcActiveNavTargetUri = "";
                 pushEngineContext(win, { navigating: false, force: true });
                 schedulePostLoadSettle(true, false);
@@ -6919,6 +8488,7 @@
             }
           } else if ((stateFlags & STOP) && (stateFlags & DOC) && webProgress?.isTopLevel) {
             if (browser) browser.__lcActiveNavTargetUri = "";
+            if (browser !== win.gBrowser?.selectedBrowser) return;
             if (navFallbackTimer) {
               win.clearTimeout(navFallbackTimer);
               navFallbackTimer = null;
@@ -6957,9 +8527,10 @@
         } catch {}
       }, 350);
 
-      // --- 4.4 Двухступенчатый Memory Saver (Этап 1: 30с softFreeze + preserveLayers(false) без перезагрузки; Этап 2: 3 мин или 2 мин при >=4 вкладках и >220 МБ -> discardBrowser) ---
+      // --- 4.4 Двухступенчатый Memory Saver (Этап 1: 30с softFreeze + preserveLayers(false) без перезагрузки; Этап 2: только в видимых окнах >= 180с при > 220 МБ -> discardBrowser) ---
       const idleTimer = win.setInterval(() => {
         if (!win || win.closed || (win.gBrowser?.tabs?.length || 0) <= 1) return;
+        if (win.windowState === win.STATE_MINIMIZED || areAllBrowserWindowsMinimized()) return;
         let enabled = true;
         try {
           enabled = Services.prefs.getBoolPref("littlechrome.memorySaver.enabled", true);
@@ -6967,36 +8538,37 @@
         if (!enabled) return;
         (async () => {
           try {
+            if (win.windowState === win.STATE_MINIMIZED || areAllBrowserWindowsMinimized()) return;
             const nowTs = Date.now();
             const tabs = Array.from(win.gBrowser.tabs);
             const stage1Ms = 30 * 1000;
+            const stage2Ms = 180 * 1000;
             let loadedCount = 0;
             for (const t of tabs) {
               if (!t.closing && !t.hasAttribute("pending") && t.linkedPanel) {
                 loadedCount++;
               }
             }
-            let stage2Ms = 180 * 1000;
-            if (loadedCount >= 4) {
-              const snap = await fetchRustEngineMemorySummary(false);
-              const curPriv =
-                snap && snap.private_ws_bytes > 0
-                  ? snap.private_ws_bytes
-                  : snap?.working_set_bytes || 0;
-              if (curPriv > 220 * 1024 * 1024) {
-                stage2Ms = 120 * 1000;
-              }
+            if (loadedCount <= 1) return;
+            const snap = await fetchRustEngineMemorySummary(false);
+            if (win.closed || win.windowState === win.STATE_MINIMIZED || areAllBrowserWindowsMinimized()) {
+              return;
             }
+            const curPriv =
+              snap && snap.private_ws_bytes > 0
+                ? snap.private_ws_bytes
+                : snap?.working_set_bytes || 0;
+            const allowStage2Discard = curPriv > 220 * 1024 * 1024;
             let sleptAny = false;
             for (const tab of tabs) {
               const lastActive = tab.__lcLastActive || 0;
               const idleMs = nowTs - lastActive;
-              if (idleMs >= stage2Ms && isTabStage2DiscardEligible(tab)) {
-                if (await discardTabWithStats(win, tab, null)) {
+              if (allowStage2Discard && idleMs >= stage2Ms && isTabStage2DiscardEligible(tab)) {
+                if (await discardTabWithStats(win, tab, null, false)) {
                   sleptAny = true;
                 }
               } else if (idleMs >= stage1Ms && isTabDiscardEligible(tab)) {
-                if (await softFreezeTab(win, tab, null)) {
+                if (await softFreezeTab(win, tab, null, false)) {
                   sleptAny = true;
                 }
               }
@@ -7004,23 +8576,75 @@
             if (sleptAny) {
               // При открытом окне НЕ вызываем глобальный heap-minimize и PurgeMode::All ("no-gpu"),
               // чтобы автоусыпление фоновой вкладки никогда не давало 4–6% CPU-пик на активной вкладке!
-              if (win.windowState === win.STATE_MINIMIZED && !hasVisibleAudibleTab()) {
-                await requestOsWorkingSetTrim(null, "no-gpu");
-              } else {
-                await requestOsWorkingSetTrim(null, "background");
-              }
+              await requestOsWorkingSetTrim(null, "background");
               refreshMemoryBtn(true);
             }
           } catch {}
         })();
       }, 60000);
 
+      const seenClosePreResumeEvents = new WeakSet();
+      const onWindowClosePreResume = (evt) => {
+        if (evt && typeof evt === "object") {
+          if (seenClosePreResumeEvents.has(evt)) return;
+          seenClosePreResumeEvents.add(evt);
+        }
+        if (win.windowState === win.STATE_MINIMIZED || areAllBrowserWindowsMinimized()) {
+          try {
+            lastAppliedFrameRate = -1;
+            Services.prefs.setIntPref("layout.frame_rate", -1);
+          } catch {}
+          requestEngineResumeOnQuit(true, true, win);
+        }
+      };
+      let closePreResumeRoot = null;
+      try {
+        if (win.windowRoot && win.windowRoot !== win) {
+          closePreResumeRoot = win.windowRoot;
+          closePreResumeRoot.addEventListener("close", onWindowClosePreResume, true);
+        }
+      } catch {
+        closePreResumeRoot = null;
+      }
+      win.addEventListener("close", onWindowClosePreResume, true);
+
       win.addEventListener(
         "unload",
         () => {
+          if (closePreResumeRoot) {
+            try {
+              closePreResumeRoot.removeEventListener("close", onWindowClosePreResume, true);
+            } catch {}
+          }
+          win.removeEventListener("close", onWindowClosePreResume, true);
+          if (win.windowState === win.STATE_MINIMIZED || areAllBrowserWindowsMinimized()) {
+            requestEngineResumeOnQuit(false);
+          }
+          doc.removeEventListener("fullscreenchange", onFullscreenStateChange);
           win.clearInterval(idleTimer);
           stopAppMenuLiveTimer();
           clearTrayTimers();
+          if (soundStopDebounceTimer) {
+            win.clearTimeout(soundStopDebounceTimer);
+            soundStopDebounceTimer = null;
+          }
+          if (prevTabLayerTimer) {
+            win.clearTimeout(prevTabLayerTimer);
+            prevTabLayerTimer = null;
+            prevTabLayerTarget = null;
+          }
+          if (tabCloseTrimTimer) {
+            win.clearTimeout(tabCloseTrimTimer);
+            tabCloseTrimTimer = null;
+          }
+          if (ctxDebounceTimer) {
+            win.clearTimeout(ctxDebounceTimer);
+            ctxDebounceTimer = null;
+          }
+          if (monitorCheckTimer) {
+            win.clearTimeout(monitorCheckTimer);
+            monitorCheckTimer = null;
+          }
           postLoadSettleSeq++;
           if (postLoadSettleTimer) {
             win.clearTimeout(postLoadSettleTimer);
@@ -7078,25 +8702,179 @@
   Services.obs.addObserver(docObserver, "document-element-inserted");
   Services.obs.addObserver(docObserver, "domwindowopened");
 
+  function isBrowserWindowReadyForNav(w) {
+    try {
+      return Boolean(
+        w &&
+          !w.closed &&
+          w.gBrowser &&
+          typeof w.gBrowser.addTab === "function" &&
+          w.gBrowser.selectedBrowser &&
+          (!w.gBrowserInit || w.gBrowserInit.delayedStartupFinished !== false)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function findReadyBrowserWindow() {
+    try {
+      const activeVis = getActiveVisibleBrowserWindow();
+      if (isBrowserWindowReadyForNav(activeVis)) return activeVis;
+    } catch {}
+    try {
+      const recent = Services.wm.getMostRecentWindow("navigator:browser");
+      if (isBrowserWindowReadyForNav(recent)) return recent;
+    } catch {}
+    try {
+      let minimizedFallback = null;
+      for (const w of Services.wm.getEnumerator("navigator:browser")) {
+        if (!isBrowserWindowReadyForNav(w)) continue;
+        if (w.windowState !== w.STATE_MINIMIZED) return w;
+        if (!minimizedFallback) minimizedFallback = w;
+      }
+      if (minimizedFallback) return minimizedFallback;
+    } catch {}
+    return null;
+  }
+
+  function openUrlInBrowser(targetUrl, attempt = 0) {
+    const cleanUrl = String(targetUrl || "").trim();
+    if (!cleanUrl) return;
+    let uri;
+    try {
+      if (/^[A-Za-z]:[\\/]/.test(cleanUrl) || /^\\\\/.test(cleanUrl)) {
+        const localFile = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+        localFile.initWithPath(cleanUrl.replace(/\//g, "\\"));
+        uri = Services.io.newFileURI(localFile);
+      } else {
+        uri = Services.io.newURI(cleanUrl);
+      }
+    } catch {
+      return;
+    }
+
+    const win = findReadyBrowserWindow();
+    if (!win) {
+      if (attempt < 40) {
+        scheduleBootstrapTimeout(() => openUrlInBrowser(cleanUrl, attempt + 1), 150);
+      }
+      return;
+    }
+
+    try {
+      const isNav = !isCalmNonNavUri(uri.spec);
+      const wasMinimized = win.windowState === win.STATE_MINIMIZED;
+      lastUserActivityAt = Date.now();
+      try { win.__lcCancelPostLoadSettle?.(); } catch {}
+      applyTargetFrameRate(lastActiveMonitorHz > 0 ? lastActiveMonitorHz : -1);
+      if (wasMinimized) {
+        restoreWindowActiveTab(win);
+        try { win.restore(); } catch {}
+      }
+      pushEngineContext(win, {
+        navigating: isNav,
+        focused: true,
+        minimized: false,
+        just_restored: wasMinimized,
+        user_idle_ms: 0,
+        force: true,
+      });
+
+      let tab = null;
+      let openedOk = false;
+      win.__lcOpeningUrlContextLock = true;
+      try {
+        try {
+          tab = win.gBrowser.addTab(uri.spec, {
+            triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+          });
+          if (tab) {
+            if (tab.linkedBrowser) {
+              tab.linkedBrowser.__lcActiveNavTargetUri = isNav ? uri.spec : "";
+            }
+            win.gBrowser.selectedTab = tab;
+            openedOk = true;
+          }
+        } catch {}
+
+        if (!openedOk && typeof win.openTrustedLinkIn === "function") {
+          try {
+            win.openTrustedLinkIn(uri.spec, "tab");
+            tab = win.gBrowser.selectedTab || null;
+            if (tab?.linkedBrowser) {
+              tab.linkedBrowser.__lcActiveNavTargetUri = isNav ? uri.spec : "";
+            }
+            openedOk = Boolean(tab);
+          } catch {}
+        }
+
+        if (!openedOk && win.gBrowser?.selectedBrowser?.loadURI) {
+          try {
+            win.gBrowser.selectedBrowser.__lcActiveNavTargetUri = isNav ? uri.spec : "";
+            win.gBrowser.selectedBrowser.loadURI(uri, {
+              triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+            });
+            tab = win.gBrowser.selectedTab || null;
+            openedOk = true;
+          } catch {}
+        }
+      } finally {
+        win.__lcOpeningUrlContextLock = false;
+      }
+
+      if (!openedOk) {
+        if (attempt < 40) {
+          scheduleBootstrapTimeout(() => openUrlInBrowser(cleanUrl, attempt + 1), 150, win);
+        }
+        return;
+      }
+
+      if (tab) {
+        try { tab.removeAttribute("lc-min-deactivated"); } catch {}
+        wakeSoftFrozenTab(tab);
+        try {
+          if (tab.linkedBrowser) {
+            tab.linkedBrowser.docShellIsActive = true;
+            tab.linkedBrowser.preserveLayers?.(true);
+          }
+        } catch {}
+      }
+      try { win.focus(); } catch {}
+      try {
+        if (win.gBrowser.selectedBrowser) {
+          win.gBrowser.selectedBrowser.docShellIsActive = true;
+          win.gBrowser.selectedBrowser.preserveLayers?.(true);
+        }
+      } catch {}
+      try { tab?.linkedBrowser?.focus?.(); } catch {}
+      try { win.gBrowser.selectedBrowser?.focus?.(); } catch {}
+      pushEngineContext(win, {
+        navigating: isNav,
+        focused: true,
+        minimized: false,
+        just_restored: wasMinimized,
+        user_idle_ms: 0,
+        force: true,
+      });
+    } catch {
+      if (attempt < 12) {
+        scheduleBootstrapTimeout(() => openUrlInBrowser(cleanUrl, attempt + 1), 150, win);
+      }
+    }
+  }
+
   // Мост одиночного экземпляра для Windows Default Browser: открывает внешние URL в текущем окне
   async function startBrowserCommandSyncLoop() {
     let seq = 0;
     let wasOffline = false;
-    try {
-      const initResp = await fetch("http://127.0.0.1:8765/api/system/command/wait", { cache: "no-store" });
-      if (initResp.ok) {
-        const initCmd = await initResp.json().catch(() => null);
-        if (initCmd && typeof initCmd.seq === "number") seq = initCmd.seq;
-      } else {
-        wasOffline = true;
-      }
-    } catch {
-      wasOffline = true;
-    }
+    let errStreak = 0;
     while (true) {
       try {
-        const resp = await fetch(`http://127.0.0.1:8765/api/system/command/wait?seq=${seq}`, { cache: "no-store" });
+        const resp = await fetch(`${LC_SERVER_ORIGIN}/api/system/command/wait?seq=${seq}`, { cache: "no-store" });
         if (resp.ok) {
+          errStreak = 0;
+          lastRustEngineSeenAt = Date.now();
           if (wasOffline) {
             wasOffline = false;
             if (!autoCleanRustActive && !autoCleanRustEndpointMissing && getAutoCleanConfig().enabled) {
@@ -7106,87 +8884,174 @@
           const cmd = await resp.json().catch(() => null);
           if (cmd && typeof cmd.seq === "number" && cmd.seq > seq) {
             seq = cmd.seq;
-            if (cmd.action === "soft_gc") {
-              // Спокойный сброс рабочей памяти по сигналу Rust-губернатора без stop-the-world heap-minimize / Cu.forceGC().
-              const win = Services.wm.getMostRecentWindow("navigator:browser");
-              if (win && !win.closed && !isTabDragActive(win) && !hasVisibleAudibleTab()) {
-                requestOsWorkingSetTrim(null, "post_load").catch(() => {});
-              }
-            } else if (cmd.action === "auto_clean") {
-              const cfg = getAutoCleanConfig();
-              if (cfg.enabled) {
-                const win = Services.wm.getMostRecentWindow("navigator:browser");
-                if (win) {
-                  if (isTabDragActive(win)) {
-                    rescheduleAutoClean(5000);
-                  } else {
-                    autoCleanNextAt = Date.now() + cfg.intervalSeconds * 1000;
-                    notifyAutoCleanUI();
-                    (async () => {
-                      try {
-                        if (typeof win.__lcTriggerMemoryClean === "function") {
-                          await win.__lcTriggerMemoryClean("auto");
-                        } else {
-                          await minimizeMemoryNow(true, {
-                            skipHeapMinimizeIfAudible: true,
-                            isAutoClean: true,
-                          });
-                        }
-                      } catch {}
-                      const latest = getAutoCleanConfig();
-                      if (latest.enabled) {
-                        autoCleanNextAt = Date.now() + latest.intervalSeconds * 1000;
-                        notifyAutoCleanUI();
-                      }
-                    })();
+            try {
+              if (cmd.action === "set_fps") {
+                const rawFps = String(cmd.arg ?? "").trim();
+                if (rawFps !== "") {
+                  const fps = Number(rawFps);
+                  if (Number.isInteger(fps) && (fps === -1 || (fps >= 1 && fps <= 500))) {
+                    applyTargetFrameRate(fps >= 0 && fps < 15 ? -1 : fps);
                   }
                 }
-              }
-            } else if (cmd.action === "icon_updated") {
-              refreshActiveCustomIcon();
-            } else if (cmd.action === "open_url" && cmd.arg) {
-              const targetUrl = String(cmd.arg).trim();
-              const win = Services.wm.getMostRecentWindow("navigator:browser");
-              if (win && win.gBrowser && targetUrl) {
-                try {
-                  let uri;
-                  if (/^[A-Za-z]:[\\/]/.test(targetUrl) || /^\\\\/.test(targetUrl)) {
-                    const localFile = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
-                    localFile.initWithPath(targetUrl.replace(/\//g, "\\"));
-                    uri = Services.io.newFileURI(localFile);
-                  } else {
-                    uri = Services.io.newURI(targetUrl);
+              } else if (cmd.action === "soft_gc") {
+                if (!softGcCheckInFlight) {
+                  softGcCheckInFlight = true;
+                  (async () => {
+                    try {
+                      const win =
+                        getActiveVisibleBrowserWindow() ||
+                        Services.wm.getMostRecentWindow("navigator:browser");
+                      if (
+                        areAllBrowserWindowsMinimized() ||
+                        hasAnyAudibleTab() ||
+                        isAnyActiveVideo() ||
+                        isAnyTabDragActive() ||
+                        isAnyBrowserWindowLoading() ||
+                        (win && isTabDragActive(win))
+                      ) {
+                        return;
+                      }
+                      if (getWindowUserIdleMs() < 12000) {
+                        return;
+                      }
+                      const snap = await fetchRustEngineMemorySummary(false);
+                      const commitBytes = snap
+                        ? snap.commit_bytes || snap.private_ws_bytes || snap.working_set_bytes || 0
+                        : 0;
+                      const wsBytes = snap ? snap.working_set_bytes || 0 : 0;
+                      if (
+                        commitBytes <= 220 * 1024 * 1024 ||
+                        (wsBytes <= 180 * 1024 * 1024 && commitBytes <= 360 * 1024 * 1024)
+                      ) {
+                        return;
+                      }
+                      if (
+                        areAllBrowserWindowsMinimized() ||
+                        hasAnyAudibleTab() ||
+                        isAnyActiveVideo() ||
+                        isAnyTabDragActive() ||
+                        isAnyBrowserWindowLoading() ||
+                        getWindowUserIdleMs() < 12000
+                      ) {
+                        return;
+                      }
+                      const compacted = await minimizeMemoryUsageSafe("soft_gc");
+                      if (!compacted) return;
+                      if (softGcTrimTimer && softGcTrimWin) {
+                        try {
+                          softGcTrimWin.clearTimeout(softGcTrimTimer);
+                        } catch {}
+                        softGcTrimTimer = null;
+                        softGcTrimWin = null;
+                      }
+                      const timerWin =
+                        win && !win.closed
+                          ? win
+                          : Services.wm.getMostRecentWindow("navigator:browser");
+                      if (timerWin && !timerWin.closed) {
+                        softGcTrimWin = timerWin;
+                        softGcTrimTimer = timerWin.setTimeout(() => {
+                          softGcTrimTimer = null;
+                          softGcTrimWin = null;
+                          if (
+                            !areAllBrowserWindowsMinimized() &&
+                            !hasAnyAudibleTab() &&
+                            !isAnyActiveVideo() &&
+                            !isAnyTabDragActive() &&
+                            !isAnyBrowserWindowLoading()
+                          ) {
+                            requestOsWorkingSetTrim(null, "post_load").catch(() => {});
+                          }
+                        }, 300);
+                      } else if (
+                        !areAllBrowserWindowsMinimized() &&
+                        !hasAnyAudibleTab() &&
+                        !isAnyActiveVideo() &&
+                        !isAnyTabDragActive() &&
+                        !isAnyBrowserWindowLoading()
+                      ) {
+                        requestOsWorkingSetTrim(null, "post_load").catch(() => {});
+                      }
+                    } finally {
+                      softGcCheckInFlight = false;
+                    }
+                  })();
+                }
+              } else if (cmd.action === "auto_clean") {
+                const cfg = getAutoCleanConfig();
+                const win = findReadyBrowserWindow() || Services.wm.getMostRecentWindow("navigator:browser");
+                if (win && isTabDragActive(win)) {
+                  rescheduleAutoClean(5000);
+                } else {
+                  const shouldUpdateUi = !areAllBrowserWindowsMinimized() || hasOpenOptionsPage();
+                  if (shouldUpdateUi) {
+                    autoCleanNextAt = Date.now() + cfg.intervalSeconds * 1000;
+                    notifyAutoCleanUI();
                   }
-                  const tab = win.gBrowser.addTab(uri.spec, {
-                    triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
-                  });
-                  win.gBrowser.selectedTab = tab;
-                  if (win.windowState === win.STATE_MINIMIZED) {
-                    win.restore();
-                  }
-                  win.focus();
-                } catch {}
+                  (async () => {
+                    try {
+                      if (win && typeof win.__lcTriggerMemoryClean === "function") {
+                        await win.__lcTriggerMemoryClean("auto");
+                      } else {
+                        await minimizeMemoryNow(true, {
+                          skipHeapMinimizeIfAudible: true,
+                          isAutoClean: true,
+                        });
+                      }
+                    } catch {}
+                    const latest = getAutoCleanConfig();
+                    if (latest.enabled && (!areAllBrowserWindowsMinimized() || hasOpenOptionsPage())) {
+                      autoCleanNextAt = Date.now() + latest.intervalSeconds * 1000;
+                      notifyAutoCleanUI();
+                    }
+                  })();
+                }
+              } else if (cmd.action === "icon_updated") {
+                refreshActiveCustomIcon();
+              } else if (cmd.action === "open_url") {
+                const targetUrl = String(cmd.arg || cmd.url || "").trim();
+                if (targetUrl) {
+                  openUrlInBrowser(targetUrl, 0);
+                }
               }
-            }
+            } catch {}
+          } else if (!cmd) {
+            await sleepMs(100);
           }
         } else {
           wasOffline = true;
-          await sleepMs(4000);
+          errStreak++;
+          await sleepMs(Math.min(4000, 200 * Math.pow(2, Math.min(errStreak - 1, 4))));
         }
       } catch {
         wasOffline = true;
-        await sleepMs(4000);
+        errStreak++;
+        await sleepMs(Math.min(4000, 200 * Math.pow(2, Math.min(errStreak - 1, 4))));
       }
     }
   }
 
-  ensureNativeDohProviders();
-  hookGlobalShellService();
-  startThemeSyncLoop();
+  // R6: неблокирующая синхронизация критичного канала команд сразу, а не-визуальные фоновые
+  // инициализации/таймеры откладываем после первой отрисовки окна браузера.
+  syncInitialDisplayHz();
   startBrowserCommandSyncLoop();
-  rescheduleAutoClean();
-  // Откладываем некритичные фоновые проверки (кастомная иконка -> 95с; статус браузера по умолчанию и SearchService -> только по требованию).
   {
+    let postPaintInitDone = false;
+    const runPostPaintBackgroundInit = () => {
+      if (postPaintInitDone) return;
+      postPaintInitDone = true;
+      ensureNativeDohProviders();
+      hookGlobalShellService();
+      syncExternalThemeStateEverywhere();
+      startThemeSyncLoop();
+      rescheduleAutoClean();
+    };
+    const w0 = Services.wm.getMostRecentWindow("navigator:browser");
+    if (w0 && !w0.closed && typeof w0.requestAnimationFrame === "function") {
+      w0.requestAnimationFrame(() => w0.setTimeout(runPostPaintBackgroundInit, 40));
+    } else {
+      scheduleBootstrapTimeout(runPostPaintBackgroundInit, 180);
+    }
     const scheduleStartupDeferred = (key, delayMs, fn) => {
       const w = Services.wm.getMostRecentWindow("navigator:browser");
       if (w && !w.closed) {
@@ -7208,7 +9073,9 @@
         fn();
       }
     };
-    scheduleStartupDeferred("__lcCustomIconInitTimer", 95000, () => refreshActiveCustomIcon());
+    scheduleStartupDeferred("__lcCustomIconInitTimer", 95000, () => {
+      if (!areAllBrowserWindowsMinimized()) refreshActiveCustomIcon();
+    });
   }
 
   // Универсальная стартовая стабилизация ОЗУ (работает для спокойной стартовой вкладки about:home/about:newtab;
@@ -7235,7 +9102,7 @@
     const sendStartupPurgeWithRetry = async (mode = "startup", maxAttempts = 6, retryDelayMs = 600) => {
       for (let i = 0; i < maxAttempts; i++) {
         try {
-          const r = await fetch("http://127.0.0.1:8765/api/engine/purge", {
+          const r = await fetch(`${LC_SERVER_ORIGIN}/api/engine/purge`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ mode, exclude_pids: [] }),
@@ -7360,8 +9227,8 @@
         await softFreezeStartupBgTabs();
         if (w.closed || isTabDragActive(w)) return;
 
-        // После стабилизации окна (~1500 мс) мягко поджимаем память (PulseLru mode: "startup")
-        // ТОЛЬКО если Private WS превышает 56 МБ и отсутствуют восстановленные http(s)-вкладки; без stop-the-world heap-minimize.
+        // После стабилизации окна (~900 мс) мягко поджимаем память (PulseLru mode: "startup"),
+        // без stop-the-world heap-minimize.
         w.setTimeout(async () => {
           try {
             if (w.closed || isTabDragActive(w)) return;
@@ -7372,24 +9239,15 @@
               w.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec ||
               "";
             if (settleSpec && !isCalmNonNavUri(settleSpec)) return;
-            const snap = await fetchRustEngineMemorySummary(false);
-            const curPriv =
-              snap && snap.ok
-                ? snap.private_ws_bytes > 0
-                  ? snap.private_ws_bytes
-                  : snap.working_set_bytes || 0
-                : 0;
-            if (curPriv > 56 * MB) {
-              await softFreezeStartupBgTabs();
-              await sendStartupPurgeWithRetry("startup", 4, 500);
-            }
+            await softFreezeStartupBgTabs();
+            await sendStartupPurgeWithRetry("startup", 4, 450);
           } catch {}
-        }, 1500);
+        }, 900);
 
-        // Единственная страховочная проверка на +6000 мс (mode: "post_load", без heap-minimize)
+        // Опциональная страховочная проверка на +3000 мс (только если > 95 МБ на about:home / > 140 МБ)
         w.setTimeout(() => {
-          runStartupFollowupStage(w, 64 * MB, 145 * MB);
-        }, 6000);
+          runStartupFollowupStage(w, 95 * MB, 140 * MB);
+        }, 3000);
       } catch {}
     };
     const w = Services.wm.getMostRecentWindow("navigator:browser");
@@ -7504,7 +9362,7 @@
       scheduleRdpTeardown(100);
       return "teardown_scheduled";
     };
-    scheduleRdpTeardown(5000);
+    scheduleRdpTeardown(20000);
   } else {
     scheduleStartupHomeCleanup(50);
   }

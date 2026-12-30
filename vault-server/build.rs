@@ -25,7 +25,7 @@ fn main() {
         return;
     }
 
-    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.1.9".to_string());
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.0.0".to_string());
     let mut parts = pkg_ver
         .split('.')
         .map(|s| s.parse::<u16>().unwrap_or(0))

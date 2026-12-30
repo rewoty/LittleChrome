@@ -107,15 +107,14 @@ pub fn build_router_with_governor(
     let autoclean_wake = Arc::new(Notify::new());
     let translator = Arc::new(engine::translator::TranslateEngine::default());
     let tor = tor::TorManager::new(data_dir);
-    let (cmd_tx, cmd_rx) = tokio::sync::watch::channel(routes::BrowserCommand::default());
+    let cmd_queue = routes::BrowserCommandQueue::new();
     build_router_full(
         db,
         theme_path,
         governor,
         governor_wake,
         tor,
-        cmd_tx,
-        cmd_rx,
+        cmd_queue,
         autoclean,
         autoclean_wake,
         translator,
@@ -129,8 +128,7 @@ pub fn build_router_full(
     governor: engine::MemoryGovernor,
     governor_wake: Arc<Notify>,
     tor: tor::TorManager,
-    cmd_tx: tokio::sync::watch::Sender<routes::BrowserCommand>,
-    cmd_rx: tokio::sync::watch::Receiver<routes::BrowserCommand>,
+    cmd_queue: routes::BrowserCommandQueue,
     autoclean: Arc<std::sync::Mutex<routes::AutoCleanRuntimeState>>,
     autoclean_wake: Arc<Notify>,
     translator: Arc<engine::translator::TranslateEngine>,
@@ -158,10 +156,11 @@ pub fn build_router_full(
         session_path,
         theme_tx,
         _theme_rx,
-        cmd_tx,
-        _cmd_rx: cmd_rx,
+        cmd_queue,
         governor,
         governor_wake,
+        last_monitor_hz: Arc::new(std::sync::atomic::AtomicU32::new(60)),
+        monitor_hz_cache: Arc::new(std::sync::Mutex::new(routes::MonitorHzCache::default())),
         tor,
         updater: updater::UpdateManager::new(),
         autoclean,
@@ -206,9 +205,11 @@ pub fn build_router_full(
             post(routes::open_default_browser_settings),
         )
         .route("/api/system/cursor", get(routes::cursor_pos))
+        .route("/api/system/display-hz", get(routes::system_display_hz))
         .route("/api/engine/memory", get(routes::engine_memory))
         .route("/api/engine/status", get(routes::engine_status))
         .route("/api/engine/purge", post(routes::engine_purge))
+        .route("/api/engine/resume", post(routes::engine_resume))
         .route("/api/engine/context", post(routes::engine_context))
         .route(
             "/api/engine/autoclean",
@@ -224,6 +225,7 @@ pub fn build_router_full(
         .route("/api/translate/clear", post(routes::translate_clear))
         .route("/api/vault/csv/parse", post(routes::vault_csv_parse))
         .route("/api/vault/csv/export", post(routes::vault_csv_export))
+        .route("/api/vault/domain/match", post(routes::vault_domain_match))
         .route("/api/vault/crypto/derive", post(routes::vault_crypto_derive))
         .route("/api/vault/crypto/encrypt", post(routes::vault_crypto_encrypt))
         .route("/api/vault/crypto/decrypt", post(routes::vault_crypto_decrypt))
@@ -355,20 +357,11 @@ fn spawn_test_perf_logger(governor: engine::MemoryGovernor, path: PathBuf) {
             let sample = tokio::task::spawn_blocking(move || {
                 let snap = gov.scan_memory();
                 let status = gov.status();
-                let procs = snap.processes.as_deref().unwrap_or(&[]);
-                let mut cpus: Vec<(u32, Option<u64>)> = Vec::with_capacity(procs.len());
-                for p in procs {
-                    #[cfg(windows)]
-                    let ct = engine::read_process_cpu_time_100ns(p.pid);
-                    #[cfg(not(windows))]
-                    let ct = None;
-                    cpus.push((p.pid, ct));
-                }
-                (snap, status, cpus)
+                (snap, status)
             })
             .await;
 
-            let Ok((snap, status, cpus)) = sample else {
+            let Ok((snap, status)) = sample else {
                 continue;
             };
             let procs = snap.processes.as_deref().unwrap_or(&[]);
@@ -388,10 +381,10 @@ fn spawn_test_perf_logger(governor: engine::MemoryGovernor, path: PathBuf) {
             let mut parent_faults = 0u64;
             let mut tab_faults = 0u64;
 
-            let mut next_cpu: HashMap<u32, u64> = HashMap::with_capacity(cpus.len());
+            let mut next_cpu: HashMap<u32, u64> = HashMap::with_capacity(procs.len());
             let mut next_faults: HashMap<u32, u32> = HashMap::with_capacity(procs.len());
 
-            for (idx, p) in procs.iter().enumerate() {
+            for p in procs.iter() {
                 let b = if p.private_ws_bytes > 0 {
                     p.private_ws_bytes
                 } else {
@@ -428,7 +421,8 @@ fn spawn_test_perf_logger(governor: engine::MemoryGovernor, path: PathBuf) {
                     }
                 }
 
-                if let Some(&(_, Some(ct))) = cpus.get(idx) {
+                if p.cpu_time_100ns > 0 {
+                    let ct = p.cpu_time_100ns;
                     if let Some(&prev_ct) = prev_cpu.get(&p.pid) {
                         let d = ct.saturating_sub(prev_ct);
                         total_cpu_100ns = total_cpu_100ns.saturating_add(d);
@@ -532,27 +526,25 @@ fn main() {
 }
 
 async fn wait_governor_tick_or_wake(
-    governor: &engine::MemoryGovernor,
+    _governor: &engine::MemoryGovernor,
     governor_wake: &Notify,
     wait: std::time::Duration,
 ) {
-    let tick_deadline = tokio::time::Instant::now() + wait;
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= tick_deadline {
-            break;
-        }
-        let remaining = tick_deadline.saturating_duration_since(now);
-        let step = if governor.is_cpu_throttled_foreground() {
-            let _ = governor.lift_cpu_cap_if_active_input();
-            remaining.min(std::time::Duration::from_millis(50))
-        } else {
-            remaining
-        };
-        tokio::select! {
-            _ = tokio::time::sleep(step) => {}
-            _ = governor_wake.notified() => break,
-        }
+    tokio::select! {
+        _ = tokio::time::sleep(wait) => {}
+        _ = governor_wake.notified() => {}
+    }
+}
+
+fn dispatch_governor_report_commands(
+    report: &engine::TickReport,
+    cmd_queue: &routes::BrowserCommandQueue,
+) {
+    if let Some(fps) = report.target_fps_change {
+        cmd_queue.push("set_fps", fps.to_string());
+    }
+    if report.request_soft_gc {
+        cmd_queue.push("soft_gc", "");
     }
 }
 
@@ -572,6 +564,7 @@ async fn async_main() {
     let theme_path = data_dir.join("theme.json");
     let autoclean_path = data_dir.join("autoclean.json");
     let governor = engine::MemoryGovernor::new();
+    let governor_shutdown = governor.clone();
     let governor_wake = Arc::new(Notify::new());
     let autoclean = Arc::new(std::sync::Mutex::new(routes::AutoCleanRuntimeState::load(
         autoclean_path,
@@ -580,17 +573,16 @@ async fn async_main() {
     let translator = Arc::new(engine::translator::TranslateEngine::default());
     let tor = tor::TorManager::new(data_dir);
     let tor_shutdown = tor.clone();
-    let (cmd_tx, cmd_rx) = tokio::sync::watch::channel(routes::BrowserCommand::default());
-    let gov_cmd_tx = cmd_tx.clone();
-    let autoclean_cmd_tx = cmd_tx.clone();
+    let cmd_queue = routes::BrowserCommandQueue::new();
+    let gov_cmd_queue = cmd_queue.clone();
+    let autoclean_cmd_queue = cmd_queue.clone();
     let app = build_router_full(
         db,
         theme_path,
         governor.clone(),
         governor_wake.clone(),
         tor,
-        cmd_tx,
-        cmd_rx,
+        cmd_queue,
         autoclean.clone(),
         autoclean_wake.clone(),
         translator,
@@ -621,13 +613,18 @@ async fn async_main() {
     let _ = engine::trim_current_process_working_set();
 
     // Адаптивный фоновый Rust-губернатор памяти Gecko (`littlechrome-engine`):
-    // в покое тикает по recommended_tick_interval(), при разворачивании из трея / смене вкладки
-    // мгновенно пробуждается по Notify, а при активном CPU-ограничении на переднем плане
-    // опрашивает GetLastInputInfo() каждые 50 мс для снятия лимита без лишних полных сканов tick().
+    // в первые 2с старта тикает каждые 250 мс (перехват спавна Parent/GPU/TAB/RDD без лишнего ЦП на опросе),
+    // затем переходит на recommended_tick_interval() и мгновенно пробуждается по Notify при событиях окна.
     tokio::spawn(async move {
         let mut last_logged_cpu_cap_pct: f64 = -1.0;
+        let mut startup_fast_ticks: u8 = 0;
         loop {
-            let wait = governor.recommended_tick_interval();
+            let wait = if startup_fast_ticks < 16 {
+                startup_fast_ticks += 1;
+                std::time::Duration::from_millis(125)
+            } else {
+                governor.recommended_tick_interval()
+            };
             wait_governor_tick_or_wake(&governor, &governor_wake, wait).await;
             let gov = governor.clone();
             if let Ok(report) = tokio::task::spawn_blocking(move || gov.tick()).await {
@@ -640,13 +637,7 @@ async fn async_main() {
                         report.cpu_cap_rate_pct
                     );
                 }
-                if report.request_soft_gc {
-                    gov_cmd_tx.send_modify(|cmd| {
-                        cmd.seq = cmd.seq.saturating_add(1);
-                        cmd.action = "soft_gc".to_string();
-                        cmd.arg.clear();
-                    });
-                }
+                dispatch_governor_report_commands(&report, &gov_cmd_queue);
             }
         }
     });
@@ -684,11 +675,7 @@ async fn async_main() {
                         let now = routes::now_epoch_ms();
                         guard.next_run_ms = now
                             .saturating_add(guard.config.interval_seconds.saturating_mul(1000));
-                        autoclean_cmd_tx.send_modify(|cmd| {
-                            cmd.seq = cmd.seq.saturating_add(1);
-                            cmd.action = "auto_clean".to_string();
-                            cmd.arg.clear();
-                        });
+                        autoclean_cmd_queue.push("auto_clean", "");
                     }
                 }
                 Some(ms) => {
@@ -702,14 +689,16 @@ async fn async_main() {
     });
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(governor_shutdown.clone()))
         .await
         .expect("Ошибка сервера");
+    let _ = governor_shutdown.resume_all_suspended_processes_for_restore(true);
     tor_shutdown.shutdown();
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(governor: engine::MemoryGovernor) {
     let _ = tokio::signal::ctrl_c().await;
+    let _ = governor.resume_all_suspended_processes_for_restore(true);
     println!("[vault-server] Завершение работы...");
 }
 
@@ -1830,5 +1819,283 @@ mod tests {
             started_full.elapsed() >= std::time::Duration::from_millis(300),
             "wait_governor_tick_or_wake must sleep full interval without premature wakeup"
         );
+        assert!(!governor.poll_active_input_lift_step());
+    }
+
+    #[tokio::test]
+    async fn test_system_display_hz_and_engine_context_fps_contract() {
+        let db = Database::open_in_memory().unwrap();
+        let app = build_router(db, std::env::temp_dir().join("lc_test_display_hz.json"));
+
+        // 1. GET /api/system/display-hz returns valid Hz + smart target_fps + power_mode
+        let hz_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/system/display-hz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hz_resp.status(), StatusCode::OK);
+        assert_eq!(
+            hz_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let hz_bytes = axum::body::to_bytes(hz_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let hz_json: serde_json::Value = serde_json::from_slice(&hz_bytes).unwrap();
+        assert_eq!(hz_json["ok"], true);
+        let monitor_hz = hz_json["monitor_hz"].as_u64().expect("monitor_hz u64");
+        assert!((30..=500).contains(&monitor_hz));
+        let initial_mode = hz_json["power_mode"].as_str().unwrap();
+        assert!(matches!(initial_mode, "active" | "idle_calm"));
+        if initial_mode == "active" {
+            assert_eq!(
+                hz_json["target_fps"].as_i64(),
+                Some(monitor_hz as i64)
+            );
+        } else {
+            assert_eq!(
+                hz_json["target_fps"].as_i64(),
+                Some(-1)
+            );
+        }
+
+        // 2. POST /api/engine/context with minimized: true returns target_fps = -1 & power_mode = "minimized"
+        let min_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/engine/context")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "parent_pid": 4321,
+                            "active_tab_pid": 5432,
+                            "audible_pids": [],
+                            "dragging": false,
+                            "focused": false,
+                            "minimized": true,
+                            "just_restored": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(min_resp.status(), StatusCode::OK);
+        let min_bytes = axum::body::to_bytes(min_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let min_json: serde_json::Value = serde_json::from_slice(&min_bytes).unwrap();
+        assert_eq!(min_json["ok"], true);
+        assert_eq!(min_json["target_fps"], -1);
+        assert_eq!(min_json["power_mode"], "minimized");
+        assert_eq!(min_json["monitor_hz"], monitor_hz);
+
+        // 3. POST /api/engine/context with minimized: false, focused: false, calm -> background_calm at hz.min(30)
+        let bg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/engine/context")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "parent_pid": 4321,
+                            "active_tab_pid": 5432,
+                            "audible_pids": [],
+                            "dragging": false,
+                            "focused": false,
+                            "minimized": false,
+                            "just_restored": false,
+                            "has_active_video": false,
+                            "user_idle_ms": 0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bg_resp.status(), StatusCode::OK);
+        let bg_bytes = axum::body::to_bytes(bg_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let bg_json: serde_json::Value = serde_json::from_slice(&bg_bytes).unwrap();
+        assert_eq!(bg_json["ok"], true);
+        let bg_hz = bg_json["monitor_hz"].as_u64().unwrap();
+        assert!((30..=500).contains(&bg_hz));
+        assert_eq!(bg_json["target_fps"].as_i64(), Some((bg_hz as i64).min(30)));
+        assert_eq!(bg_json["power_mode"], "background_calm");
+
+        // 4. POST /api/engine/context with focused: true & active input -> active at full monitor_hz
+        let fg_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/engine/context")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "parent_pid": 4321,
+                            "active_tab_pid": 5432,
+                            "audible_pids": [5432],
+                            "dragging": false,
+                            "focused": true,
+                            "minimized": false,
+                            "just_restored": true,
+                            "user_idle_ms": 0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fg_resp.status(), StatusCode::OK);
+        let fg_bytes = axum::body::to_bytes(fg_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let fg_json: serde_json::Value = serde_json::from_slice(&fg_bytes).unwrap();
+        assert_eq!(fg_json["ok"], true);
+        let fg_hz = fg_json["monitor_hz"].as_u64().unwrap();
+        assert!((30..=500).contains(&fg_hz));
+        assert_eq!(fg_json["target_fps"].as_i64(), Some(fg_hz as i64));
+        assert_eq!(fg_json["power_mode"], "active");
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_governor_report_commands_pushes_set_fps_without_duplicate_spam() {
+        let db = Database::open_in_memory().unwrap();
+        let governor = engine::MemoryGovernor::new();
+        let governor_wake = Arc::new(Notify::new());
+        let cmd_queue = routes::BrowserCommandQueue::new();
+        let tor = tor::TorManager::new(std::env::temp_dir().join("lc_test_cmd_queue_tor"));
+        let autoclean = Arc::new(std::sync::Mutex::new(routes::AutoCleanRuntimeState::load(
+            std::env::temp_dir().join("lc_test_cmd_queue_ac.json"),
+        )));
+        let app = build_router_full(
+            db,
+            std::env::temp_dir().join("lc_test_cmd_queue.json"),
+            governor.clone(),
+            governor_wake,
+            tor,
+            cmd_queue.clone(),
+            autoclean,
+            Arc::new(Notify::new()),
+            Arc::new(engine::translator::TranslateEngine::default()),
+        );
+
+        // 1. First target_fps_change -> pushes set_fps "60" (seq 1)
+        let r1 = engine::TickReport {
+            target_fps_change: Some(60),
+            ..Default::default()
+        };
+        dispatch_governor_report_commands(&r1, &cmd_queue);
+        let c1 = cmd_queue.next_after(0).unwrap();
+        assert_eq!(c1.seq, 1);
+        assert_eq!(c1.action, "set_fps");
+        assert_eq!(c1.arg, "60");
+
+        // 2. Consecutive report with target_fps_change: None (no state change in governor.tick()) -> no command spam
+        let r_none = engine::TickReport::default();
+        dispatch_governor_report_commands(&r_none, &cmd_queue);
+        assert_eq!(cmd_queue.next_after(1), None);
+        assert_eq!(cmd_queue.latest_or_default().seq, 1);
+
+        // 3. Regression test for P1 split-brain bug:
+        //    After previously dispatching 60, HTTP route calls sync_smart_target_fps(165);
+        //    when governor.tick() next transitions 165 -> 60 and emits target_fps_change = Some(60),
+        //    dispatch_governor_report_commands MUST push set_fps "60" (seq 2) without dropping it!
+        governor.sync_smart_target_fps(165);
+        assert_eq!(governor.smart_target_fps(), Some(165));
+        let r_back_to_60 = engine::TickReport {
+            target_fps_change: Some(60),
+            ..Default::default()
+        };
+        dispatch_governor_report_commands(&r_back_to_60, &cmd_queue);
+        let c2 = cmd_queue.next_after(1).unwrap();
+        assert_eq!(c2.seq, 2);
+        assert_eq!(c2.action, "set_fps");
+        assert_eq!(c2.arg, "60");
+
+        // 4. Simultaneous set_fps Some(48) + request_soft_gc -> wait?seq=2 delivers seq=3 (set_fps),
+        //    and wait?seq=3 delivers seq=4 (soft_gc) in strict FIFO order without dropping either!
+        let r3 = engine::TickReport {
+            target_fps_change: Some(48),
+            request_soft_gc: true,
+            ..Default::default()
+        };
+        dispatch_governor_report_commands(&r3, &cmd_queue);
+
+        let resp1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/system/command/wait?seq=2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let b1 = axum::body::to_bytes(resp1.into_body(), 64 * 1024).await.unwrap();
+        let j1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        assert_eq!(j1["seq"], 3);
+        assert_eq!(j1["action"], "set_fps");
+        assert_eq!(j1["arg"], "48");
+
+        let resp2 = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/system/command/wait?seq=3")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let b2 = axum::body::to_bytes(resp2.into_body(), 64 * 1024).await.unwrap();
+        let j2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(j2["seq"], 4);
+        assert_eq!(j2["action"], "soft_gc");
+        assert_eq!(j2["arg"], "");
+
+        // 5. Real governor.tick() integration check: consecutive tick() calls on idle state emit at most one
+        //    target_fps_change (-1 Hardware VSync for idle_calm), and after sync_smart_target_fps(165) when idle, next tick() emits Some(-1).
+        governor.set_monitor_hz(165);
+        governor.update_context(engine::BrowserContext {
+            focused: true,
+            minimized: false,
+            navigating: false,
+            has_active_video: false,
+            user_idle_ms: Some(3_000),
+            ..Default::default()
+        });
+        let t1 = governor.tick();
+        assert_eq!(t1.target_fps_change, Some(-1));
+        let t2 = governor.tick();
+        assert_eq!(t2.target_fps_change, None);
+        governor.sync_smart_target_fps(165);
+        let t3 = governor.tick();
+        assert_eq!(t3.target_fps_change, Some(-1));
+        dispatch_governor_report_commands(&t3, &cmd_queue);
+        let c5 = cmd_queue.next_after(4).unwrap();
+        assert_eq!(c5.seq, 5);
+        assert_eq!(c5.action, "set_fps");
+        assert_eq!(c5.arg, "-1");
     }
 }

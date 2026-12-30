@@ -86,19 +86,26 @@ const LiteBlocker = (() => {
 
   let enabled = true;
   let blockedTotal = 0;
+  let cachedBlockedPatterns = null;
+  let listenerAttached = false;
+  const CANCEL_RESULT = Object.freeze({ cancel: true });
+  const EMPTY_RESULT = Object.freeze({});
 
-  function buildBlockedUrlPatterns() {
-    const patterns = [];
-    for (const host of BLOCKED_HOST_SET) {
-      patterns.push(`*://*.${host}/*`);
+  function getBlockedUrlPatterns() {
+    if (!cachedBlockedPatterns) {
+      const patterns = [];
+      for (const host of BLOCKED_HOST_SET) {
+        patterns.push(`*://*.${host}/*`);
+      }
+      cachedBlockedPatterns = patterns;
     }
-    return patterns;
+    return cachedBlockedPatterns;
   }
 
   function onBeforeRequest(details) {
-    if (!enabled) return {};
+    if (!enabled) return EMPTY_RESULT;
     // Никогда не блокируем основные навигации верхнего уровня и локальный vault-server
-    if (details.type === "main_frame") return {};
+    if (details.type === "main_frame") return EMPTY_RESULT;
     const url = details.url || "";
     if (
       url.startsWith("http://127.0.0.1") ||
@@ -106,32 +113,48 @@ const LiteBlocker = (() => {
       url.startsWith("http://localhost") ||
       url.startsWith("https://localhost")
     ) {
-      return {};
+      return EMPTY_RESULT;
     }
-    // urls: buildBlockedUrlPatterns() уже отфильтрованы нативным C++ MatchPatternSet в Gecko
+    // urls: getBlockedUrlPatterns() уже отфильтрованы нативным C++ MatchPatternSet в Gecko
     blockedTotal++;
-    return { cancel: true };
+    return CANCEL_RESULT;
   }
 
-  async function init() {
-    const saved = await browser.storage.local.get("blockerEnabled");
-    if (typeof saved.blockerEnabled === "boolean") {
-      enabled = saved.blockerEnabled;
+  function syncWebRequestListener() {
+    if (typeof browser === "undefined" || !browser.webRequest || !browser.webRequest.onBeforeRequest) {
+      return;
     }
-    if (browser.webRequest && browser.webRequest.onBeforeRequest) {
+    if (enabled && !listenerAttached) {
       browser.webRequest.onBeforeRequest.addListener(
         onBeforeRequest,
         {
-          urls: buildBlockedUrlPatterns(),
+          urls: getBlockedUrlPatterns(),
           types: ["script", "sub_frame", "xmlhttprequest", "beacon", "image", "media", "ping"],
         },
         ["blocking"]
       );
+      listenerAttached = true;
+    } else if (!enabled && listenerAttached) {
+      browser.webRequest.onBeforeRequest.removeListener(onBeforeRequest);
+      listenerAttached = false;
     }
+  }
+
+  async function init(initialEnabled) {
+    if (typeof initialEnabled === "boolean") {
+      enabled = initialEnabled;
+    } else {
+      const saved = await browser.storage.local.get("blockerEnabled");
+      if (typeof saved.blockerEnabled === "boolean") {
+        enabled = saved.blockerEnabled;
+      }
+    }
+    syncWebRequestListener();
   }
 
   async function setEnabled(val) {
     enabled = Boolean(val);
+    syncWebRequestListener();
     await browser.storage.local.set({ blockerEnabled: enabled });
     return { enabled, blockedTotal };
   }

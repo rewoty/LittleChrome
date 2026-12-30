@@ -59,6 +59,35 @@ async function clearPersistedLocalSession() {
 
 let ensureVaultPromise = null;
 let defaultVaultChecked = false;
+let localSessionServerReachable = false;
+
+async function tryRestoreLocalSessionOnce() {
+  if (state.encryptionKey && state.token) return true;
+  try {
+    const resp = await fetch(`${state.serverUrl}/api/auth/local-session`, { cache: "no-store" });
+    localSessionServerReachable = true;
+    if (!resp.ok) return false;
+    const data = await resp.json().catch(() => ({}));
+    if (data && data.active && data.token && data.email && data.key_b64) {
+      if (data.server_url) state.serverUrl = data.server_url.replace(/\/+$/, "");
+      state.email = data.email;
+      state.token = data.token;
+      state.encryptionKey = await VaultCrypto.importKeyBase64(data.key_b64);
+      await browser.storage.local.set({
+        serverUrl: state.serverUrl,
+        email: state.email,
+        token: state.token,
+        savedKeyB64: data.key_b64,
+      }).catch(() => {});
+      await pullVault();
+      startVaultSyncInterval();
+      return true;
+    }
+  } catch {
+    // Immediate graceful bailout if server is not ready or unreachable
+  }
+  return false;
+}
 
 function isNonVaultHttpUrl(url) {
   return Boolean(
@@ -79,7 +108,7 @@ async function ensureDefaultLocalVaultIfEmpty() {
     }
 
     const autoEmail = "local@littlechrome.local";
-    const autoPass = VaultCrypto.generatePassword(32);
+    const autoPass = await VaultCrypto.generatePasswordAsync(32, state.serverUrl);
     const res = await handleLogin({
       email: autoEmail,
       password: autoPass,
@@ -106,6 +135,14 @@ async function ensureDefaultLocalVaultLazy() {
         return true;
       }
       if (defaultVaultChecked) return false;
+      if (!localSessionServerReachable) {
+        const restored = await tryRestoreLocalSessionOnce();
+        if (restored) {
+          defaultVaultChecked = true;
+          updateAllTabBadges();
+          return true;
+        }
+      }
       const ok = await ensureDefaultLocalVaultIfEmpty();
       if (ok) {
         updateAllTabBadges();
@@ -118,11 +155,75 @@ async function ensureDefaultLocalVaultLazy() {
   return ensureVaultPromise;
 }
 
+const translateConfig = { autoTranslate: false, targetLang: "ru" };
+let translateConfigExplicitlySet = false;
+let translatorScriptHandle = null;
+let translatorSyncQueue = Promise.resolve();
+
+function syncTranslatorRegistration() {
+  translatorSyncQueue = translatorSyncQueue.then(async () => {
+    const want = Boolean(translateConfig.autoTranslate);
+    if (want) {
+      if (
+        !translatorScriptHandle &&
+        typeof browser !== "undefined" &&
+        browser.contentScripts &&
+        browser.contentScripts.register
+      ) {
+        try {
+          translatorScriptHandle = await browser.contentScripts.register({
+            matches: ["http://*/*", "https://*/*"],
+            js: [{ file: "lib/translator.js" }],
+            runAt: "document_idle",
+            allFrames: false,
+          });
+        } catch {
+          translatorScriptHandle = null;
+        }
+      }
+    } else if (translatorScriptHandle) {
+      const handle = translatorScriptHandle;
+      translatorScriptHandle = null;
+      await handle.unregister().catch(() => {});
+    }
+  });
+  return translatorSyncQueue;
+}
+
+let resolveStorageConfigLoaded;
+const storageConfigLoadedPromise = new Promise((resolve) => {
+  resolveStorageConfigLoaded = resolve;
+});
+
 async function initStorage() {
-  const saved = await browser.storage.local.get(["serverUrl", "email", "token", "savedKeyB64"]);
+  const saved = (await browser.storage.local
+    .get([
+      "serverUrl",
+      "email",
+      "token",
+      "savedKeyB64",
+      "translateConfig",
+      "blockerEnabled",
+    ])
+    .catch(() => ({}))) || {};
   if (saved.serverUrl) state.serverUrl = saved.serverUrl.replace(/\/+$/, "");
   if (saved.email) state.email = saved.email;
   if (saved.token) state.token = saved.token;
+
+  if (!translateConfigExplicitlySet && saved.translateConfig) {
+    if (typeof saved.translateConfig.autoTranslate === "boolean") {
+      translateConfig.autoTranslate = saved.translateConfig.autoTranslate;
+    }
+    if (saved.translateConfig.targetLang) {
+      translateConfig.targetLang = saved.translateConfig.targetLang;
+    }
+  }
+  resolveStorageConfigLoaded();
+
+  if (translateConfig.autoTranslate) {
+    syncTranslatorRegistration();
+  }
+  LiteBlocker.init(typeof saved.blockerEnabled === "boolean" ? saved.blockerEnabled : true);
 
   let restored = false;
   if (saved.savedKeyB64 && state.token && state.email) {
@@ -136,34 +237,9 @@ async function initStorage() {
     }
   }
 
-  // Если Firefox сбросил временное storage.local при перезапуске — восстанавливаем DPAPI-сессию из vault-server!
+  // Если Firefox сбросил временное storage.local при перезапуске — пробуем однократно восстановить DPAPI-сессию без retry-поллинга.
   if (!restored) {
-    for (let attempt = 0; attempt < 6; attempt++) {
-      try {
-        const resp = await fetch(`${state.serverUrl}/api/auth/local-session`, { cache: "no-store" });
-        if (resp.ok) {
-          const data = await resp.json().catch(() => ({}));
-          if (data && data.active && data.token && data.email && data.key_b64) {
-            if (data.server_url) state.serverUrl = data.server_url.replace(/\/+$/, "");
-            state.email = data.email;
-            state.token = data.token;
-            state.encryptionKey = await VaultCrypto.importKeyBase64(data.key_b64);
-            await browser.storage.local.set({
-              serverUrl: state.serverUrl,
-              email: state.email,
-              token: state.token,
-              savedKeyB64: data.key_b64,
-            }).catch(() => {});
-            await pullVault();
-            startVaultSyncInterval();
-            restored = true;
-          }
-          break;
-        }
-      } catch {
-        await new Promise((r) => setTimeout(r, 400));
-      }
-    }
+    restored = await tryRestoreLocalSessionOnce();
   }
 
   updateAllTabBadges();
@@ -273,7 +349,7 @@ async function pushVault(retries = 2) {
       res.data.latest.iv,
       res.data.latest.ciphertext
     );
-    state.vault = VaultCrypto.mergeVaults(state.vault, remote);
+    state.vault = await VaultCrypto.mergeVaultsAsync(state.vault, remote, state.serverUrl);
     state.version = res.data.latest.version;
     return pushVault(retries - 1);
   }
@@ -365,28 +441,57 @@ function getPublicStatus() {
 }
 
 const tabBadgeCache = new Map();
+const tabBadgeUrlCache = new Map();
 
 function setTabBadgeIfChanged(tabId, text, color) {
-  const prev = tabBadgeCache.get(tabId);
-  if (prev === text) return;
-  tabBadgeCache.set(tabId, text);
-  if (text && color) {
-    browser.browserAction.setBadgeBackgroundColor({ tabId, color }).catch(() => {});
+  const next = text || "";
+  const prev = tabBadgeCache.get(tabId) || "";
+  if (prev === next) return;
+  if (next) {
+    tabBadgeCache.set(tabId, next);
+    if (color) {
+      browser.browserAction.setBadgeBackgroundColor({ tabId, color }).catch(() => {});
+    }
+  } else {
+    tabBadgeCache.delete(tabId);
   }
-  browser.browserAction.setBadgeText({ tabId, text }).catch(() => {});
+  browser.browserAction.setBadgeText({ tabId, text: next }).catch(() => {});
+}
+
+function getBadgeOriginKey(url) {
+  if (!url || typeof url !== "string" || !/^https?:\/\//i.test(url)) return "";
+  try {
+    return new URL(url).origin;
+  } catch {
+    return url;
+  }
 }
 
 function updateBadgeForTab(tabId, url) {
   if (!tabId) return;
-  if (!state.encryptionKey || !state.token) {
+  if (
+    !state.encryptionKey ||
+    !state.token ||
+    !Array.isArray(state.vault.items) ||
+    state.vault.items.length === 0
+  ) {
+    tabBadgeUrlCache.delete(tabId);
     setTabBadgeIfChanged(tabId, "", null);
     return;
   }
-  if (!url || !/^https?:\/\//i.test(url) || VaultDomain.isVaultServerUrl(url, state.serverUrl)) {
+  const originKey = getBadgeOriginKey(url);
+  if (!originKey) {
+    tabBadgeUrlCache.set(tabId, "");
     setTabBadgeIfChanged(tabId, "", null);
     return;
   }
-  const matches = VaultDomain.matchItems(state.vault.items, url);
+  if (tabBadgeUrlCache.get(tabId) === originKey) return;
+  tabBadgeUrlCache.set(tabId, originKey);
+  if (VaultDomain.isVaultServerUrl(originKey, state.serverUrl)) {
+    setTabBadgeIfChanged(tabId, "", null);
+    return;
+  }
+  const matches = VaultDomain.matchItems(state.vault.items, originKey);
   if (matches.length > 0) {
     setTabBadgeIfChanged(tabId, String(matches.length), "#1a73e8");
   } else {
@@ -395,6 +500,18 @@ function updateBadgeForTab(tabId, url) {
 }
 
 async function updateAllTabBadges() {
+  tabBadgeUrlCache.clear();
+  if (
+    !state.encryptionKey ||
+    !state.token ||
+    !Array.isArray(state.vault.items) ||
+    state.vault.items.length === 0
+  ) {
+    for (const tabId of Array.from(tabBadgeCache.keys())) {
+      setTabBadgeIfChanged(tabId, "", null);
+    }
+    return;
+  }
   try {
     const tabs = await browser.tabs.query({});
     for (const tab of tabs) {
@@ -502,13 +619,18 @@ async function commitPendingSave(payload, tabId) {
   return { ok: true };
 }
 
-browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  const navUrl = changeInfo.url || (tab && tab.url) || "";
-  if ((changeInfo.url || changeInfo.status === "loading" || changeInfo.status === "complete") && isNonVaultHttpUrl(navUrl)) {
-    ensureDefaultLocalVaultLazy();
+const onTabUpdated = (tabId, changeInfo, tab) => {
+  if ((!state.encryptionKey || !state.token) && !defaultVaultChecked) {
+    const navUrl = changeInfo.url || (tab && tab.url) || "";
+    if (
+      (changeInfo.url || changeInfo.status === "loading" || changeInfo.status === "complete") &&
+      isNonVaultHttpUrl(navUrl)
+    ) {
+      ensureDefaultLocalVaultLazy();
+    }
   }
   if (changeInfo.url || changeInfo.status === "complete") {
-    updateBadgeForTab(tabId, tab.url);
+    updateBadgeForTab(tabId, tab && tab.url);
   }
   if (changeInfo.status === "complete" && state.pendingSaves.size > 0) {
     const pending = state.pendingSaves.get(tabId);
@@ -522,11 +644,17 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       }
     }
   }
-});
+};
+try {
+  browser.tabs.onUpdated.addListener(onTabUpdated, { properties: ["status", "url"] });
+} catch {
+  browser.tabs.onUpdated.addListener(onTabUpdated);
+}
 
 browser.tabs.onRemoved.addListener((tabId) => {
   state.pendingSaves.delete(tabId);
   tabBadgeCache.delete(tabId);
+  tabBadgeUrlCache.delete(tabId);
 });
 
 browser.runtime.onMessage.addListener((msg, sender) => {
@@ -600,7 +728,9 @@ browser.runtime.onMessage.addListener((msg, sender) => {
           await ensureDefaultLocalVaultLazy();
         }
         const unlocked = Boolean(state.encryptionKey && state.token);
-        const items = unlocked ? VaultDomain.matchItems(state.vault.items, url) : [];
+        const items = unlocked
+          ? await VaultDomain.matchItemsAsync(state.vault.items, url, state.serverUrl)
+          : [];
         const host = VaultDomain.getHost(url);
         const hasDomainHint = Boolean(
           (unlocked && items.length > 0) ||
@@ -633,7 +763,15 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       const origin = msg.origin;
       const username = String(msg.username || "").trim();
       if (origin && username) {
-        state.recentUsernames.set(origin, { username, ts: Date.now() });
+        const now = Date.now();
+        if (state.recentUsernames.size > 50) {
+          for (const [k, v] of state.recentUsernames.entries()) {
+            if (!v || now - v.ts >= 5 * 60 * 1000) {
+              state.recentUsernames.delete(k);
+            }
+          }
+        }
+        state.recentUsernames.set(origin, { username, ts: now });
       }
       return Promise.resolve({ ok: true });
     }
@@ -676,7 +814,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       return (async () => {
         await ensureDefaultLocalVaultLazy();
         return {
-          password: VaultCrypto.generatePassword(msg.length || 18),
+          password: await VaultCrypto.generatePasswordAsync(msg.length || 18, state.serverUrl),
         };
       })();
 
@@ -721,9 +859,11 @@ browser.runtime.onMessage.addListener((msg, sender) => {
 
     case "SET_TRANSLATE_CONFIG":
       return (async () => {
+        translateConfigExplicitlySet = true;
         if (typeof msg.autoTranslate === "boolean") translateConfig.autoTranslate = msg.autoTranslate;
         if (typeof msg.targetLang === "string" && msg.targetLang) translateConfig.targetLang = msg.targetLang;
         await browser.storage.local.set({ translateConfig });
+        await syncTranslatorRegistration();
         return { ...translateConfig };
       })();
 
@@ -732,16 +872,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         .then((translated) => ({ translated }));
 
     case "TRANSLATE_ACTIVE_TAB":
-      return (async () => {
-        const tabs = await browser.tabs.query({ active: true, currentWindow: true });
-        if (tabs[0] && tabs[0].id != null) {
-          await browser.tabs.sendMessage(tabs[0].id, {
-            type: "LC_TRANSLATE_NOW",
-            targetLang: msg.targetLang || translateConfig.targetLang,
-          }).catch(() => {});
-        }
-        return { ok: true };
-      })();
+      return translateActiveTab(msg.targetLang);
 
     default:
       return undefined;
@@ -751,18 +882,45 @@ browser.runtime.onMessage.addListener((msg, sender) => {
 // ==================== БЫСТРЫЙ ПОЛНОСТРАНИЧНЫЙ ПЕРЕВОДЧИК (POST BATCH + LRU + RETRY) ====================
 const TRANSLATE_CACHE_MAX = 6000;
 const translateCache = new Map();
-const translateConfig = { autoTranslate: false, targetLang: "ru" };
 
-browser.storage.local.get("translateConfig").then((res) => {
-  if (res && res.translateConfig) {
-    if (typeof res.translateConfig.autoTranslate === "boolean") {
-      translateConfig.autoTranslate = res.translateConfig.autoTranslate;
+function isTranslatableTabUrl(url) {
+  if (!url || typeof url !== "string") return false;
+  if (!/^https?:\/\//i.test(url)) return false;
+  try {
+    const u = new URL(url);
+    const h = (u.hostname || "").toLowerCase();
+    if (!h || h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]") {
+      return false;
     }
-    if (res.translateConfig.targetLang) {
-      translateConfig.targetLang = res.translateConfig.targetLang;
+    if (VaultDomain.isVaultServerUrl(url, state.serverUrl)) {
+      return false;
     }
+    return true;
+  } catch {
+    return false;
   }
-}).catch(() => {});
+}
+
+async function translateActiveTab(targetLang) {
+  const tabs = await browser.tabs.query({ active: true, currentWindow: true });
+  const tab = tabs && tabs[0];
+  if (!tab || tab.id == null || !isTranslatableTabUrl(tab.url)) {
+    return { ok: false };
+  }
+  const lang = targetLang || translateConfig.targetLang || "ru";
+  try {
+    await browser.tabs.executeScript(tab.id, { file: "lib/translator.js" });
+  } catch {
+    // Already injected or restricted page
+  }
+  await browser.tabs
+    .sendMessage(tab.id, {
+      type: "LC_TRANSLATE_NOW",
+      targetLang: lang,
+    })
+    .catch(() => {});
+  return { ok: true };
+}
 
 function tCacheGet(key) {
   if (!translateCache.has(key)) return undefined;
@@ -984,6 +1142,7 @@ function stopVaultSyncInterval() {
 
 // Мост команд от меню «трёх точек» LittleChrome (кнопка «Перевести страницу») — 0% CPU long-poll
 async function startCommandSyncLoop() {
+  await storageConfigLoadedPromise;
   let seq = 0;
   try {
     const initResp = await fetch(`${state.serverUrl}/api/system/command/wait`, { cache: "no-store" });
@@ -1000,13 +1159,7 @@ async function startCommandSyncLoop() {
         if (cmd && typeof cmd.seq === "number" && cmd.seq > seq) {
           seq = cmd.seq;
           if (cmd.action === "translate_active_tab") {
-            const tabs = await browser.tabs.query({ active: true, currentWindow: true });
-            if (tabs[0] && tabs[0].id != null) {
-              await browser.tabs.sendMessage(tabs[0].id, {
-                type: "LC_TRANSLATE_NOW",
-                targetLang: cmd.arg || translateConfig.targetLang || "ru",
-              }).catch(() => {});
-            }
+            await translateActiveTab(cmd.arg);
           }
         }
       } else {
@@ -1020,7 +1173,6 @@ async function startCommandSyncLoop() {
 
 const initStoragePromise = initStorage();
 startCommandSyncLoop();
-LiteBlocker.init();
 
 // ==================== МАРШРУТИЗАЦИЯ ВКЛАДОК ПОИСКА TOR ЧЕРЕЗ TOR SOCKS5 (proxyDNS: true) ====================
 const torProxyState = {
@@ -1174,13 +1326,18 @@ if (typeof browser !== "undefined" && browser.tabs) {
     });
   }
   if (browser.tabs.onUpdated) {
-    browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    const onTorTabUpdated = (tabId, changeInfo) => {
       if (changeInfo && typeof changeInfo.url === "string" && torTabIds.has(tabId)) {
         if (isNonTorInternalUrl(changeInfo.url)) {
           removeTorTab(tabId);
         }
       }
-    });
+    };
+    try {
+      browser.tabs.onUpdated.addListener(onTorTabUpdated, { properties: ["url"] });
+    } catch {
+      browser.tabs.onUpdated.addListener(onTorTabUpdated);
+    }
   }
 }
 

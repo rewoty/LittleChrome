@@ -195,6 +195,69 @@ const VaultCrypto = (() => {
     };
   }
 
+  async function mergeVaultsAsync(localVault, remoteVault) {
+    if (isLoopbackOrigin()) {
+      try {
+        const localItems = (localVault && localVault.items) || [];
+        const remoteItems = (remoteVault && remoteVault.items) || [];
+        const localById = new Map();
+        const remoteById = new Map();
+        const strip = (items, map, src) =>
+          items
+            .filter((it) => it && it.id != null)
+            .map((it) => {
+              const id = String(it.id);
+              map.set(id, it);
+              return { id, updatedAt: it.updatedAt || 0, _src: src };
+            });
+
+        const strippedLocal = {
+          schema: 1,
+          items: strip(localItems, localById, "local"),
+          neverSave: (localVault && localVault.neverSave) || [],
+        };
+        const strippedRemote = {
+          schema: 1,
+          items: strip(remoteItems, remoteById, "remote"),
+          neverSave: (remoteVault && remoteVault.neverSave) || [],
+        };
+
+        const resp = await fetch("/api/vault/crypto/merge", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            local_json: JSON.stringify(strippedLocal),
+            remote_json: JSON.stringify(strippedRemote),
+          }),
+        });
+        if (resp.ok) {
+          const data = await resp.json().catch(() => null);
+          if (data && data.ok && typeof data.merged_json === "string") {
+            const parsed = JSON.parse(data.merged_json);
+            if (parsed && Array.isArray(parsed.items)) {
+              const mergedItems = [];
+              for (const meta of parsed.items) {
+                const orig =
+                  meta._src === "local"
+                    ? localById.get(meta.id)
+                    : remoteById.get(meta.id);
+                if (orig) mergedItems.push(orig);
+              }
+              return {
+                schema: 1,
+                items: mergedItems,
+                neverSave: Array.isArray(parsed.neverSave) ? parsed.neverSave : [],
+              };
+            }
+          }
+        }
+      } catch {
+        // Transparent fallback to sync JS merge
+      }
+    }
+    return mergeVaults(localVault, remoteVault);
+  }
+
   function generatePassword(options = {}) {
     const length = Math.max(8, Math.min(64, Number(options.length) || 18));
     const useUpper = options.upper !== false;
@@ -235,6 +298,33 @@ const VaultCrypto = (() => {
     return result.join("");
   }
 
+  async function generatePasswordAsync(options = {}) {
+    if (isLoopbackOrigin()) {
+      try {
+        const resp = await fetch("/api/vault/crypto/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            length: Math.max(8, Math.min(64, Number(options.length) || 18)),
+            upper: options.upper !== false,
+            lower: options.lower !== false,
+            digits: options.digits !== false,
+            symbols: options.symbols !== false,
+          }),
+        });
+        if (resp.ok) {
+          const data = await resp.json().catch(() => null);
+          if (data && data.ok && typeof data.password === "string" && data.password.length > 0) {
+            return data.password;
+          }
+        }
+      } catch {
+        // Transparent fallback to sync WebCrypto generator
+      }
+    }
+    return generatePassword(options);
+  }
+
   function evaluateStrength(password) {
     const p = String(password || "");
     if (!p) return { score: 0, label: "Пустой", level: "weak" };
@@ -254,6 +344,33 @@ const VaultCrypto = (() => {
       return { score, label: "Средний", level: "medium" };
     }
     return { score, label: "Надёжный", level: "strong" };
+  }
+
+  async function evaluateStrengthAsync(password) {
+    const p = String(password || "");
+    if (!p) return { score: 0, label: "Пустой", level: "weak" };
+    if (isLoopbackOrigin()) {
+      try {
+        const resp = await fetch("/api/vault/crypto/strength", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: p }),
+        });
+        if (resp.ok) {
+          const data = await resp.json().catch(() => null);
+          if (data && data.ok && typeof data.level === "string" && typeof data.label === "string") {
+            return {
+              score: Number(data.score) || 0,
+              label: data.label,
+              level: data.level,
+            };
+          }
+        }
+      } catch {
+        // Transparent fallback to sync strength check
+      }
+    }
+    return evaluateStrength(p);
   }
 
   function randomId() {
@@ -288,8 +405,11 @@ const VaultCrypto = (() => {
     encryptVault,
     decryptVault,
     mergeVaults,
+    mergeVaultsAsync,
     generatePassword,
+    generatePasswordAsync,
     evaluateStrength,
+    evaluateStrengthAsync,
     randomId,
   };
 })();

@@ -8,9 +8,9 @@ use std::sync::{Mutex, OnceLock};
 
 use littlechrome_engine::{
     android_governor::{AndroidMemoryGovernor, ACTION_NONE},
-    filter, linux_mem,
+    bootstrap_core, filter, linux_mem, tab_store, tor_bridge,
     translator::{parse_clients5_response, TranslateEngine},
-    url_core, vault_crypto, vault_csv,
+    updater_core, url_core, vault_crypto, vault_csv, vault_domain,
 };
 
 static ANDROID_GOVERNOR: OnceLock<Mutex<AndroidMemoryGovernor>> = OnceLock::new();
@@ -38,7 +38,8 @@ pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_n
     _class: JClass,
 ) -> jstring {
     let ver = format!(
-        "littlechrome-rust-core/1.1.9 (rules={})",
+        "littlechrome-rust-core/{} (rules={})",
+        env!("CARGO_PKG_VERSION"),
         filter::blocked_domain_count()
     );
     new_jstring(&mut env, &ver)
@@ -416,4 +417,196 @@ pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_n
         }
         Err(_) => new_jstring(&mut env, ""),
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeStartTorHttpBridge(
+    _env: JNIEnv,
+    _class: JClass,
+    socks_port: jint,
+) -> jint {
+    if socks_port <= 0 || socks_port > u16::MAX as jint {
+        return 0;
+    }
+    tor_bridge::start_tor_http_bridge(socks_port as u16)
+        .map(|p| p as jint)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeStopTorHttpBridge(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    tor_bridge::stop_tor_http_bridge();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeParseCustomBridgesJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    raw: JString,
+) -> jstring {
+    let raw_str = get_string(&mut env, raw);
+    let bridges = tor_bridge::parse_custom_bridges(&raw_str);
+    let json = serde_json::to_string(&bridges).unwrap_or_else(|_| "[]".to_string());
+    new_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeParseBootstrapPct(
+    mut env: JNIEnv,
+    _class: JClass,
+    line: JString,
+) -> jint {
+    let line_str = get_string(&mut env, line);
+    tor_bridge::parse_bootstrap_pct(&line_str) as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeBuildTransportPlanJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    saved: JString,
+    has_lyrebird: jboolean,
+    has_custom: jboolean,
+) -> jstring {
+    let saved_str = get_string(&mut env, saved);
+    let plan = tor_bridge::build_transport_plan(
+        &saved_str,
+        has_lyrebird != JNI_FALSE,
+        has_custom != JNI_FALSE,
+    );
+    let json = serde_json::to_string(&plan).unwrap_or_else(|_| "[]".to_string());
+    new_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeVaultMatchItemsJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    items_json: JString,
+    page_url: JString,
+) -> jstring {
+    let items_str = get_string(&mut env, items_json);
+    let page_str = get_string(&mut env, page_url);
+    match vault_domain::match_items_json(&items_str, &page_str) {
+        Ok(json) => new_jstring(&mut env, &json),
+        Err(_) => new_jstring(&mut env, ""),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeTabStoreSerializeJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    snapshot_json: JString,
+) -> jstring {
+    let snap_str = get_string(&mut env, snapshot_json);
+    match tab_store::serialize_snapshot(&snap_str) {
+        Ok(json) => new_jstring(&mut env, &json),
+        Err(_) => new_jstring(&mut env, ""),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeTabStoreParseJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    raw_json: JString,
+) -> jstring {
+    let raw_str = get_string(&mut env, raw_json);
+    match tab_store::parse_snapshot(&raw_str) {
+        Ok(json) => new_jstring(&mut env, &json),
+        Err(_) => new_jstring(&mut env, ""),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeCompareSemver(
+    mut env: JNIEnv,
+    _class: JClass,
+    latest: JString,
+    current: JString,
+) -> jint {
+    let latest_str = get_string(&mut env, latest);
+    let current_str = get_string(&mut env, current);
+    updater_core::compare_semver(&latest_str, &current_str) as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeFindAndroidApkJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    release_json: JString,
+) -> jstring {
+    let raw = get_string(&mut env, release_json);
+    match updater_core::find_android_apk(&raw) {
+        Ok(info) => {
+            let json = serde_json::to_string(&info).unwrap_or_default();
+            new_jstring(&mut env, &json)
+        }
+        Err(_) => new_jstring(&mut env, ""),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeUpgradeHttpToHttps(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+    exceptions_json: JString,
+) -> jstring {
+    let url_str = get_string(&mut env, url);
+    let exc_str = get_string(&mut env, exceptions_json);
+    let exceptions: Vec<String> = serde_json::from_str(&exc_str).unwrap_or_default();
+    let upgraded = url_core::upgrade_http_to_https(&url_str, &exceptions);
+    new_jstring(&mut env, &upgraded)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeIsPdfUrl(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+    title: JString,
+) -> jboolean {
+    let url_str = get_string(&mut env, url);
+    let title_str = get_string(&mut env, title);
+    if url_core::is_pdf_url(&url_str, &title_str) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeExtractHost(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+) -> jstring {
+    let url_str = get_string(&mut env, url);
+    let host = url_core::extract_host(&url_str);
+    new_jstring(&mut env, &host)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeExtractOrigin(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+) -> jstring {
+    let url_str = get_string(&mut env, url);
+    let origin = url_core::extract_origin(&url_str);
+    new_jstring(&mut env, &origin)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_littlechrome_browser_engine_LittleChromeNative_nativeListIconPresetsJson(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let json = serde_json::to_string(&bootstrap_core::ICON_PRESETS).unwrap_or_else(|_| "[]".into());
+    new_jstring(&mut env, &json)
 }

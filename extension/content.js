@@ -9,6 +9,10 @@
   if (proto === "about:" || proto === "chrome:" || proto === "moz-extension:") {
     return;
   }
+  const isTopFrame = window.top === window;
+  if (!isTopFrame && (window.innerWidth < 10 || window.innerHeight < 10)) {
+    return;
+  }
   if (window.__geckochromeVaultInjected) return;
   window.__geckochromeVaultInjected = true;
 
@@ -17,7 +21,11 @@
   let dropdownShadow = null;
   let bubbleHost = null;
   let lastFilledPair = null;
-  let hasPasswordField = Boolean(document.querySelector('input[type="password"]'));
+  const isLocalVaultOrigin =
+    window.location.hostname === "127.0.0.1" ||
+    window.location.hostname === "localhost";
+  let hasPasswordField = false;
+  let fullListenersAttached = false;
 
   // ==================== СОВМЕСТИМОЕ ЗАПОЛНЕНИЕ (React / Vue / Angular) ====================
   function setInputValue(input, value) {
@@ -1080,14 +1088,16 @@
   // ==================== ОБРАБОТЧИКИ ФОРМ И СОБЫТИЙ ====================
   async function handleInputFocus(ev) {
     const el = ev.target;
-    if (isOwnOverlayNode(el)) return;
     if (!el || el.tagName !== "INPUT") return;
+    if (isOwnOverlayNode(el)) return;
     const t = (el.type || "text").toLowerCase();
     if (!["password", "text", "email", "tel", "username"].includes(t)) return;
-    if (!isVisible(el)) return;
-    const isPw = isPasswordInput(el);
-    if (isPw) hasPasswordField = true;
+    const isPw = t === "password";
     if (!isPw && !isUsernameInput(el)) return;
+    if (!isVisible(el)) return;
+    hasPasswordField =
+      isPw || hasPasswordField || Boolean(document.querySelector('input[type="password"]'));
+    ensureFullListenersAttached();
 
     if (blurCloseTimer !== null) {
       window.clearTimeout(blurCloseTimer);
@@ -1166,102 +1176,139 @@
       .catch(() => {});
   }
 
-  document.addEventListener("focusin", handleInputFocus, true);
-
-  document.addEventListener(
-    "focusout",
-    (ev) => {
-      if (!dropdownHost || !activeInput) return;
-      if (ev.target !== activeInput) return;
-      const prevInput = activeInput;
-      if (blurCloseTimer !== null) {
-        window.clearTimeout(blurCloseTimer);
+  function handleFocusOut(ev) {
+    if (!dropdownHost || !activeInput) return;
+    if (ev.target !== activeInput) return;
+    const prevInput = activeInput;
+    if (blurCloseTimer !== null) {
+      window.clearTimeout(blurCloseTimer);
+    }
+    blurCloseTimer = window.setTimeout(() => {
+      blurCloseTimer = null;
+      if (!dropdownHost || activeInput !== prevInput) return;
+      if (pointerDownInDropdown) return;
+      const deepActive = getDeepActiveElement();
+      if (deepActive !== prevInput && deepActive !== dropdownHost) {
+        closeDropdown();
       }
-      blurCloseTimer = window.setTimeout(() => {
-        blurCloseTimer = null;
-        if (!dropdownHost || activeInput !== prevInput) return;
-        if (pointerDownInDropdown) return;
-        const deepActive = getDeepActiveElement();
-        if (deepActive !== prevInput && deepActive !== dropdownHost) {
-          closeDropdown();
-        }
-      }, 120);
-    },
-    true
-  );
+    }, 120);
+  }
 
-  window.addEventListener("blur", () => {
+  function handleWindowBlur() {
     if (dropdownHost) closeDropdown();
-  });
+  }
 
-  document.addEventListener(
-    "change",
-    (ev) => {
-      const el = ev.target;
-      if (isUsernameInput(el) && el.value.trim()) {
-        browser.runtime
-          .sendMessage({
-            type: "RECORD_USERNAME",
-            origin: window.location.origin,
-            username: el.value.trim(),
-          })
-          .catch(() => {});
-      }
-    },
-    true
-  );
+  function handleInputChange(ev) {
+    const el = ev.target;
+    if (isUsernameInput(el) && el.value.trim()) {
+      browser.runtime
+        .sendMessage({
+          type: "RECORD_USERNAME",
+          origin: window.location.origin,
+          username: el.value.trim(),
+        })
+        .catch(() => {});
+    }
+  }
 
-  document.addEventListener(
-    "submit",
-    (ev) => {
-      tryCaptureFromScope(ev.target);
-    },
-    true
-  );
+  function handleFormSubmit(ev) {
+    const scope =
+      ev.target && typeof ev.target.querySelector === "function" ? ev.target : document;
+    const hasPw =
+      isPasswordInput(ev.target) || Boolean(scope.querySelector('input[type="password"]'));
+    if (!hasPw) return;
+    hasPasswordField = true;
+    ensureFullListenersAttached();
+    tryCaptureFromScope(ev.target);
+  }
 
   // Для SPA-форм с кнопкой входа без стандартного submit
-  document.addEventListener(
-    "click",
-    (ev) => {
-      if (isOwnOverlayNode(ev.target)) return;
+  function handleDocumentClick(ev) {
+    if (!hasPasswordField && !dropdownHost) return;
+    if (isOwnOverlayNode(ev.target)) return;
+    if (hasPasswordField) {
       const btn = ev.target && ev.target.closest
         ? ev.target.closest('button, input[type="submit"], [role="button"]')
         : null;
-      if (btn && (hasPasswordField || btn.form || btn.type === "submit") && !isIgnoredCaptureButton(btn)) {
+      if (btn && !isIgnoredCaptureButton(btn)) {
         const form = btn.form || (btn.closest ? btn.closest("form") : null);
         if (form) {
           if (form.querySelector('input[type="password"]')) {
-            hasPasswordField = true;
             tryCaptureFromScope(form);
           }
-        } else if (hasPasswordField && document.querySelector('input[type="password"]')) {
+        } else if (document.querySelector('input[type="password"]')) {
           tryCaptureFromScope(document);
         }
       }
-      if (dropdownHost) {
-        if (ev.target === activeInput) {
-          reconcileActiveOverlays(false);
-        } else {
-          closeDropdown();
-        }
+    }
+    if (dropdownHost) {
+      if (ev.target === activeInput) {
+        reconcileActiveOverlays(false);
+      } else {
+        closeDropdown();
       }
-    },
-    true
-  );
+    }
+  }
 
-  document.addEventListener("keydown", (ev) => {
+  function handleDocumentKeydown(ev) {
     if (ev.key === "Escape") hideDropdown();
-  });
+  }
+
+  // Мост синхронизации с веб-сайтом Vault: если пользователь изменил пароли на сайте -> сразу синхронизируем расширение!
+  function handleVaultWebMessage(ev) {
+    if (
+      ev.source === window &&
+      ev.data &&
+      (ev.data.source === "littlechrome-vault-web" || ev.data.source === "geckochrome-vault-web") &&
+      ev.data.type === "VAULT_UPDATED"
+    ) {
+      browser.runtime.sendMessage({ type: "SYNC_NOW" }).catch(() => {});
+    }
+  }
+
+  function ensureFullListenersAttached() {
+    if (fullListenersAttached) return;
+    fullListenersAttached = true;
+    document.addEventListener("focusout", handleFocusOut, true);
+    window.addEventListener("blur", handleWindowBlur);
+    document.addEventListener("change", handleInputChange, true);
+    document.addEventListener("click", handleDocumentClick, true);
+    document.addEventListener("keydown", handleDocumentKeydown);
+  }
+
+  if (isLocalVaultOrigin) {
+    window.addEventListener("message", handleVaultWebMessage);
+  }
+
+  document.addEventListener("focusin", handleInputFocus, true);
+  document.addEventListener("submit", handleFormSubmit, true);
+
+  if (isTopFrame) {
+    const activeEl = getDeepActiveElement();
+    if (
+      activeEl &&
+      activeEl.tagName === "INPUT" &&
+      (isPasswordInput(activeEl) || isUsernameInput(activeEl)) &&
+      isVisible(activeEl)
+    ) {
+      hasPasswordField =
+        isPasswordInput(activeEl) || Boolean(document.querySelector('input[type="password"]'));
+      ensureFullListenersAttached();
+      handleInputFocus({ target: activeEl });
+    }
+  }
 
   // Приём команд автозаполнения и отложенного сохранения пароля из background/popup
   browser.runtime.onMessage.addListener((msg) => {
     if (msg.type === "SHOW_PENDING_SAVE" && msg.pending) {
       if (window.top === window) {
+        ensureFullListenersAttached();
         showSaveBubble(msg.pending);
       }
       return Promise.resolve({ ok: true });
     }
     if (msg.type === "FILL_CREDENTIALS" && msg.item) {
+      ensureFullListenersAttached();
       const pw = Array.from(document.querySelectorAll('input[type="password"]')).find(isVisible);
       if (pw) hasPasswordField = true;
       const user = Array.from(document.querySelectorAll("input")).find(
@@ -1275,17 +1322,5 @@
       return Promise.resolve({ ok: false });
     }
     return undefined;
-  });
-
-  // Мост синхронизации с веб-сайтом Vault: если пользователь изменил пароли на сайте -> сразу синхронизируем расширение!
-  window.addEventListener("message", (ev) => {
-    if (
-      ev.source === window &&
-      ev.data &&
-      (ev.data.source === "littlechrome-vault-web" || ev.data.source === "geckochrome-vault-web") &&
-      ev.data.type === "VAULT_UPDATED"
-    ) {
-      browser.runtime.sendMessage({ type: "SYNC_NOW" }).catch(() => {});
-    }
   });
 })();

@@ -98,11 +98,16 @@ pub(crate) fn extract_utility_sub_role(tokens: &[String]) -> Option<String> {
         if let Some(val) = tok
             .strip_prefix("--utility-sub-type=")
             .or_else(|| tok.strip_prefix("-utility-sub-type="))
+            .or_else(|| tok.strip_prefix("--utilitysubtype="))
+            .or_else(|| tok.strip_prefix("-utilitysubtype="))
         {
             if !val.is_empty() {
                 sub_type = Some(val.to_string());
             }
-        } else if (tok == "--utility-sub-type" || tok == "-utility-sub-type")
+        } else if (tok == "--utility-sub-type"
+            || tok == "-utility-sub-type"
+            || tok == "--utilitysubtype"
+            || tok == "-utilitysubtype")
             && i + 1 < tokens.len()
         {
             let val = &tokens[i + 1];
@@ -134,7 +139,9 @@ pub(crate) fn extract_utility_sub_role(tokens: &[String]) -> Option<String> {
                 || tokens.iter().any(|t| t == "rdd")
             {
                 Some("rdd".to_string())
-            } else if tokens.last().map(String::as_str) == Some("utility") {
+            } else if tokens.last().map(String::as_str) == Some("utility")
+                || tokens.iter().any(|t| t == "utility")
+            {
                 Some("utility".to_string())
             } else {
                 None
@@ -199,6 +206,9 @@ pub(crate) fn classify_child_tokens(tokens: &[String]) -> Option<ProcessRole> {
     if tokens.iter().any(|t| {
         t == "utility"
             || t.starts_with("--utility-sub-type")
+            || t.starts_with("-utility-sub-type")
+            || t.starts_with("--utilitysubtype")
+            || t.starts_with("-utilitysubtype")
             || t.contains("js-oracle")
             || t == "rdd"
     }) {
@@ -248,11 +258,10 @@ pub(crate) fn scope_gecko_processes<'a>(
     known_parent_pid: Option<u32>,
     ppid_map: &std::collections::HashMap<u32, u32>,
 ) -> (Option<u32>, Vec<&'a ParsedGecko>) {
-    let gecko_pid_set: std::collections::HashSet<u32> = parsed.iter().map(|p| p.pid).collect();
     let mut scoped: Vec<&'a ParsedGecko> = Vec::with_capacity(parsed.len());
 
     match known_parent_pid.filter(|&pid| pid != 0) {
-        Some(kp) if gecko_pid_set.contains(&kp) => {
+        Some(kp) if ppid_map.contains_key(&kp) => {
             let root_ppid = ppid_map.get(&kp).copied().unwrap_or(0);
             for p in parsed {
                 let is_root = p.pid == kp;
@@ -291,7 +300,7 @@ pub(crate) fn scope_gecko_processes<'a>(
             // Без контекста parent_pid включаем все процессы Gecko,
             // но plugin-container.exe только если его родитель — процесс Gecko.
             for p in parsed {
-                if p.exe_lower == "plugin-container.exe" && !gecko_pid_set.contains(&p.ppid) {
+                if p.exe_lower == "plugin-container.exe" && !ppid_map.contains_key(&p.ppid) {
                     continue;
                 }
                 scoped.push(p);
@@ -309,7 +318,7 @@ mod win_impl {
         ClassifiedProcess, ParsedGecko, ProcessRole,
     };
     use crate::metrics::get_nt_query_information_process;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::ffi::c_void;
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
@@ -532,10 +541,8 @@ mod win_impl {
             CloseHandle(snap);
         }
 
-        let live_raw_pids: HashSet<u32> = raw_gecko.iter().map(|r| r.pid).collect();
-        cache.retain(|pid, _| live_raw_pids.contains(pid));
+        cache.retain(|pid, _| raw_gecko.iter().any(|r| r.pid == *pid));
 
-        let ext_set: HashSet<u32> = extension_pids.iter().copied().collect();
         let mut parsed: Vec<ParsedGecko> = Vec::with_capacity(raw_gecko.len());
         let mut ppid_map: HashMap<u32, u32> = HashMap::with_capacity(raw_gecko.len());
 
@@ -570,6 +577,7 @@ mod win_impl {
                 && cmdline_ok
                 && !is_gecko_littlechrome_cmdline(&tokens)
             {
+                ppid_map.remove(&r.pid);
                 helpers.push(ClassifiedProcess {
                     pid: r.pid,
                     ppid: r.ppid,
@@ -618,32 +626,38 @@ mod win_impl {
             });
         }
 
-        let gecko_pid_set: HashSet<u32> = parsed.iter().map(|p| p.pid).collect();
         let (active_parent_pid, scoped) =
             scope_gecko_processes(&parsed, known_parent_pid, &ppid_map);
 
+        #[inline]
+        fn push_unique(vec: &mut Vec<u32>, pid: u32) {
+            if !vec.contains(&pid) {
+                vec.push(pid);
+            }
+        }
+
         // Определяем, какие не-contentproc PID имеют contentproc-детей (это настоящие Parent-процессы)
-        let mut parents_of_children: HashSet<u32> = HashSet::new();
+        let mut parents_of_children: Vec<u32> = Vec::with_capacity(4);
         for p in &scoped {
             if p.child_role.is_some() {
                 if let Some(gpp) = p.gecko_parent_pid {
-                    parents_of_children.insert(gpp);
+                    push_unique(&mut parents_of_children, gpp);
                 }
-                if gecko_pid_set.contains(&p.ppid) {
-                    parents_of_children.insert(p.ppid);
+                if ppid_map.contains_key(&p.ppid) {
+                    push_unique(&mut parents_of_children, p.ppid);
                 }
             }
         }
         if let Some(root_pid) = active_parent_pid {
-            parents_of_children.insert(root_pid);
+            push_unique(&mut parents_of_children, root_pid);
         }
 
         // Находим PID лаунчеров (не-contentproc процесс, чей потомок — Parent)
-        let mut launcher_pids: HashSet<u32> = HashSet::new();
+        let mut launcher_pids: Vec<u32> = Vec::with_capacity(2);
         for &parent_pid in &parents_of_children {
             if let Some(&pp) = ppid_map.get(&parent_pid) {
-                if gecko_pid_set.contains(&pp) && !parents_of_children.contains(&pp) {
-                    launcher_pids.insert(pp);
+                if ppid_map.contains_key(&pp) && !parents_of_children.contains(&pp) {
+                    push_unique(&mut launcher_pids, pp);
                 }
             }
         }
@@ -652,7 +666,7 @@ mod win_impl {
         for p in scoped {
             let role = if active_parent_pid == Some(p.pid) {
                 ProcessRole::Parent
-            } else if ext_set.contains(&p.pid) {
+            } else if extension_pids.contains(&p.pid) {
                 ProcessRole::Extension
             } else if let Some(cr) = p.child_role {
                 cr

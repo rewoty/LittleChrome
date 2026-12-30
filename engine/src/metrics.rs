@@ -330,5 +330,9 @@ mod tests {
         let by_pid = read_process_memory(std::process::id())
             .expect("current PID memory must be readable");
         assert!(by_pid.private_ws_bytes > 0);
+        assert!(
+            read_process_cpu_time_100ns(std::process::id()).is_some(),
+            "current PID CPU time must be readable"
+        );
     }
 }

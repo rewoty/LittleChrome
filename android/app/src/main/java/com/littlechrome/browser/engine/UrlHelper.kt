@@ -1,5 +1,6 @@
 package com.littlechrome.browser.engine
 
+import org.json.JSONArray
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -84,12 +85,18 @@ object UrlHelper {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return HOME_URL
 
+        LittleChromeNative.normalizeUrl(rawInput, searchEngine, isPrivate)?.let { return it }
+
         if (SCHEME_RE.matches(trimmed) || ABOUT_RE.matches(trimmed)) {
             return trimmed
         }
 
         if (!trimmed.contains(' ')) {
             if (IP_OR_LOCAL_RE.matches(trimmed)) {
+                return "http://$trimmed"
+            }
+            val hostNoPort = trimmed.substringBefore('/').substringBefore(':')
+            if (hostNoPort.endsWith(".onion", ignoreCase = true) && HOST_RE.matches(trimmed)) {
                 return "http://$trimmed"
             }
             if (HOST_RE.matches(trimmed)) {
@@ -108,8 +115,6 @@ object UrlHelper {
             return "https://duckduckgo.com/?q=$encoded"
         }
 
-        LittleChromeNative.normalizeUrl(rawInput, searchEngine, isPrivate)?.let { return it }
-
         val encoded = URLEncoder.encode(trimmed, StandardCharsets.UTF_8.name())
         return when (effectiveEngine) {
             BrowserSettingsState.SEARCH_DUCKDUCKGO -> "https://duckduckgo.com/?q=$encoded"
@@ -119,6 +124,7 @@ object UrlHelper {
 
     fun extractHost(url: String?): String {
         if (url.isNullOrBlank()) return ""
+        LittleChromeNative.extractHost(url)?.let { return it }
         return try {
             val uri = URI(url)
             (uri.host ?: "").lowercase().removePrefix("www.")
@@ -129,6 +135,7 @@ object UrlHelper {
 
     fun extractOrigin(url: String?): String {
         if (url.isNullOrBlank()) return ""
+        LittleChromeNative.extractOrigin(url)?.let { return it }
         return try {
             val uri = URI(url)
             val scheme = uri.scheme ?: return ""
@@ -138,6 +145,78 @@ object UrlHelper {
         } catch (_: Exception) {
             ""
         }
+    }
+
+    fun isLocalOrPrivateHost(rawHost: String): Boolean {
+        val host = rawHost.trim().lowercase().removePrefix("[").removeSuffix("]").removePrefix("www.")
+        if (host.isEmpty()) return true
+        if (host == "localhost" || host == "::1" || host == "0.0.0.0" || host.endsWith(".localhost")) {
+            return true
+        }
+        if (host.endsWith(".local") || host.endsWith(".onion")) {
+            return true
+        }
+        val parts = host.split('.')
+        if (parts.size == 4 && parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }) {
+            val a = parts[0].toInt()
+            val b = parts[1].toInt()
+            if (a == 127 || a == 10 || a == 0) return true
+            if (a == 192 && b == 168) return true
+            if (a == 172 && b in 16..31) return true
+            if (a == 169 && b == 254) return true
+        }
+        return false
+    }
+
+    fun upgradeHttpToHttps(url: String, exceptions: Set<String> = emptySet()): String {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("http://", ignoreCase = true)) {
+            return url
+        }
+        if (LittleChromeNative.isLoaded) {
+            val arr = JSONArray()
+            for (ex in exceptions) {
+                val clean = ex.trim().lowercase().removePrefix("www.")
+                if (clean.isNotEmpty()) arr.put(clean)
+            }
+            LittleChromeNative.upgradeHttpToHttps(trimmed, arr.toString())?.let { return it }
+        }
+        val host = extractHost(trimmed)
+        if (host.isEmpty() || isLocalOrPrivateHost(host)) {
+            return url
+        }
+        if (exceptions.any { ex ->
+                val norm = ex.trim().lowercase().removePrefix("www.")
+                norm.isNotEmpty() && (host == norm || host.endsWith(".$norm"))
+            }
+        ) {
+            return url
+        }
+        return "https://" + trimmed.substring(7)
+    }
+
+    fun isPdfUrl(url: String?, title: String? = null): Boolean {
+        val u = url?.trim().orEmpty()
+        val t = title?.trim().orEmpty()
+        if (u.isEmpty() || isHomeUrl(u)) return false
+        LittleChromeNative.isPdfUrl(u, t)?.let { return it }
+        val lowerUrl = u.lowercase()
+        val lowerTitle = t.lowercase()
+        val pathPart = lowerUrl.substringBefore('#').substringBefore('?')
+        if (pathPart.endsWith(".pdf") || lowerUrl.endsWith(".pdf")) return true
+        if (lowerUrl.contains("pdf.js") || lowerUrl.contains("application/pdf")) return true
+        if (lowerUrl.startsWith("content://") && (lowerUrl.contains(".pdf") || lowerUrl.contains("pdf"))) {
+            return true
+        }
+        if (lowerUrl.contains(".pdf?") ||
+            lowerUrl.contains(".pdf#") ||
+            lowerUrl.contains(".pdf&") ||
+            lowerUrl.contains("%2epdf")
+        ) {
+            return true
+        }
+        if (lowerTitle.endsWith(".pdf")) return true
+        return false
     }
 
     fun displayTitleFor(url: String?, title: String?): String {

@@ -1,15 +1,24 @@
 package com.littlechrome.browser
 
+import android.app.DownloadManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -113,20 +122,27 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import com.littlechrome.browser.engine.AppIconManager
 import com.littlechrome.browser.engine.BrowserSettingsState
+import com.littlechrome.browser.engine.DownloadRequestInfo
 import com.littlechrome.browser.engine.LensUploader
 import com.littlechrome.browser.engine.LittleChromeNative
+import com.littlechrome.browser.engine.MemoryMonitor
 import com.littlechrome.browser.engine.MemorySnapshot
 import com.littlechrome.browser.engine.PendingLoginPrompt
+import com.littlechrome.browser.engine.TabUiCallbacks
 import com.littlechrome.browser.engine.TorEngine
 import com.littlechrome.browser.engine.TorPhase
 import com.littlechrome.browser.engine.TorStatus
 import com.littlechrome.browser.engine.UpdateUiState
 import com.littlechrome.browser.engine.UrlHelper
+import com.littlechrome.browser.engine.WebViewDownloadHelper
 import com.littlechrome.browser.ui.HomeScreen
 import com.littlechrome.browser.ui.LensCaptureOverlay
 import com.littlechrome.browser.ui.LittleChromeIcons
 import com.littlechrome.browser.ui.LittleChromeTheme
+import com.littlechrome.browser.ui.PdfViewerOverlay
+import com.littlechrome.browser.ui.PdfViewerRequest
 import com.littlechrome.browser.ui.SettingsScreen
 import com.littlechrome.browser.ui.TabSwitcherScreen
 import com.littlechrome.browser.ui.VaultScreen
@@ -142,8 +158,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.mozilla.geckoview.GeckoSession
-import org.mozilla.geckoview.GeckoView
 import java.io.File
 
 private enum class ActiveScreen {
@@ -168,6 +182,10 @@ class MainActivity : ComponentActivity() {
     private val pendingTorNavState = mutableStateOf<PendingTorNavigation?>(null)
     private val manualTorEnabledState = mutableStateOf(false)
     private val showLensOverlayState = mutableStateOf(false)
+    private val fullscreenCustomViewState = mutableStateOf<View?>(null)
+    private val fullscreenCustomCallbackState = mutableStateOf<WebChromeClient.CustomViewCallback?>(null)
+    private val pdfViewerRequestState = mutableStateOf<PdfViewerRequest?>(null)
+    private var pendingFileChooserCallback: ValueCallback<Array<Uri>>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -178,6 +196,10 @@ class MainActivity : ComponentActivity() {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    if (pdfViewerRequestState.value != null) {
+                        pdfViewerRequestState.value = null
+                        return
+                    }
                     if (showLensOverlayState.value) {
                         showLensOverlayState.value = false
                         return
@@ -204,11 +226,95 @@ class MainActivity : ComponentActivity() {
         setContent {
             val settings by app.settings.state.collectAsState()
             val tabsState by app.tabManager.state.collectAsState()
-            val vaultState by app.vaultManager.state.collectAsState()
             val torStatus by app.torEngine.status.collectAsState()
-            val updateState by app.appUpdater.state.collectAsState()
+            val appliedTorHttpPort by app.memoryMonitor.appliedTorHttpPort.collectAsState()
+            var updateState by remember { mutableStateOf(UpdateUiState()) }
             val snackbarHostState = remember { SnackbarHostState() }
             val scope = rememberCoroutineScope()
+
+            val fileChooserSingleLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument(),
+            ) { uri ->
+                val cb = pendingFileChooserCallback
+                pendingFileChooserCallback = null
+                cb?.onReceiveValue(if (uri != null) arrayOf(uri) else null)
+            }
+
+            val fileChooserMultiLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenMultipleDocuments(),
+            ) { uris ->
+                val cb = pendingFileChooserCallback
+                pendingFileChooserCallback = null
+                cb?.onReceiveValue(if (uris.isNotEmpty()) uris.toTypedArray() else null)
+            }
+
+            androidx.compose.runtime.DisposableEffect(Unit) {
+                app.tabManager.uiCallbacks = object : TabUiCallbacks {
+                    override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback) {
+                        fullscreenCustomCallbackState.value?.onCustomViewHidden()
+                        fullscreenCustomViewState.value = view
+                        fullscreenCustomCallbackState.value = callback
+                    }
+
+                    override fun onHideCustomView() {
+                        val cb = fullscreenCustomCallbackState.value
+                        fullscreenCustomCallbackState.value = null
+                        fullscreenCustomViewState.value = null
+                        runCatching { cb?.onCustomViewHidden() }
+                    }
+
+                    override fun onShowFileChooser(
+                        filePathCallback: ValueCallback<Array<Uri>>,
+                        fileChooserParams: WebChromeClient.FileChooserParams,
+                    ) {
+                        pendingFileChooserCallback?.onReceiveValue(null)
+                        pendingFileChooserCallback = filePathCallback
+                        val mimeTypes = fileChooserParams.acceptTypes
+                            ?.mapNotNull { t -> t?.trim()?.takeIf { it.isNotEmpty() } }
+                            ?.distinct()
+                            ?.toTypedArray()
+                            ?.takeIf { it.isNotEmpty() }
+                            ?: arrayOf("*/*")
+                        val multi = fileChooserParams.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+                        val launched = runCatching {
+                            if (multi) {
+                                fileChooserMultiLauncher.launch(mimeTypes)
+                            } else {
+                                fileChooserSingleLauncher.launch(mimeTypes)
+                            }
+                        }.isSuccess
+                        if (!launched) {
+                            pendingFileChooserCallback = null
+                            filePathCallback.onReceiveValue(null)
+                        }
+                    }
+
+                    override fun onDownloadOrPdf(info: DownloadRequestInfo) {
+                        val isHttp = WebViewDownloadHelper.isHttpOrHttps(info.url)
+                        val isPdfMime = info.mimeType.equals("application/pdf", ignoreCase = true)
+                        val isForcedAttachment = info.contentDisposition?.contains("attachment", ignoreCase = true) == true
+                        if (isHttp && (isPdfMime || UrlHelper.isPdfUrl(info.url, null)) && !isForcedAttachment) {
+                            val title = URLUtil.guessFileName(info.url, info.contentDisposition, info.mimeType)
+                            pdfViewerRequestState.value = PdfViewerRequest(
+                                url = info.url,
+                                title = title,
+                                userAgent = info.userAgent,
+                            )
+                        } else {
+                            enqueueSystemDownload(info)
+                        }
+                    }
+
+                    override fun onExternalScheme(url: String) {
+                        handleExternalSchemeUrl(url)
+                    }
+                }
+                onDispose {
+                    app.tabManager.uiCallbacks = null
+                    pendingFileChooserCallback?.onReceiveValue(null)
+                    pendingFileChooserCallback = null
+                }
+            }
 
             val memorySnapshotFlow = remember {
                 MutableStateFlow(MemorySnapshot(totalPssMb = 1, privateDirtyMb = 1, processCount = 1))
@@ -242,8 +348,7 @@ class MainActivity : ComponentActivity() {
                 val targetTabId = app.tabManager.state.value.activeTabId
                 lensUploadJob = scope.launch {
                     try {
-                        val runtime = withContext(Dispatchers.Main) { app.getOrCreateGeckoRuntime() }
-                        val result = LensUploader.uploadToGoogleLens(runtime, jpegBytes)
+                        val result = LensUploader.uploadToGoogleLens(jpegBytes)
                         isUploadingLens = false
                         result.onSuccess { resultUrl ->
                             lensRetryBytes = null
@@ -380,6 +485,75 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            fun handlePickedCustomIconUri(uri: android.net.Uri) {
+                scope.launch {
+                    val saved = withContext(Dispatchers.IO) {
+                        AppIconManager.saveCustomIcon(this@MainActivity, uri)
+                    }
+                    if (saved) {
+                        val stamp = System.currentTimeMillis()
+                        app.settings.update {
+                            it.copy(
+                                appIconId = AppIconManager.ICON_CUSTOM,
+                                customIconUpdatedAt = stamp,
+                            )
+                        }
+                        AppIconManager.applyTaskDescription(this@MainActivity, AppIconManager.ICON_CUSTOM)
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Свой значок установлен. Можно также закрепить ярлык на рабочем столе.",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    } else {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Не удалось прочитать выбранное изображение",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            }
+
+            val customIconGetContentLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.GetContent(),
+            ) { uri ->
+                if (uri != null) {
+                    handlePickedCustomIconUri(uri)
+                }
+            }
+
+            val customIconPickVisualMediaLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.PickVisualMedia(),
+            ) { uri ->
+                if (uri != null) {
+                    handlePickedCustomIconUri(uri)
+                }
+            }
+
+            fun launchCustomIconPicker() {
+                val launched = try {
+                    if (ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(this@MainActivity)) {
+                        customIconPickVisualMediaLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    } else {
+                        customIconGetContentLauncher.launch("image/*")
+                    }
+                    true
+                } catch (_: ActivityNotFoundException) {
+                    runCatching { customIconGetContentLauncher.launch("image/*") }.isSuccess
+                } catch (_: Throwable) {
+                    runCatching { customIconGetContentLauncher.launch("image/*") }.isSuccess
+                }
+                if (!launched) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Не удалось открыть галерею",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+
             fun disconnectTor(showNotice: Boolean = false) {
                 manualTorEnabledState.value = false
                 pendingTorNavState.value = null
@@ -420,8 +594,10 @@ class MainActivity : ComponentActivity() {
                 if (shouldUseTor) {
                     app.tabManager.setTabTorMode(active.id, true)
                     val curTor = app.torEngine.status.value
-                    if (curTor.phase == TorPhase.CONNECTED && curTor.port > 0) {
-                        app.applyTorProxyRuntime(enabled = true, port = curTor.port)
+                    if (curTor.phase == TorPhase.CONNECTED &&
+                        curTor.httpProxyPort > 0 &&
+                        app.memoryMonitor.appliedTorHttpPort.value == curTor.httpProxyPort
+                    ) {
                         app.torEngine.touchActivity()
                         pendingTorNavState.value = null
                         app.tabManager.navigateTabToUrl(active.id, targetUrl, isTorTab = true)
@@ -446,24 +622,26 @@ class MainActivity : ComponentActivity() {
                 app.settings.update(transform)
                 val next = app.settings.current
                 if (next.themeMode != prev.themeMode) {
-                    app.applyThemeRuntime(next.themeMode)
+                    app.applyThemeRuntime()
                 }
-                if (next.dnsProvider != prev.dnsProvider ||
-                    next.customDohUri != prev.customDohUri ||
-                    next.httpsOnlyMode != prev.httpsOnlyMode ||
-                    next.doNotTrackEnabled != prev.doNotTrackEnabled
-                ) {
-                    app.applyNetworkAndPrivacyRuntime(next)
-                }
-                if (next.autoTranslateEnabled != prev.autoTranslateEnabled ||
-                    next.translateTargetLang != prev.translateTargetLang
-                ) {
-                    app.pushTranslatorConfig(next.autoTranslateEnabled, next.translateTargetLang)
+                if (!prev.autoTranslateEnabled && next.autoTranslateEnabled) {
+                    app.tabManager.state.value.activeWebView?.let { wv ->
+                        app.tabManager.state.value.activeTab?.let { tab ->
+                            if (!tab.isHome) {
+                                app.translator.maybeAutoTranslate(wv, tab.url, tab.title)
+                            }
+                        }
+                    }
                 }
                 if (next.torUseCustomBridges != prev.torUseCustomBridges ||
                     next.torCustomBridges != prev.torCustomBridges
                 ) {
                     app.torEngine.restartIfActive()
+                }
+                if (next.dnsProvider != prev.dnsProvider ||
+                    next.customDohUri != prev.customDohUri
+                ) {
+                    app.applyDnsRuntime()
                 }
             }
 
@@ -473,7 +651,7 @@ class MainActivity : ComponentActivity() {
                     isCleaningMemory = true
                     val result = app.memoryMonitor.cleanMemory(
                         application = app,
-                        runtime = app.geckoRuntimeOrNull,
+                        activeWebView = app.tabManager.state.value.activeWebView,
                         hibernateBackgroundTabs = { app.tabManager.hibernateInactiveTabs() },
                         clearDiskCaches = !isAuto,
                     )
@@ -524,7 +702,9 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(Unit) {
                 val curTor = app.torEngine.status.value
                 app.tabManager.activateInitialTabIfNeeded(
-                    isTorConnected = curTor.phase == TorPhase.CONNECTED && curTor.port > 0,
+                    isTorConnected = curTor.phase == TorPhase.CONNECTED &&
+                        curTor.httpProxyPort > 0 &&
+                        app.memoryMonitor.appliedTorHttpPort.value == curTor.httpProxyPort,
                     onTorPending = { torTab ->
                         pendingTorNavState.value = PendingTorNavigation(
                             tabId = torTab.id,
@@ -540,15 +720,15 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(Unit) {
                 delay(2_500L)
                 app.appUpdater.checkForUpdates()
+                app.appUpdater.state.collect { state ->
+                    updateState = state
+                }
             }
 
-            // Fast post-page-load settle reclaim & lazy translator trigger:
-            // reclaims Gecko startup / search-page transient burst within 0.35s..1.55s after page load finishes.
+            // Fast post-page-load settle reclaim:
+            // reclaims WebView search-page transient burst within 0.35s..1.55s after page load finishes.
             LaunchedEffect(tabsState.pageLoadFinishedSeq) {
-                if (tabsState.pageLoadFinishedSeq == 0L || !app.isGeckoInitialized) return@LaunchedEffect
-                app.tabManager.state.value.activeTab?.let { loadedTab ->
-                    app.scheduleLazyTranslatorOnPageLoad(loadedTab.url, loadedTab.title)
-                }
+                if (tabsState.pageLoadFinishedSeq == 0L || !app.tabManager.hasAnyLiveWebView) return@LaunchedEffect
                 delay(350L)
                 val active1 = app.tabManager.state.value.activeTab
                 if (!isCleaningMemory && active1 != null && !active1.isHome && !active1.isLoading && !app.tabManager.isActiveTabPdf()) {
@@ -556,7 +736,7 @@ class MainActivity : ComponentActivity() {
                     if (audioPlaying1) {
                         app.memoryMonitor.softReclaimForMedia(app)
                     } else {
-                        app.memoryMonitor.softHeapMinimize(app)
+                        app.memoryMonitor.softHeapMinimize(app, app.tabManager.state.value.activeWebView)
                     }
                     val snap1 = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
                     memorySnapshotFlow.value = snap1
@@ -567,7 +747,7 @@ class MainActivity : ComponentActivity() {
                             if (app.memoryMonitor.isAudioActive()) {
                                 app.memoryMonitor.softReclaimForMedia(app)
                             } else {
-                                app.memoryMonitor.softHeapMinimize(app)
+                                app.memoryMonitor.softHeapMinimize(app, app.tabManager.state.value.activeWebView)
                             }
                             memorySnapshotFlow.value = withContext(Dispatchers.IO) { app.memoryMonitor.sampleMemory() }
                         }
@@ -576,8 +756,8 @@ class MainActivity : ComponentActivity() {
             }
 
             // Lifecycle-gated RAM badge poller + stateful Rust AndroidMemoryGovernor tick
-            // Stops completely when app is backgrounded; uses 8s on Home, 6s during audio playback,
-            // 1.5s during heavy page loads / > 85 MB spikes, 3s while browsing.
+            // Stops completely when app is backgrounded; uses 10s on Home, 6s during audio playback,
+            // 2.5s during heavy page loads, 4s while browsing.
             LaunchedEffect(tabsState.activeTab?.isHome) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     while (isActive) {
@@ -589,9 +769,8 @@ class MainActivity : ComponentActivity() {
                         val isLoadingNow = activeTabNow?.isLoading == true
                         val hasAudibleMedia = app.memoryMonitor.isAudioActive()
                         val isPdfActive = app.tabManager.isActiveTabPdf()
-                        if (!isCleaningMemory && app.isGeckoInitialized) {
+                        if (!isCleaningMemory && app.tabManager.hasAnyLiveWebView) {
                             if (isLoadingNow) {
-                                // Cap search-query / SPA hydration surges mid-load before RAM climbs
                                 if (snap.displayMb >= 65 && !isPdfActive && !hasAudibleMedia) {
                                     app.memoryMonitor.softReclaimWhileLoading(app)
                                 }
@@ -605,8 +784,6 @@ class MainActivity : ComponentActivity() {
                                 )
                                 val isCriticalOom = snap.displayMb > 350
                                 if (isPdfActive && !isCriticalOom) {
-                                    // Never fire TRIM_MEMORY_COMPLETE while viewing/zooming a PDF —
-                                    // it evicts HiDPI PDF.js <canvas> tiles and causes reflow/scroll jumps.
                                     if ((action and LittleChromeNative.GOVERNOR_ACTION_DEEP_CLEAN) != 0) {
                                         if (activeTabs > 1) {
                                             app.tabManager.hibernateInactiveTabs()
@@ -625,7 +802,7 @@ class MainActivity : ComponentActivity() {
                                     if (hasAudibleMedia) {
                                         app.memoryMonitor.softReclaimForMedia(app)
                                     } else {
-                                        app.memoryMonitor.softHeapMinimize(app)
+                                        app.memoryMonitor.softHeapMinimize(app, curTabs.activeWebView)
                                     }
                                 } else if ((action and LittleChromeNative.GOVERNOR_ACTION_RECLAIM_HEAP) != 0) {
                                     withContext(Dispatchers.Default) {
@@ -666,11 +843,14 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Complete pending Tor navigation as soon as TorEngine reaches CONNECTED
-            LaunchedEffect(torStatus.phase, torStatus.port, pendingTorNavState.value) {
+            // Complete pending Tor navigation ONLY after ProxyController async listener confirmed proxy is active
+            LaunchedEffect(torStatus.phase, torStatus.httpProxyPort, appliedTorHttpPort, pendingTorNavState.value) {
                 val pending = pendingTorNavState.value
-                if (pending != null && torStatus.phase == TorPhase.CONNECTED && torStatus.port > 0) {
-                    app.applyTorProxyRuntime(enabled = true, port = torStatus.port)
+                if (pending != null &&
+                    torStatus.phase == TorPhase.CONNECTED &&
+                    torStatus.httpProxyPort > 0 &&
+                    appliedTorHttpPort == torStatus.httpProxyPort
+                ) {
                     app.torEngine.touchActivity()
                     pendingTorNavState.value = null
                     app.tabManager.navigateTabToUrl(pending.tabId, pending.targetUrl, isTorTab = true)
@@ -699,8 +879,7 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                         app.torEngine.ensureStarted()
-                    } else if (curTor.phase == TorPhase.CONNECTED && curTor.port > 0) {
-                        app.applyTorProxyRuntime(enabled = true, port = curTor.port)
+                    } else if (curTor.phase == TorPhase.CONNECTED && curTor.httpProxyPort > 0) {
                         app.torEngine.touchActivity()
                     }
                 }
@@ -738,6 +917,10 @@ class MainActivity : ComponentActivity() {
                 controller.isAppearanceLightNavigationBars = isLightTheme
             }
 
+            LaunchedEffect(settings.appIconId, settings.customIconUpdatedAt) {
+                AppIconManager.applyTaskDescription(this@MainActivity, settings.appIconId)
+            }
+
             LittleChromeTheme(themeMode = settings.themeMode) {
                 Box(modifier = Modifier.fillMaxSize()) {
                     if (!lastCrashReport.isNullOrBlank()) {
@@ -771,7 +954,11 @@ class MainActivity : ComponentActivity() {
                             ramDisplayMb = memorySnapshot.displayMb,
                             onSelectTab = { id ->
                                 val target = tabsState.tabs.firstOrNull { it.id == id }
-                                if (target != null && target.isTorTab && !target.isHome && !app.torEngine.status.value.isConnected) {
+                                val curTor = app.torEngine.status.value
+                                val torReady = curTor.isConnected &&
+                                    curTor.httpProxyPort > 0 &&
+                                    appliedTorHttpPort == curTor.httpProxyPort
+                                if (target != null && target.isTorTab && !target.isHome && !torReady) {
                                     app.tabManager.selectTab(id, deferLoad = true)
                                     pendingTorNavState.value = PendingTorNavigation(
                                         tabId = target.id,
@@ -839,11 +1026,66 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onOpenVault = { activeScreenState.value = ActiveScreen.VAULT },
+                            onSelectAppIconPreset = { presetId ->
+                                val cleanId = AppIconManager.sanitizeIconId(presetId)
+                                if (cleanId != AppIconManager.ICON_CUSTOM) {
+                                    updateSettingsAndApply { it.copy(appIconId = cleanId) }
+                                    AppIconManager.applyTaskDescription(this@MainActivity, cleanId)
+                                    scope.launch {
+                                        val switched = withContext(Dispatchers.IO) {
+                                            AppIconManager.applyLauncherIcon(this@MainActivity, cleanId)
+                                        }
+                                        val label = AppIconManager.labelForIconId(cleanId)
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            if (switched) "Иконка «$label» применена" else "Иконка «$label» сохранена",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
+                            },
+                            onPickCustomIcon = { launchCustomIconPicker() },
+                            onPinCustomIconShortcut = {
+                                val pinned = AppIconManager.requestPinCustomShortcut(
+                                    this@MainActivity,
+                                    settings.appIconId,
+                                )
+                                if (!pinned) {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Текущий лаунчер не поддерживает закрепление ярлыков",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            },
+                            onResetAppIcon = {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        AppIconManager.resetToDefault(this@MainActivity)
+                                    }
+                                    updateSettingsAndApply {
+                                        it.copy(
+                                            appIconId = AppIconManager.ICON_DEFAULT,
+                                            customIconUpdatedAt = 0L,
+                                        )
+                                    }
+                                    AppIconManager.applyTaskDescription(
+                                        this@MainActivity,
+                                        AppIconManager.ICON_DEFAULT,
+                                    )
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Иконка сброшена по умолчанию",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            },
                             onBack = { activeScreenState.value = ActiveScreen.BROWSER },
                         )
                     }
 
                     ActiveScreen.VAULT -> {
+                        val vaultState by app.vaultManager.state.collectAsState()
                         VaultScreen(
                             vaultState = vaultState,
                             settings = settings,
@@ -858,11 +1100,11 @@ class MainActivity : ComponentActivity() {
                             settings = settings,
                             tabsCount = tabsState.tabs.size,
                             activeTab = tabsState.activeTab,
-                            activeSession = tabsState.activeSession,
+                            activeWebView = tabsState.activeWebView,
                             isFullscreen = tabsState.isFullscreen,
                             isAtTop = tabsState.isAtTop,
                             isPdfActive = app.tabManager.isActiveTabPdf(),
-                            isGeckoInitialized = app.isGeckoInitialized,
+                            hasLiveWebView = app.tabManager.hasAnyLiveWebView,
                             pendingPrompt = tabsState.pendingPrompt,
                             torStatus = torStatus,
                             pendingTorNav = pendingTorNavState.value,
@@ -1045,6 +1287,48 @@ class MainActivity : ComponentActivity() {
                             },
                         )
                     }
+
+                    val activePdfRequest = pdfViewerRequestState.value
+                    if (activePdfRequest != null) {
+                        Box(modifier = Modifier.fillMaxSize().zIndex(15f)) {
+                            PdfViewerOverlay(
+                                request = activePdfRequest,
+                                onDownloadFile = { url ->
+                                    enqueueSystemDownload(
+                                        DownloadRequestInfo(
+                                            url = url,
+                                            userAgent = activePdfRequest.userAgent,
+                                            contentDisposition = "attachment; filename=\"${activePdfRequest.title}\"",
+                                            mimeType = "application/pdf",
+                                            contentLength = -1L,
+                                        )
+                                    )
+                                },
+                                onClose = { pdfViewerRequestState.value = null },
+                            )
+                        }
+                    }
+
+                    val customView = fullscreenCustomViewState.value
+                    if (customView != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .zIndex(20f)
+                                .background(Color.Black),
+                        ) {
+                            AndroidView(
+                                factory = {
+                                    (customView.parent as? ViewGroup)?.removeView(customView)
+                                    customView
+                                },
+                                onRelease = { v ->
+                                    (v.parent as? ViewGroup)?.removeView(v)
+                                },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1064,11 +1348,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIncomingIntent(intent)
     }
 
     override fun onDestroy() {
         runCatching { app.torEngine.stop() }
+        runCatching { app.tabManager.closeAllWebViews() }
+        runCatching { app.memoryMonitor.stopDohBridge() }
         super.onDestroy()
     }
 
@@ -1081,7 +1368,7 @@ class MainActivity : ComponentActivity() {
             if (tab != null) {
                 if (tab.isHome) {
                     app.tabManager.setTabTorMode(cancelled.tabId, false)
-                } else if (curState.activeTabId == cancelled.tabId && curState.activeSession == null) {
+                } else if (curState.activeTabId == cancelled.tabId && curState.activeWebView == null) {
                     app.tabManager.goHome()
                 }
             }
@@ -1091,14 +1378,99 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_VIEW) {
-            val uri = intent.dataString
-            if (!uri.isNullOrBlank()) {
-                val isPdfIntent = intent.type.equals("application/pdf", ignoreCase = true)
-                app.tabManager.openNewTab(url = uri, switchTo = true, isPdfHint = isPdfIntent)
-                activeScreenState.value = ActiveScreen.BROWSER
+    private fun enqueueSystemDownload(info: DownloadRequestInfo) {
+        val targetWebView = app.tabManager.getWebViewForTab(info.tabId)
+        WebViewDownloadHelper.startDownload(
+            context = this,
+            webView = targetWebView,
+            url = info.url,
+            userAgent = info.userAgent,
+            contentDisposition = info.contentDisposition,
+            mimeType = info.mimeType,
+            isPrivate = info.isPrivate,
+        )
+    }
+
+    private fun handleExternalSchemeUrl(url: String) {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return
+        if (trimmed.startsWith("intent://", ignoreCase = true)) {
+            runCatching {
+                val parsed = Intent.parseUri(trimmed, Intent.URI_INTENT_SCHEME).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    component = null
+                    selector = null
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (parsed.resolveActivity(packageManager) != null) {
+                    startActivity(parsed)
+                } else {
+                    val fallback = parsed.getStringExtra("browser_fallback_url")
+                    if (!fallback.isNullOrBlank() &&
+                        (fallback.startsWith("http://", ignoreCase = true) ||
+                            fallback.startsWith("https://", ignoreCase = true))
+                    ) {
+                        val activeId = app.tabManager.state.value.activeTabId
+                        if (activeId.isNotBlank()) {
+                            app.tabManager.navigateTabToUrl(activeId, fallback)
+                        }
+                    } else {
+                        Toast.makeText(this, "Приложение для ссылки не найдено", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }.onFailure {
+                Toast.makeText(this, "Не удалось открыть внешнюю ссылку", Toast.LENGTH_SHORT).show()
             }
+            return
+        }
+
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        }.onFailure {
+            Toast.makeText(this, "Нет приложения для открытия ссылки", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action.orEmpty()
+        if (action == Intent.ACTION_VIEW) {
+            val uri = intent.dataString?.trim()
+            if (!uri.isNullOrBlank()) {
+                val isPdfIntent = intent.type.equals("application/pdf", ignoreCase = true) ||
+                    UrlHelper.isPdfUrl(uri, null)
+                when {
+                    isPdfIntent &&
+                        (uri.startsWith("content://", ignoreCase = true) ||
+                            uri.startsWith("file://", ignoreCase = true)) -> {
+                        pdfViewerRequestState.value = PdfViewerRequest(
+                            url = uri,
+                            title = Uri.parse(uri).lastPathSegment ?: "Документ.pdf",
+                        )
+                        activeScreenState.value = ActiveScreen.BROWSER
+                    }
+                    IntentRouterActivity.isHttpOrHttpsUrl(uri) -> {
+                        app.tabManager.openNewTab(url = uri, switchTo = true, isPdfHint = isPdfIntent)
+                        activeScreenState.value = ActiveScreen.BROWSER
+                    }
+                    uri.startsWith("intent://", ignoreCase = true) -> {
+                        handleExternalSchemeUrl(uri)
+                    }
+                }
+            }
+            return
+        }
+        val targetUrl = IntentRouterActivity.extractNavigableUrl(
+            intent = intent,
+            searchEngine = app.settings.current.searchEngine,
+        )
+        if (!targetUrl.isNullOrBlank()) {
+            app.tabManager.openNewTab(url = targetUrl, switchTo = true)
+            activeScreenState.value = ActiveScreen.BROWSER
         }
     }
 }
@@ -1108,11 +1480,11 @@ private fun BrowserMainScreen(
     settings: BrowserSettingsState,
     tabsCount: Int,
     activeTab: com.littlechrome.browser.engine.BrowserTab?,
-    activeSession: GeckoSession?,
+    activeWebView: WebView?,
     isFullscreen: Boolean,
     isAtTop: Boolean,
     isPdfActive: Boolean,
-    isGeckoInitialized: Boolean,
+    hasLiveWebView: Boolean,
     pendingPrompt: PendingLoginPrompt?,
     torStatus: TorStatus,
     pendingTorNav: PendingTorNavigation?,
@@ -1268,7 +1640,7 @@ private fun BrowserMainScreen(
                     if (settings.showMemoryPillInToolbar) {
                         Spacer(Modifier.width(6.dp))
 
-                        // Isolated child composable so 3s RAM updates never recompose BrowserMainScreen or GeckoView
+                        // Isolated child composable so RAM updates never recompose BrowserMainScreen or WebView
                         ToolbarMemoryPill(
                             memoryFlow = memorySnapshotFlow,
                             isCleaningMemory = isCleaningMemory,
@@ -1446,12 +1818,12 @@ private fun BrowserMainScreen(
             }
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                val showWeb = !isHome && activeSession != null
-                val coverArgb = colors.background.toArgb()
+                val showWeb = !isHome && activeWebView != null
                 val spinnerColorArgb = colors.primary.toArgb()
                 val spinnerBgArgb = colors.surface.toArgb()
                 val canPullToRefresh = showWeb && isAtTop && !isFullscreen && !isPdfActive
                 val latestCanPullToRefresh by rememberUpdatedState(canPullToRefresh)
+                val latestActiveWebView by rememberUpdatedState(activeWebView)
                 val latestOnPullToRefresh by rememberUpdatedState(onPullToRefresh)
                 var pullRefreshing by remember { mutableStateOf(false) }
 
@@ -1468,19 +1840,16 @@ private fun BrowserMainScreen(
                     }
                 }
 
-                // Lazy-mount GeckoView only once a real web page is opened (or GeckoRuntime is initialized)
-                // so cold-start Home tab stays pure Jetpack Compose (~35-50 MB RAM).
-                if (showWeb || isGeckoInitialized) {
+                // Lazy-mount WebView host only once a real web page is opened
+                // so cold-start Home tab stays pure Jetpack Compose (~25-40 MB RAM).
+                if (showWeb || hasLiveWebView) {
                     AndroidView(
                         factory = { ctx ->
-                            val geckoView = GeckoView(ctx).apply {
+                            val webHost = FrameLayout(ctx).apply {
                                 layoutParams = ViewGroup.LayoutParams(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                 )
-                                setDynamicToolbarMaxHeight(0)
-                                setVerticalClipping(0)
-                                coverUntilFirstPaint(coverArgb)
                                 visibility = View.INVISIBLE
                             }
                             SwipeRefreshLayout(ctx).apply {
@@ -1488,16 +1857,18 @@ private fun BrowserMainScreen(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                 )
-                                tag = geckoView
+                                tag = webHost
                                 setColorSchemeColors(spinnerColorArgb)
                                 setProgressBackgroundColorSchemeColor(spinnerBgArgb)
-                                setOnChildScrollUpCallback { _, _ -> !latestCanPullToRefresh }
+                                setOnChildScrollUpCallback { _, _ ->
+                                    !latestCanPullToRefresh || (latestActiveWebView?.canScrollVertically(-1) == true)
+                                }
                                 setOnRefreshListener {
                                     pullRefreshing = true
                                     latestOnPullToRefresh()
                                 }
                                 addView(
-                                    geckoView,
+                                    webHost,
                                     ViewGroup.LayoutParams(
                                         ViewGroup.LayoutParams.MATCH_PARENT,
                                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1506,10 +1877,10 @@ private fun BrowserMainScreen(
                             }
                         },
                         update = { swipe ->
-                            val view = swipe.tag as? GeckoView ?: return@AndroidView
+                            val host = swipe.tag as? FrameLayout ?: return@AndroidView
                             val targetVis = if (showWeb) View.VISIBLE else View.INVISIBLE
-                            if (view.visibility != targetVis) {
-                                view.visibility = targetVis
+                            if (host.visibility != targetVis) {
+                                host.visibility = targetVis
                             }
                             if (swipe.visibility != targetVis) {
                                 swipe.visibility = targetVis
@@ -1519,29 +1890,26 @@ private fun BrowserMainScreen(
                                 swipe.isRefreshing = pullRefreshing
                             }
                             if (!showWeb) {
-                                if (view.session != null) {
-                                    runCatching { view.releaseSession() }
+                                if (host.childCount > 0) {
+                                    host.removeAllViews()
                                 }
-                            } else if (activeSession != null && view.session !== activeSession) {
-                                val targetSession = activeSession
-                                view.post {
-                                    if (!view.isAttachedToWindow || !targetSession.isOpen) return@post
-                                    if (view.session !== targetSession) {
-                                        runCatching {
-                                            if (view.session != null) {
-                                                view.releaseSession()
-                                            }
-                                            view.coverUntilFirstPaint(coverArgb)
-                                            view.setSession(targetSession)
-                                        }
-                                    }
+                            } else if (activeWebView != null) {
+                                val currentChild = if (host.childCount > 0) host.getChildAt(0) else null
+                                if (currentChild !== activeWebView) {
+                                    host.removeAllViews()
+                                    (activeWebView.parent as? ViewGroup)?.removeView(activeWebView)
+                                    host.addView(
+                                        activeWebView,
+                                        FrameLayout.LayoutParams(
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ),
+                                    )
                                 }
                             }
                         },
                         onRelease = { swipe ->
-                            (swipe.tag as? GeckoView)?.let { view ->
-                                runCatching { view.releaseSession() }
-                            }
+                            (swipe.tag as? FrameLayout)?.removeAllViews()
                         },
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -1557,10 +1925,12 @@ private fun BrowserMainScreen(
                         onLensClick = onLensClick,
                         updateState = updateState,
                         onClickUpdate = onClickUpdate,
+                        appIconId = settings.appIconId,
+                        customIconUpdatedAt = settings.customIconUpdatedAt,
                     )
                 }
 
-                // Overlay progress bar inside the content Box so GeckoView height never shifts by 2dp
+                // Overlay progress bar inside the content Box so WebView height never shifts by 2dp
                 if (!isFullscreen && activeTab?.isLoading == true && activeTab.progress in 1..99) {
                     LinearProgressIndicator(
                         progress = { activeTab.progress / 100f },
@@ -1962,9 +2332,8 @@ private fun LoginPromptBar(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         for (opt in prompt.options.take(6)) {
-                            val entry = opt.value
-                            val label = entry.username.ifEmpty {
-                                UrlHelper.extractHost(entry.origin).ifEmpty { "(логин)" }
+                            val label = opt.username.ifEmpty {
+                                UrlHelper.extractHost(opt.url).ifEmpty { "(логин)" }
                             }
                             Row(
                                 modifier = Modifier
@@ -2009,8 +2378,7 @@ private fun LoginPromptBar(
             }
 
             is PendingLoginPrompt.Save -> {
-                val entry = prompt.option.value
-                val subtitle = entry.username.ifEmpty { UrlHelper.extractHost(entry.origin) }
+                val subtitle = prompt.username.ifEmpty { UrlHelper.extractHost(prompt.origin) }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

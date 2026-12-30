@@ -4,6 +4,26 @@
  * ============================================================================ */
 
 :root {
+  /* Отключаем градиентные и лишние рамки вкладок Firefox 151 */
+  --tab-border-color-accent: transparent !important;
+  --tab-border: none !important;
+  --tab-border-color: transparent !important;
+  --tab-border-color-hover: transparent !important;
+  --tab-border-color-selected: transparent !important;
+  --tab-outline-color: transparent !important;
+  --tab-selected-outline-color: transparent !important;
+  --tab-box-shadow-selected: none !important;
+
+  /* Chrome layout geometry variables (preserved across all themes) */
+  --urlbar-background-overhang-open: 0px !important;
+  --tab-min-height: 36px !important;
+  --tab-border-radius: 10px !important;
+  --toolbarbutton-border-radius: 9999px !important;
+  --urlbar-min-height: 34px !important;
+  --tabs-navbar-separator-style: none !important;
+}
+
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) {
   /* --- Light Mode Palette (Google Chrome Refresh 2024/2025) --- */
   --lc-frame-bg: #d3e3fd;
   --lc-frame-inactive-bg: #e7eefb;
@@ -24,22 +44,7 @@
   --lc-menu-bg: #ffffff;
   --lc-menu-shadow: 0 6px 20px rgba(32, 33, 36, 0.22);
 
-  /* Отключаем градиентные и лишние рамки вкладок Firefox 151 */
-  --tab-border-color-accent: transparent !important;
-  --tab-border: none !important;
-  --tab-border-color: transparent !important;
-  --tab-border-color-hover: transparent !important;
-  --tab-border-color-selected: transparent !important;
-  --tab-outline-color: transparent !important;
-  --tab-selected-outline-color: transparent !important;
-  --tab-box-shadow-selected: none !important;
-
-  /* Firefox variable overrides */
-  --urlbar-background-overhang-open: 0px !important;
-  --tab-min-height: 36px !important;
-  --tab-border-radius: 10px !important;
-  --toolbarbutton-border-radius: 9999px !important;
-  --urlbar-min-height: 34px !important;
+  /* Firefox color variable overrides (default LittleChrome palette only) */
   --toolbar-bgcolor: var(--lc-toolbar-bg) !important;
   --toolbar-field-background-color: var(--lc-custom-urlbar-bg, var(--lc-urlbar-bg)) !important;
   --toolbar-field-focus-background-color: var(--lc-custom-urlbar-bg, var(--lc-urlbar-focus-bg)) !important;
@@ -49,11 +54,10 @@
   --lwt-accent-color: var(--lc-frame-bg) !important;
   --lwt-accent-color-inactive: var(--lc-frame-inactive-bg) !important;
   --chrome-content-separator-color: var(--lc-border) !important;
-  --tabs-navbar-separator-style: none !important;
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-lc-external-theme="true"]):not([lwtheme]) {
     --lc-frame-bg: #202124;
     --lc-frame-inactive-bg: #17181b;
     --lc-toolbar-bg: #35363a;
@@ -75,9 +79,8 @@
   }
 }
 
-:root[lwt-default-theme-in-dark-mode],
-:root[lwtheme-mozlightdark][lwt-popup-brighttext],
-:root[lwt-toolbar-field-brighttext] {
+:root[lwt-default-theme-in-dark-mode]:not([data-lc-external-theme="true"]):not([lwtheme]):is(:not([theme-effective-id]), [theme-effective-id="default-theme@mozilla.org"]),
+:root[lwt-toolbar-field-brighttext]:not([data-lc-external-theme="true"]):not([lwtheme]):is(:not([theme-effective-id]), [theme-effective-id="default-theme@mozilla.org"]) {
   --lc-frame-bg: #202124;
   --lc-frame-inactive-bg: #17181b;
   --lc-toolbar-bg: #35363a;
@@ -99,7 +102,7 @@
 }
 
 /* --- Явный выбор темы всего браузера LittleChrome --- */
-:root[data-lc-theme="light"] {
+:root[data-lc-theme="light"]:not([data-lc-external-theme="true"]):not([lwtheme]):is(:not([theme-effective-id]), [theme-effective-id="default-theme@mozilla.org"]) {
   --lc-frame-bg: #d3e3fd !important;
   --lc-frame-inactive-bg: #e7eefb !important;
   --lc-toolbar-bg: #ffffff !important;
@@ -117,7 +120,7 @@
   color: #1f1f1f !important;
 }
 
-:root[data-lc-theme="dark"] {
+:root[data-lc-theme="dark"]:not([data-lc-external-theme="true"]):not([lwtheme]):is(:not([theme-effective-id]), [theme-effective-id="default-theme@mozilla.org"]) {
   --lc-frame-bg: #202124 !important;
   --lc-frame-inactive-bg: #17181b !important;
   --lc-toolbar-bg: #35363a !important;
@@ -132,7 +135,7 @@
   --lc-menu-bg: #292a2d !important;
 }
 
-:root[data-lc-theme="amoled"] {
+:root[data-lc-theme="amoled"]:not([data-lc-external-theme="true"]):not([lwtheme]):is(:not([theme-effective-id]), [theme-effective-id="default-theme@mozilla.org"]) {
   --lc-frame-bg: #000000 !important;
   --lc-frame-inactive-bg: #000000 !important;
   --lc-toolbar-bg: #0e0f12 !important;
@@ -147,7 +150,7 @@
   --lc-menu-bg: #0e0f12 !important;
 }
 
-:root[data-lc-theme="midnight"] {
+:root[data-lc-theme="midnight"]:not([data-lc-external-theme="true"]):not([lwtheme]):is(:not([theme-effective-id]), [theme-effective-id="default-theme@mozilla.org"]) {
   --lc-frame-bg: #0f172a !important;
   --lc-frame-inactive-bg: #0b1120 !important;
   --lc-toolbar-bg: #1e293b !important;
@@ -162,7 +165,7 @@
   --lc-menu-bg: #1e293b !important;
 }
 
-:root[data-lc-theme="emerald"] {
+:root[data-lc-theme="emerald"]:not([data-lc-external-theme="true"]):not([lwtheme]):is(:not([theme-effective-id]), [theme-effective-id="default-theme@mozilla.org"]) {
   --lc-frame-bg: #0d1f1a !important;
   --lc-frame-inactive-bg: #081512 !important;
   --lc-toolbar-bg: #163029 !important;
@@ -303,7 +306,7 @@ label span.accesskey {
 
 .searchmode-switcher-panel-list .lc-local-mode-restore:hover {
   opacity: 1 !important;
-  background-color: var(--lc-btn-hover) !important;
+  background-color: var(--lc-btn-hover, var(--toolbarbutton-hover-background, rgba(128, 128, 128, 0.16))) !important;
 }
 
 .searchmode-switcher-panel-list [hidden],
@@ -345,12 +348,15 @@ label span.accesskey {
  * 1. Главное окно и панель заголовка (Titlebar / Tab Strip)
  * ============================================================================ */
 #navigator-toolbox {
-  background-color: var(--lc-frame-bg) !important;
-  border-bottom: 1px solid var(--lc-border) !important;
   font-family: "Segoe UI", "Roboto", system-ui, -apple-system, sans-serif !important;
 }
 
-#navigator-toolbox:-moz-window-inactive {
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #navigator-toolbox {
+  background-color: var(--lc-frame-bg) !important;
+  border-bottom: 1px solid var(--lc-border) !important;
+}
+
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #navigator-toolbox:-moz-window-inactive {
   background-color: var(--lc-frame-inactive-bg) !important;
 }
 
@@ -400,8 +406,12 @@ label span.accesskey {
 }
 
 .tabbrowser-tab[dragtarget] .tab-background {
+  box-shadow: none !important;
+  border: 1px solid var(--lc-border) !important;
+}
+
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) .tabbrowser-tab[dragtarget] .tab-background {
   background: var(--lc-toolbar-bg) !important;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25) !important;
 }
 
 /* Chrome-style плавное перетаскивание вкладок (полнооконный щит + аппаратный курсор за окном) */
@@ -436,7 +446,7 @@ label span.accesskey {
 }
 
 #tabbrowser-tabs[lc-movingtab="true"] .tabbrowser-tab:not([lc-dragtarget="true"]) {
-  transition: transform 155ms cubic-bezier(0.2, 0, 0, 1) !important;
+  transition: none !important;
 }
 
 #tabbrowser-tabs[lc-movingtab="true"] .tabbrowser-tab[lc-dragtarget="true"] {
@@ -445,9 +455,13 @@ label span.accesskey {
 }
 
 #tabbrowser-tabs[lc-movingtab="true"] .tabbrowser-tab[lc-dragtarget="true"] .tab-background {
-  background: var(--lc-toolbar-bg) !important;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28) !important;
+  box-shadow: none !important;
+  border: 1px solid var(--lc-border) !important;
   transition: none !important;
+}
+
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #tabbrowser-tabs[lc-movingtab="true"] .tabbrowser-tab[lc-dragtarget="true"] .tab-background {
+  background: var(--lc-toolbar-bg) !important;
 }
 
 #tabbrowser-tabs[lc-movingtab="true"] .tab-stack::before {
@@ -468,23 +482,34 @@ label span.accesskey {
 
 /* Аккуратный индикатор вставки вкладки */
 .tab-drop-indicator {
-  background-color: var(--lc-accent) !important;
   background-image: none !important;
   width: 3px !important;
   border-radius: 9999px !important;
   margin-block: 6px !important;
 }
 
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) .tab-drop-indicator {
+  background-color: var(--lc-accent) !important;
+}
+
 .tabbrowser-tab .tab-stack {
   position: relative !important;
 }
 
-/* Ровный фон вкладки без градиентных рамок и выступающих псевдоэлементов */
+/* Геометрия вкладки (общая для всех тем) */
 .tabbrowser-tab .tab-background,
 :root[theme-in-app] .tabbrowser-tab .tab-background {
   border-radius: 10px 10px 0 0 !important;
   margin-block: 0 !important;
   margin-inline: 0 !important;
+  position: relative !important;
+  z-index: 0 !important;
+  transition: none !important;
+}
+
+/* Ровный фон вкладки без градиентных рамок (только стандартная палитра LittleChrome) */
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) .tabbrowser-tab .tab-background,
+:root:not([data-lc-external-theme="true"]):not([lwtheme])[theme-in-app] .tabbrowser-tab .tab-background {
   box-shadow: none !important;
   border: none !important;
   border-image: none !important;
@@ -493,14 +518,11 @@ label span.accesskey {
   outline-color: transparent !important;
   background: transparent !important;
   background-image: none !important;
-  position: relative !important;
-  z-index: 0 !important;
-  transition: background-color 120ms ease !important;
 }
 
 /* Неактивная вкладка при наведении */
-.tabbrowser-tab:hover:not([selected]) .tab-background,
-:root[theme-in-app] .tabbrowser-tab:hover:not([selected]) .tab-background {
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) .tabbrowser-tab:hover:not([selected]) .tab-background,
+:root:not([data-lc-external-theme="true"]):not([lwtheme])[theme-in-app] .tabbrowser-tab:hover:not([selected]) .tab-background {
   background: var(--lc-tab-hover-bg) !important;
   background-image: none !important;
   border-radius: 10px 10px 0 0 !important;
@@ -509,10 +531,10 @@ label span.accesskey {
 }
 
 /* Активная вкладка: ровно стыкуется с панелью навигации */
-.tabbrowser-tab:is([selected], [visuallyselected]) .tab-background,
-.tabbrowser-tab[multiselected] .tab-background,
-:root[theme-in-app] .tabbrowser-tab:is([selected], [visuallyselected]) .tab-background,
-:root[theme-in-app] .tabbrowser-tab[multiselected] .tab-background {
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) .tabbrowser-tab:is([selected], [visuallyselected]) .tab-background,
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) .tabbrowser-tab[multiselected] .tab-background,
+:root:not([data-lc-external-theme="true"]):not([lwtheme])[theme-in-app] .tabbrowser-tab:is([selected], [visuallyselected]) .tab-background,
+:root:not([data-lc-external-theme="true"]):not([lwtheme])[theme-in-app] .tabbrowser-tab[multiselected] .tab-background {
   background: var(--lc-toolbar-bg) !important;
   background-image: none !important;
   box-shadow: none !important;
@@ -521,8 +543,8 @@ label span.accesskey {
   z-index: 0 !important;
 }
 
-/* Тонкие разделители на .tab-stack (не трогают position у .tabbrowser-tab!) */
-#TabsToolbar .tabbrowser-tab:not([selected]):not(:hover):not([beforehovered="true"]):not([first-visible-unpinned-tab="true"]):not(:first-child) .tab-stack::before {
+/* Тонкие разделители на .tab-stack без :hover селекторов (исключает пересчёт стилей соседних вкладок при 60Hz) */
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #TabsToolbar .tabbrowser-tab:not([selected]):not([first-visible-unpinned-tab="true"]):not(:first-child) .tab-stack::before {
   content: "" !important;
   position: absolute !important;
   left: -2px !important;
@@ -534,8 +556,7 @@ label span.accesskey {
 }
 
 #TabsToolbar .tabbrowser-tab[selected] .tab-stack::before,
-#TabsToolbar .tabbrowser-tab[selected] + .tabbrowser-tab .tab-stack::before,
-#TabsToolbar .tabbrowser-tab:hover + .tabbrowser-tab .tab-stack::before {
+#TabsToolbar .tabbrowser-tab[selected] + .tabbrowser-tab .tab-stack::before {
   display: none !important;
 }
 
@@ -573,15 +594,25 @@ label span.accesskey {
   margin-block: 0 !important;
   padding-block: 0 !important;
   transform: translateY(-0.5px) !important;
+}
+
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) .tabbrowser-tab .tab-label {
   color: var(--lc-tab-inactive-text) !important;
 }
 
 .tabbrowser-tab[selected] .tab-label {
-  color: var(--lc-tab-text) !important;
   font-weight: 500 !important;
 }
 
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) .tabbrowser-tab[selected] .tab-label {
+  color: var(--lc-tab-text) !important;
+}
+
 /* Кнопка закрытия вкладки (×) — ровно напротив названия вкладки */
+.tab-close-button {
+  transition: none !important;
+}
+
 .tabbrowser-tab:not([pinned="true"]) .tab-close-button {
   display: inline-flex !important;
   align-items: center !important;
@@ -592,17 +623,20 @@ label span.accesskey {
   padding: 4px !important;
   margin-block: 0 !important;
   border-radius: 9999px !important;
-  color: var(--lc-tab-inactive-text) !important;
   fill: currentColor !important;
-  transition: background-color 120ms ease, opacity 120ms ease !important;
+  transition: none !important;
 }
 
-.tabbrowser-tab[selected]:not([pinned]) .tab-close-button,
-.tabbrowser-tab:hover:not([pinned]) .tab-close-button {
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) .tabbrowser-tab:not([pinned="true"]) .tab-close-button {
+  color: var(--lc-tab-inactive-text) !important;
+}
+
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) .tabbrowser-tab[selected]:not([pinned]) .tab-close-button,
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) .tabbrowser-tab:hover:not([pinned]) .tab-close-button {
   color: var(--lc-tab-text) !important;
 }
 
-.tabbrowser-tab .tab-close-button:hover {
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) .tabbrowser-tab .tab-close-button:hover {
   background-color: var(--lc-btn-hover) !important;
 }
 
@@ -631,8 +665,8 @@ label span.accesskey {
   padding: 6px !important;
 }
 
-#tabs-newtab-button:hover .toolbarbutton-icon,
-#new-tab-button:hover .toolbarbutton-icon {
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #tabs-newtab-button:hover .toolbarbutton-icon,
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #new-tab-button:hover .toolbarbutton-icon {
   background-color: var(--lc-btn-hover) !important;
 }
 
@@ -661,7 +695,7 @@ label span.accesskey {
   margin: 0 !important;
   padding: 0 16px !important;
   border-radius: 0 !important;
-  transition: background-color 120ms ease !important;
+  transition: none !important;
 }
 
 .titlebar-close:hover {
@@ -705,7 +739,7 @@ label span.accesskey {
 .tabbrowser-tab[lc-soft-frozen="true"] .tab-icon-image,
 .tabbrowser-tab[pending="true"] .tab-icon-image {
   opacity: 0.55 !important;
-  outline: 1.5px dashed color-mix(in srgb, var(--lc-tab-inactive-text) 75%, transparent) !important;
+  outline: 1.5px dashed color-mix(in srgb, var(--lc-tab-inactive-text, currentColor) 75%, transparent) !important;
   outline-offset: 2px !important;
   border-radius: 50% !important;
 }
@@ -730,7 +764,7 @@ label span.accesskey {
   height: 6px !important;
   border-radius: 50% !important;
   background-color: #34a853 !important;
-  box-shadow: 0 0 0 1.5px var(--lc-toolbar-bg) !important;
+  border: 1px solid var(--lc-toolbar-bg, var(--toolbar-bgcolor, transparent)) !important;
   pointer-events: none !important;
 }
 
@@ -745,7 +779,7 @@ label span.accesskey {
 }
 
 #appMenu-lc-memory-button[data-busy="true"] {
-  color: var(--lc-accent) !important;
+  color: var(--lc-accent, #8ab4f8) !important;
   font-weight: 600 !important;
 }
 
@@ -758,27 +792,34 @@ label span.accesskey {
  * 4. Панель навигации (#nav-bar) — без завышенного z-index, чтобы не клипать вкладки при drag
  * ============================================================================ */
 #nav-bar {
-  background-color: var(--lc-toolbar-bg) !important;
   box-shadow: none !important;
   border-top: none !important;
   min-height: 44px !important;
   padding: 4px 8px !important;
 }
 
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #nav-bar {
+  background-color: var(--lc-toolbar-bg) !important;
+}
+
+#nav-bar toolbarbutton {
+  transition: none !important;
+}
+
 #nav-bar toolbarbutton.toolbarbutton-1 > .toolbarbutton-icon,
 #nav-bar toolbarbutton.toolbarbutton-1 > .toolbarbutton-badge-stack {
   border-radius: 9999px !important;
   padding: 6px !important;
-  transition: background-color 120ms ease !important;
+  transition: none !important;
 }
 
-#nav-bar toolbarbutton.toolbarbutton-1:not([disabled="true"]):hover > .toolbarbutton-icon,
-#nav-bar toolbarbutton.toolbarbutton-1:not([disabled="true"]):hover > .toolbarbutton-badge-stack {
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #nav-bar toolbarbutton.toolbarbutton-1:not([disabled="true"]):hover > .toolbarbutton-icon,
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #nav-bar toolbarbutton.toolbarbutton-1:not([disabled="true"]):hover > .toolbarbutton-badge-stack {
   background-color: var(--lc-btn-hover) !important;
 }
 
-#nav-bar toolbarbutton.toolbarbutton-1:not([disabled="true"]):active > .toolbarbutton-icon,
-#nav-bar toolbarbutton.toolbarbutton-1:not([disabled="true"]):active > .toolbarbutton-badge-stack {
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #nav-bar toolbarbutton.toolbarbutton-1:not([disabled="true"]):active > .toolbarbutton-icon,
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #nav-bar toolbarbutton.toolbarbutton-1:not([disabled="true"]):active > .toolbarbutton-badge-stack {
   background-color: var(--lc-btn-active) !important;
 }
 
@@ -818,48 +859,54 @@ label span.accesskey {
 .urlbar {
   min-height: 34px !important;
   font-size: 13.5px !important;
-  color: var(--lc-custom-urlbar-text, var(--lc-urlbar-text)) !important;
 
   /* Нативные токены Firefox 151 Nova — единая ровная карточка 16px без «ушей» 9999px и без двойной рамки */
-  --urlbar-background-color: var(--lc-custom-urlbar-bg, var(--lc-urlbar-bg)) !important;
-  --urlbar-background-color-focus: var(--lc-custom-urlbar-bg, var(--lc-urlbar-focus-bg)) !important;
   --urlbar-background-overhang-open: 0px !important;
   --urlbarview-joint-background-outset-inline: var(--urlbarview-margin-inline) !important;
   --urlbarview-joint-background-outset-block: var(--urlbarview-margin-block) !important;
   --urlbar-background-outline-focused: none !important;
-  --urlbar-background-border: 1px solid transparent !important;
-  --urlbar-background-border-focused: 1.5px solid var(--lc-custom-urlbar-border, var(--lc-accent)) !important;
-  --urlbar-background-border-open: 1px solid var(--lc-custom-urlbar-border, var(--lc-border)) !important;
   --urlbar-background-border-radius: 16px !important;
   --urlbar-background-border-top-radius-open: 16px !important;
   --urlbarview-border-radius: 16px !important;
   --urlbarview-row-border-radius: 10px !important;
-  --urlbar-background-box-shadow-open: var(--lc-menu-shadow) !important;
 
   /* Убираем вторую внутреннюю обводку .urlbar-input-container при открытом поиске Nova */
   --urlbar-input-container-outline-open: none !important;
   --urlbar-input-container-outline-open-focused: none !important;
   --urlbar-input-container-outline-offset-open: 0px !important;
+}
 
-  /* Единая чистая подсветка строки результатов (без вложенного второго прямоугольника) */
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #urlbar,
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) .urlbar {
+  color: var(--lc-custom-urlbar-text, var(--lc-urlbar-text)) !important;
+  --urlbar-background-color: var(--lc-custom-urlbar-bg, var(--lc-urlbar-bg)) !important;
+  --urlbar-background-color-focus: var(--lc-custom-urlbar-bg, var(--lc-urlbar-focus-bg)) !important;
+  --urlbar-background-border: 1px solid transparent !important;
+  --urlbar-background-border-focused: 1.5px solid var(--lc-custom-urlbar-border, var(--lc-accent)) !important;
+  --urlbar-background-border-open: 1px solid var(--lc-custom-urlbar-border, var(--lc-border)) !important;
+  --urlbar-background-box-shadow-open: none !important;
   --urlbarview-background-color-hover: var(--lc-btn-hover) !important;
   --urlbarview-background-color-selected: color-mix(in srgb, var(--lc-custom-urlbar-border, var(--lc-accent)) 22%, transparent) !important;
   --urlbarview-text-color-selected: var(--lc-custom-urlbar-text, var(--lc-urlbar-text)) !important;
 }
 
-#urlbar-input,
-#urlbar-scheme,
-.urlbar-input-box {
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #urlbar-input,
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #urlbar-scheme,
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) .urlbar-input-box {
   color: var(--lc-custom-urlbar-text, var(--lc-urlbar-text)) !important;
 }
 
 /* Закрытый омнибокс — ровная пилюля Chrome (9999px) без красных полос */
 #urlbar:not([open]):not([popover-open]) > .urlbar-background,
 #urlbar:not([open]):not([popover-open]) > #urlbar-background {
-  background-color: var(--lc-custom-urlbar-bg, var(--lc-urlbar-bg)) !important;
-  background-image: none !important;
   border-radius: 9999px !important;
   outline: none !important;
+}
+
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #urlbar:not([open]):not([popover-open]) > .urlbar-background,
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #urlbar:not([open]):not([popover-open]) > #urlbar-background {
+  background-color: var(--lc-custom-urlbar-bg, var(--lc-urlbar-bg)) !important;
+  background-image: none !important;
 }
 
 :root[remotecontrol] #urlbar > .urlbar-background {
@@ -867,7 +914,7 @@ label span.accesskey {
   outline: none !important;
 }
 
-#urlbar:not([open]):not([popover-open]):hover:not([focused]) > .urlbar-background {
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #urlbar:not([open]):not([popover-open]):hover:not([focused]) > .urlbar-background {
   background-color: var(--lc-custom-urlbar-hover, var(--lc-urlbar-hover-bg)) !important;
   background-image: none !important;
 }
@@ -875,8 +922,6 @@ label span.accesskey {
 /* Открытый выпадающий список результатов — единая карточка 16px сверху и 16px снизу без зазоров */
 #urlbar:is([open], [popover-open]) > .urlbar-background,
 #urlbar:is([open], [popover-open]) > #urlbar-background {
-  background-color: var(--lc-custom-urlbar-bg, var(--lc-urlbar-focus-bg)) !important;
-  background-image: none !important;
   outline: none !important;
   border-start-start-radius: 16px !important;
   border-start-end-radius: 16px !important;
@@ -884,12 +929,21 @@ label span.accesskey {
   border-end-end-radius: 0 !important;
 }
 
-#urlbar > .urlbarView > .urlbarView-background {
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #urlbar:is([open], [popover-open]) > .urlbar-background,
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #urlbar:is([open], [popover-open]) > #urlbar-background {
   background-color: var(--lc-custom-urlbar-bg, var(--lc-urlbar-focus-bg)) !important;
+  background-image: none !important;
+}
+
+#urlbar > .urlbarView > .urlbarView-background {
   border-start-start-radius: 0 !important;
   border-start-end-radius: 0 !important;
   border-end-start-radius: 16px !important;
   border-end-end-radius: 16px !important;
+}
+
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #urlbar > .urlbarView > .urlbarView-background {
+  background-color: var(--lc-custom-urlbar-bg, var(--lc-urlbar-focus-bg)) !important;
 }
 
 #urlbar-input-container {
@@ -920,35 +974,87 @@ label span.accesskey {
  * 6. Панель закладок (#PersonalToolbar) — в стиле Chrome
  * ============================================================================ */
 #PersonalToolbar {
-  background-color: var(--lc-toolbar-bg) !important;
   padding: 0 8px 4px 8px !important;
   min-height: 28px !important;
+}
+
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #PersonalToolbar {
+  background-color: var(--lc-toolbar-bg) !important;
+}
+
+#PersonalToolbar toolbarbutton {
+  transition: none !important;
 }
 
 #PersonalToolbar toolbarbutton.bookmark-item {
   border-radius: 9999px !important;
   padding: 3px 8px !important;
   font-size: 12px !important;
-  transition: background-color 120ms ease !important;
+  transition: none !important;
 }
 
-#PersonalToolbar toolbarbutton.bookmark-item:hover {
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) #PersonalToolbar toolbarbutton.bookmark-item:hover {
   background-color: var(--lc-btn-hover) !important;
 }
 
 /* ============================================================================
- * 7. Меню, всплывающие панели и поиск (Ctrl+F)
+ * 7. Меню, всплывающие панели, тёмный курсор автопрокрутки и поиск (Ctrl+F)
  * ============================================================================ */
 menupopup,
 panel:not(#autoscroller) {
   --panel-border-radius: 12px !important;
+  --panel-box-shadow: none !important;
 }
 
 #autoscroller {
+  --panel-background-color: #202124 !important;
+  --panel-border-color: rgba(255, 255, 255, 0.24) !important;
+  --panel-box-shadow: none !important;
+  --panel-box-shadow-margin: 0px !important;
   --panel-border-radius: 50% !important;
   --panel-padding: 0px !important;
+  --autoscroll-background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M8.5 7.5L12 4l3.5 3.5M8.5 16.5L12 20l3.5-3.5M7.5 8.5L4 12l3.5 3.5M16.5 8.5L20 12l-3.5 3.5' fill='none' stroke='%23e8eaed' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='12' cy='12' r='2.2' fill='%23e8eaed'/%3E%3C/svg%3E") !important;
+  width: 38px !important;
+  height: 38px !important;
+  min-width: 38px !important;
+  min-height: 38px !important;
   border-radius: 50% !important;
   pointer-events: none !important;
+}
+
+#autoscroller[scrolldir="NSEW"] {
+  --autoscroll-background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M8.5 7.5L12 4l3.5 3.5M8.5 16.5L12 20l3.5-3.5M7.5 8.5L4 12l3.5 3.5M16.5 8.5L20 12l-3.5 3.5' fill='none' stroke='%23e8eaed' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='12' cy='12' r='2.2' fill='%23e8eaed'/%3E%3C/svg%3E") !important;
+}
+
+#autoscroller[scrolldir="NS"] {
+  --autoscroll-background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M8.5 7.5L12 4l3.5 3.5M8.5 16.5L12 20l3.5-3.5' fill='none' stroke='%23e8eaed' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='12' cy='12' r='2.2' fill='%23e8eaed'/%3E%3C/svg%3E") !important;
+}
+
+#autoscroller[scrolldir="EW"] {
+  --autoscroll-background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M7.5 8.5L4 12l3.5 3.5M16.5 8.5L20 12l-3.5 3.5' fill='none' stroke='%23e8eaed' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='12' cy='12' r='2.2' fill='%23e8eaed'/%3E%3C/svg%3E") !important;
+}
+
+#autoscroller::part(content) {
+  background-color: var(--panel-background-color) !important;
+  background-image: var(--autoscroll-background-image) !important;
+  background-repeat: no-repeat !important;
+  background-position: center !important;
+  background-size: 24px 24px !important;
+  background-clip: padding-box !important;
+  border: 1px solid var(--panel-border-color) !important;
+  border-radius: var(--panel-border-radius) !important;
+  box-shadow: var(--panel-box-shadow) !important;
+  padding: var(--panel-padding) !important;
+  margin: var(--panel-box-shadow-margin) !important;
+  width: 38px !important;
+  height: 38px !important;
+  box-sizing: border-box !important;
+  pointer-events: none !important;
+}
+
+#autoscroller,
+#autoscroller * {
+  cursor: none !important;
 }
 
 .panel-arrowcontent,
@@ -957,9 +1063,12 @@ panelview {
 }
 
 findbar {
+  border-radius: 10px !important;
+  margin: 8px !important;
+}
+
+:root:not([data-lc-external-theme="true"]):not([lwtheme]) findbar {
   background-color: var(--lc-toolbar-bg) !important;
   border: 1px solid var(--lc-border) !important;
-  border-radius: 10px !important;
-  box-shadow: var(--lc-menu-shadow) !important;
-  margin: 8px !important;
+  box-shadow: none !important;
 }

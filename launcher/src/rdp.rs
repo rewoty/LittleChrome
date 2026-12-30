@@ -96,7 +96,7 @@ where
 
     let deadline = Instant::now() + timeout;
     let stream = loop {
-        match TcpStream::connect_timeout(&addr, Duration::from_millis(15)) {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(10)) {
             Ok(s) => break s,
             Err(err) => {
                 if Instant::now() >= deadline {
@@ -105,7 +105,7 @@ where
                         timeout.as_secs()
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(2));
             }
         }
     };

@@ -175,8 +175,67 @@ class UrlHelperTest {
 
         assertEquals("lens.google.com", UrlHelper.extractHost("https://lens.google.com/search?p=abc"))
         assertEquals("example.org", UrlHelper.extractHost("https://www.example.org/test"))
+        assertEquals("https://example.org:8443", UrlHelper.extractOrigin("https://example.org:8443/path"))
         assertEquals("Новая вкладка", UrlHelper.displayTitleFor(UrlHelper.HOME_URL, "Ignored"))
         assertEquals("Example", UrlHelper.displayTitleFor("https://example.org", "  Example  "))
         assertEquals("example.org", UrlHelper.displayTitleFor("https://www.example.org", null))
+    }
+
+    @Test
+    fun httpsOnlyUpgradesPublicHttpAndSkipsLocalPrivateOnionAndExceptions() {
+        assertEquals(
+            "https://example.com/login?a=1",
+            UrlHelper.upgradeHttpToHttps("http://example.com/login?a=1"),
+        )
+        assertEquals(
+            "https://already.secure/path",
+            UrlHelper.upgradeHttpToHttps("https://already.secure/path"),
+        )
+        // Local, private RFC-1918, .local, and .onion hosts stay http://
+        assertEquals("http://localhost:8080/api", UrlHelper.upgradeHttpToHttps("http://localhost:8080/api"))
+        assertEquals("http://127.0.0.1:8765/", UrlHelper.upgradeHttpToHttps("http://127.0.0.1:8765/"))
+        assertEquals("http://192.168.1.1/admin", UrlHelper.upgradeHttpToHttps("http://192.168.1.1/admin"))
+        assertEquals("http://10.0.0.5:3000/", UrlHelper.upgradeHttpToHttps("http://10.0.0.5:3000/"))
+        assertEquals("http://172.16.4.2/", UrlHelper.upgradeHttpToHttps("http://172.16.4.2/"))
+        assertEquals("http://nas.local/files", UrlHelper.upgradeHttpToHttps("http://nas.local/files"))
+        assertEquals(
+            "http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/",
+            UrlHelper.upgradeHttpToHttps("http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/"),
+        )
+        // Session downgraded exception hosts stay http://
+        assertEquals(
+            "http://legacy.example.com/page",
+            UrlHelper.upgradeHttpToHttps("http://legacy.example.com/page", setOf("legacy.example.com")),
+        )
+    }
+
+    @Test
+    fun schemeLessOnionNormalizesToHttpInsteadOfHttps() {
+        assertEquals(
+            "http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion",
+            UrlHelper.normalizeInputToUrl(
+                rawInput = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion",
+                searchEngine = BrowserSettingsState.SEARCH_TOR,
+                isPrivate = false,
+            ),
+        )
+        assertEquals(
+            "http://example.onion:8080/path?q=1",
+            UrlHelper.normalizeInputToUrl(
+                rawInput = "example.onion:8080/path?q=1",
+                searchEngine = BrowserSettingsState.SEARCH_GOOGLE,
+                isPrivate = false,
+            ),
+        )
+    }
+
+    @Test
+    fun detectsPdfUrlsAndTitlesAccurately() {
+        assertTrue(UrlHelper.isPdfUrl("https://example.org/docs/paper.pdf"))
+        assertTrue(UrlHelper.isPdfUrl("https://example.org/download.pdf?token=123"))
+        assertTrue(UrlHelper.isPdfUrl("content://com.android.providers.downloads/document/report.pdf"))
+        assertTrue(UrlHelper.isPdfUrl("https://example.org/view?id=99", "annual_report.pdf"))
+        assertFalse(UrlHelper.isPdfUrl("https://example.org/index.html", "Home"))
+        assertFalse(UrlHelper.isPdfUrl(UrlHelper.HOME_URL, "Новая вкладка"))
     }
 }

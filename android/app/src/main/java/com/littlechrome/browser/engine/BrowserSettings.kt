@@ -24,6 +24,8 @@ data class DnsPreset(
 data class BrowserSettingsState(
     val themeMode: String = THEME_DARK,
     val urlBarColorHex: String = DEFAULT_URL_BAR_HEX,
+    val appIconId: String = AppIconManager.ICON_DEFAULT,
+    val customIconUpdatedAt: Long = 0L,
     val autoCleanEnabled: Boolean = true,
     val autoCleanIntervalSeconds: Int = 600,
     val autoCleanOnTabClose: Boolean = true,
@@ -111,8 +113,11 @@ data class BrowserSettingsState(
         }
 
         fun resolveDns(providerId: String, customUri: String = ""): DnsPreset {
-            if (providerId.equals(DNS_CUSTOM, ignoreCase = true) && customUri.trim().startsWith("https://")) {
-                return DnsPreset(DNS_CUSTOM, "Свой DoH", customUri.trim(), 3, customUri.trim(), "")
+            val trimmed = customUri.trim()
+            if (providerId.equals(DNS_CUSTOM, ignoreCase = true) &&
+                DohHttpBridge.parseDohEndpoint(trimmed) != null
+            ) {
+                return DnsPreset(DNS_CUSTOM, "Свой DoH", trimmed, 3, trimmed, "")
             }
             return DNS_PRESETS.firstOrNull { it.id.equals(providerId, ignoreCase = true) }
                 ?: DNS_PRESETS.last()
@@ -172,6 +177,10 @@ class BrowserSettings(context: Context) {
             ?: BrowserSettingsState.THEME_DARK,
         urlBarColorHex = prefs.getString(KEY_URL_BAR_COLOR, BrowserSettingsState.DEFAULT_URL_BAR_HEX)
             ?: BrowserSettingsState.DEFAULT_URL_BAR_HEX,
+        appIconId = AppIconManager.sanitizeIconId(
+            prefs.getString(KEY_APP_ICON_ID, AppIconManager.ICON_DEFAULT)
+        ),
+        customIconUpdatedAt = prefs.getLong(KEY_CUSTOM_ICON_UPDATED_AT, 0L),
         autoCleanEnabled = prefs.getBoolean(KEY_AUTO_CLEAN_ENABLED, true),
         autoCleanIntervalSeconds = (
             if (prefs.contains(KEY_AUTO_CLEAN_INTERVAL_SEC)) {
@@ -218,6 +227,7 @@ class BrowserSettings(context: Context) {
     fun update(transform: (BrowserSettingsState) -> BrowserSettingsState) {
         val next = transform(_state.value).let {
             it.copy(
+                appIconId = AppIconManager.sanitizeIconId(it.appIconId),
                 autoCleanIntervalSeconds = it.autoCleanIntervalSeconds.coerceIn(5, 86400),
                 tabSleepIdleSeconds = it.tabSleepIdleSeconds.coerceIn(5, 86400),
                 searchEngine = BrowserSettingsState.sanitizeNormalSearch(it.searchEngine),
@@ -228,6 +238,8 @@ class BrowserSettings(context: Context) {
         prefs.edit()
             .putString(KEY_THEME_MODE, next.themeMode)
             .putString(KEY_URL_BAR_COLOR, next.urlBarColorHex)
+            .putString(KEY_APP_ICON_ID, next.appIconId)
+            .putLong(KEY_CUSTOM_ICON_UPDATED_AT, next.customIconUpdatedAt)
             .putBoolean(KEY_AUTO_CLEAN_ENABLED, next.autoCleanEnabled)
             .putInt(KEY_AUTO_CLEAN_INTERVAL_SEC, next.autoCleanIntervalSeconds)
             .putBoolean(KEY_AUTO_CLEAN_TAB_CLOSE, next.autoCleanOnTabClose)
@@ -260,6 +272,8 @@ class BrowserSettings(context: Context) {
         private const val PREFS_NAME = "littlechrome_prefs"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_URL_BAR_COLOR = "url_bar_color"
+        private const val KEY_APP_ICON_ID = "app_icon_id"
+        private const val KEY_CUSTOM_ICON_UPDATED_AT = "custom_icon_updated_at"
         private const val KEY_AUTO_CLEAN_ENABLED = "auto_clean_enabled"
         private const val KEY_AUTO_CLEAN_INTERVAL = "auto_clean_interval_min"
         private const val KEY_AUTO_CLEAN_INTERVAL_SEC = "auto_clean_interval_sec"

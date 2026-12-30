@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "LittleChrome — Google и Менеджер паролей",
-  "version": "1.1.9",
+  "version": "2.0.0",
   "description": "Авторизация Google и встроенный E2E-менеджер паролей LittleChrome с автозаполнением как в Google Chrome.",
   "browser_specific_settings": {
     "gecko": {
@@ -45,12 +45,6 @@
       "js": ["content.js"],
       "run_at": "document_idle",
       "all_frames": true
-    },
-    {
-      "matches": ["http://*/*", "https://*/*"],
-      "js": ["lib/translator.js"],
-      "run_at": "document_idle",
-      "all_frames": false
     }
   ]
 }

@@ -15,18 +15,28 @@
 //! - `android_governor`: stateful cross-platform Android memory governor (rolling PSS/PrivateDirty
 //!   trend, spike detection, thrash backoff, action bitmask).
 //! - `linux_mem`: zero-allocation `/proc` memory sampler & Android bionic/Scudo heap reclaimer.
+//! - `tor_bridge`: pure-Rust local HTTP (`CONNECT` + plain `HTTP`) -> Tor SOCKS5 bridge,
+//!   custom bridge line validator, bootstrap % parser, and bridge-only transport planner.
+//! - `vault_domain`: pure-Rust URL host/2-part TLD domain matching & credential scoring.
+//! - `tab_store`: pure-Rust `TabStateStore` schema v1 JSON serialization & validation.
+//! - `updater_core`: shared pure-Rust SemVer comparison and GitHub release asset parser.
 //!
 //! Platform-specific kernel engines:
 //! - Windows (`#[cfg(windows)]`): `metrics`, `classifier`, `governor`.
 
 pub mod android_governor;
 pub mod bootstrap_core;
+pub mod display;
 pub mod filter;
 pub mod linux_mem;
+pub mod tab_store;
+pub mod tor_bridge;
 pub mod translator;
+pub mod updater_core;
 pub mod url_core;
 pub mod vault_crypto;
 pub mod vault_csv;
+pub mod vault_domain;
 
 #[cfg(windows)]
 pub mod classifier;
@@ -37,6 +47,10 @@ pub mod metrics;
 
 pub use android_governor::{
     AndroidMemoryGovernor, ACTION_DEEP_CLEAN, ACTION_NONE, ACTION_RECLAIM_NATIVE_HEAP,
+};
+pub use display::{
+    compute_target_fps, detect_active_monitor_hz, detect_display_refresh, normalize_refresh_hz,
+    DisplayRefreshInfo,
 };
 
 #[cfg(windows)]

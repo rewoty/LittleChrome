@@ -107,6 +107,55 @@ object LittleChromeNative {
     @JvmStatic
     private external fun nativeVaultExportCsv(itemsJson: String): String
 
+    @JvmStatic
+    private external fun nativeStartTorHttpBridge(socksPort: Int): Int
+
+    @JvmStatic
+    private external fun nativeStopTorHttpBridge()
+
+    @JvmStatic
+    private external fun nativeParseCustomBridgesJson(raw: String): String
+
+    @JvmStatic
+    private external fun nativeParseBootstrapPct(line: String): Int
+
+    @JvmStatic
+    private external fun nativeBuildTransportPlanJson(
+        saved: String,
+        hasLyrebird: Boolean,
+        hasCustom: Boolean,
+    ): String
+
+    @JvmStatic
+    private external fun nativeVaultMatchItemsJson(itemsJson: String, pageUrl: String): String
+
+    @JvmStatic
+    private external fun nativeTabStoreSerializeJson(snapshotJson: String): String
+
+    @JvmStatic
+    private external fun nativeTabStoreParseJson(rawJson: String): String
+
+    @JvmStatic
+    private external fun nativeCompareSemver(latest: String, current: String): Int
+
+    @JvmStatic
+    private external fun nativeFindAndroidApkJson(releaseJson: String): String
+
+    @JvmStatic
+    private external fun nativeUpgradeHttpToHttps(url: String, exceptionsJson: String): String
+
+    @JvmStatic
+    private external fun nativeIsPdfUrl(url: String, title: String): Boolean
+
+    @JvmStatic
+    private external fun nativeExtractHost(url: String): String
+
+    @JvmStatic
+    private external fun nativeExtractOrigin(url: String): String
+
+    @JvmStatic
+    private external fun nativeListIconPresetsJson(): String
+
     fun engineVersion(): String =
         if (isLoaded) runCatching { nativeEngineVersion() }.getOrDefault("rust-core-loaded")
         else "kotlin-fallback"
@@ -294,6 +343,138 @@ object LittleChromeNative {
     fun vaultExportCsv(itemsJson: String): String? =
         if (isLoaded) {
             runCatching { nativeVaultExportCsv(itemsJson) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun startTorHttpBridge(socksPort: Int): Int? =
+        if (isLoaded) {
+            runCatching { nativeStartTorHttpBridge(socksPort) }
+                .getOrNull()
+                ?.takeIf { it > 0 }
+        } else {
+            null
+        }
+
+    fun stopTorHttpBridge(): Boolean =
+        if (isLoaded) {
+            runCatching {
+                nativeStopTorHttpBridge()
+                true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+
+    fun parseCustomBridgesJson(raw: String): String? =
+        if (isLoaded) {
+            runCatching { nativeParseCustomBridgesJson(raw) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun parseBootstrapPct(line: String): Int? =
+        if (isLoaded) {
+            runCatching { nativeParseBootstrapPct(line) }
+                .getOrNull()
+                ?.takeIf { it in 0..100 }
+        } else {
+            null
+        }
+
+    fun buildTransportPlanJson(
+        saved: String,
+        hasLyrebird: Boolean,
+        hasCustom: Boolean,
+    ): String? =
+        if (isLoaded) {
+            runCatching { nativeBuildTransportPlanJson(saved, hasLyrebird, hasCustom) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun vaultMatchItemsJson(itemsJson: String, pageUrl: String): String? =
+        if (isLoaded) {
+            runCatching { nativeVaultMatchItemsJson(itemsJson, pageUrl) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun tabStoreSerializeJson(snapshotJson: String): String? =
+        if (isLoaded) {
+            runCatching { nativeTabStoreSerializeJson(snapshotJson) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun tabStoreParseJson(rawJson: String): String? =
+        if (isLoaded) {
+            runCatching { nativeTabStoreParseJson(rawJson) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun compareSemver(latest: String, current: String): Int? =
+        if (isLoaded) {
+            runCatching { nativeCompareSemver(latest, current) }.getOrNull()
+        } else {
+            null
+        }
+
+    fun findAndroidApkJson(releaseJson: String): String? =
+        if (isLoaded) {
+            runCatching { nativeFindAndroidApkJson(releaseJson) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun upgradeHttpToHttps(url: String, exceptionsJson: String): String? =
+        if (isLoaded) {
+            runCatching { nativeUpgradeHttpToHttps(url, exceptionsJson) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+    fun isPdfUrl(url: String, title: String): Boolean? =
+        if (isLoaded) {
+            runCatching { nativeIsPdfUrl(url, title) }.getOrNull()
+        } else {
+            null
+        }
+
+    fun extractHost(url: String): String? =
+        if (isLoaded) {
+            runCatching { nativeExtractHost(url) }.getOrNull()
+        } else {
+            null
+        }
+
+    fun extractOrigin(url: String): String? =
+        if (isLoaded) {
+            runCatching { nativeExtractOrigin(url) }.getOrNull()
+        } else {
+            null
+        }
+
+    fun listIconPresetsJson(): String? =
+        if (isLoaded) {
+            runCatching { nativeListIconPresetsJson() }
                 .getOrNull()
                 ?.takeIf { it.isNotEmpty() }
         } else {

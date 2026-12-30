@@ -106,9 +106,8 @@ class TabStateStore(
             ?: ""
 
         val entries = nonPrivateTabs.map { tab ->
-            val rawState = tab.pendingSerializedState
-                ?: runCatching { tab.savedState?.toString() }.getOrNull()
-            val safeState = rawState?.takeIf { it.isNotBlank() && it.length <= MAX_SESSION_STATE_LENGTH }
+            val safeState = tab.savedStateBlob
+                ?.takeIf { it.isNotBlank() && it.length <= MAX_SESSION_STATE_LENGTH }
             PersistedTabEntry(
                 id = tab.id,
                 title = tab.title,
@@ -177,16 +176,18 @@ class TabStateStore(
             }
             tabsArray.put(obj)
         }
-        return JSONObject().apply {
+        val jsonObj = JSONObject().apply {
             put("version", SCHEMA_VERSION)
             put("activeTabId", snapshot.activeTabId)
             put("tabs", tabsArray)
         }.toString()
+        return LittleChromeNative.tabStoreSerializeJson(jsonObj) ?: jsonObj
     }
 
     internal fun parseSnapshotJson(rawText: String): PersistedTabSnapshot? {
+        val normalizedText = LittleChromeNative.tabStoreParseJson(rawText) ?: rawText
         return runCatching {
-            val root = JSONObject(rawText)
+            val root = JSONObject(normalizedText)
             if (root.optInt("version", -1) != SCHEMA_VERSION) {
                 return@runCatching null
             }

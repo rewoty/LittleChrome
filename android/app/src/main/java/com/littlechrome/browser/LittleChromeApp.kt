@@ -6,9 +6,14 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.webkit.CookieManager
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewDatabase
+import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewFeature
 import com.littlechrome.browser.engine.AppUpdater
 import com.littlechrome.browser.engine.BrowserSettings
-import com.littlechrome.browser.engine.BrowserSettingsState
 import com.littlechrome.browser.engine.LensUploader
 import com.littlechrome.browser.engine.LittleChromeNative
 import com.littlechrome.browser.engine.MemoryMonitor
@@ -16,18 +21,13 @@ import com.littlechrome.browser.engine.TabManager
 import com.littlechrome.browser.engine.TabStateStore
 import com.littlechrome.browser.engine.TorEngine
 import com.littlechrome.browser.engine.TorPhase
-import com.littlechrome.browser.engine.UrlHelper
+import com.littlechrome.browser.engine.WebViewTranslator
 import com.littlechrome.browser.vault.VaultManager
-import org.json.JSONObject
-import org.mozilla.geckoview.ContentBlocking
-import org.mozilla.geckoview.GeckoRuntime
-import org.mozilla.geckoview.GeckoRuntimeSettings
-import org.mozilla.geckoview.StorageController
-import org.mozilla.geckoview.WebExtension
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class LittleChromeApp : Application() {
 
@@ -37,102 +37,94 @@ class LittleChromeApp : Application() {
     lateinit var memoryMonitor: MemoryMonitor
         private set
 
-    lateinit var torEngine: TorEngine
-        private set
+    private val torInitialized = AtomicBoolean(false)
+    val torEngine: TorEngine by lazy {
+        torInitialized.set(true)
+        TorEngine(
+            context = this,
+            customBridgesProvider = {
+                settings.current.torUseCustomBridges to settings.current.torCustomBridges
+            },
+            onProxyStateChanged = { enabled, httpPort ->
+                val hasLive = tabManagerInitialized.get() && tabManager.hasAnyLiveWebView
+                memoryMonitor.applyProxyState(
+                    torEnabled = enabled,
+                    torHttpPort = httpPort,
+                    settings = settings.current,
+                    hasLiveWebView = hasLive,
+                )
+            },
+        )
+    }
 
-    lateinit var vaultManager: VaultManager
-        private set
+    private val vaultManagerInit = AtomicBoolean(false)
+    val vaultManager: VaultManager by lazy {
+        vaultManagerInit.set(true)
+        VaultManager(this)
+    }
 
-    lateinit var appUpdater: AppUpdater
-        private set
+    val appUpdater: AppUpdater by lazy {
+        AppUpdater(this)
+    }
 
-    lateinit var tabManager: TabManager
-        private set
+    val translator: WebViewTranslator by lazy {
+        WebViewTranslator(settings)
+    }
 
-    lateinit var tabStateStore: TabStateStore
-        private set
+    val tabStateStore: TabStateStore by lazy {
+        TabStateStore(this)
+    }
 
-    private val runtimeLock = Any()
-
-    @Volatile
-    private var _geckoRuntime: GeckoRuntime? = null
-
-    val isGeckoInitialized: Boolean
-        get() = _geckoRuntime != null
-
-    val geckoRuntimeOrNull: GeckoRuntime?
-        get() = _geckoRuntime
-
-    private var mainProcess: Boolean = false
-
-    @Volatile
-    private var translatePort: WebExtension.Port? = null
-
-    @Volatile
-    private var translatorInstallRequested: Boolean = false
-
-    @Volatile
-    private var lazyTranslatorScheduled: Boolean = false
-
-    @Volatile
-    private var pendingTranslateLang: String? = null
+    private val tabManagerInitialized = AtomicBoolean(false)
+    val tabManager: TabManager by lazy {
+        tabManagerInitialized.set(true)
+        TabManager(
+            context = this,
+            settings = settings,
+            vaultManagerProvider = { vaultManager },
+            translator = translator,
+            tabStateStore = tabStateStore,
+            isAudioActive = { memoryMonitor.isAudioActive() },
+            onLiveWebViewsChanged = { hasLive ->
+                applyDnsRuntime(hasLiveOverride = hasLive)
+            },
+            prepareNetworkProxy = { isTorTab, onReady ->
+                prepareProxyForNavigation(isTorTab, onReady)
+            },
+        )
+    }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val translateExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "lc-translate-jni").apply { isDaemon = true }
+    private val bgExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "lc-app-bg").apply { isDaemon = true }
     }
 
     val crashLogFile: File
         get() = File(filesDir, "last_crash.log")
 
+    val isVaultManagerInitialized: Boolean
+        get() = vaultManagerInit.get()
+
     override fun onCreate() {
         super.onCreate()
-
-        // CRITICAL: GeckoView spawns child processes (:tab0, :gpu, :socket, :crashhelper).
-        // Never initialize GeckoRuntime outside the main UI process!
-        mainProcess = checkIsMainProcess()
-        if (!mainProcess) {
-            return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val procName = runCatching { Application.getProcessName() }.getOrDefault("")
+            if (procName.endsWith(":customtab")) {
+                runCatching { WebView.setDataDirectorySuffix("customtab") }
+            }
         }
-
         installCrashRecorder()
 
         settings = BrowserSettings(this)
         memoryMonitor = MemoryMonitor(this)
-        vaultManager = VaultManager(this)
-        appUpdater = AppUpdater(this)
 
-        // Write updated gecko YAML config on disk without instantiating GeckoRuntime yet!
-        // GeckoRuntime + Translator WebExtension are initialized lazily on the first real web tab
-        // so cold-start Home tab stays at ~35-50 MB RAM.
-        memoryMonitor.ensureGeckoConfigFile(settings.current)
-
-        torEngine = TorEngine(
-            context = this,
-            customBridgesProvider = {
-                settings.current.torUseCustomBridges to settings.current.torCustomBridges
-            },
-            onProxyStateChanged = { enabled, port ->
-                applyTorProxyRuntime(enabled, port)
-            },
-        )
-
-        tabStateStore = TabStateStore(this)
-        tabManager = TabManager(
-            runtimeProvider = ::getOrCreateGeckoRuntime,
-            isRuntimeInitialized = { isGeckoInitialized },
-            settings = settings,
-            tabStateStore = tabStateStore,
-            isAudioActive = { memoryMonitor.isAudioActive() },
-        )
-
-        // Clean up any stale Lens temp captures & compact native allocator after cold start.
-        translateExecutor.execute {
+        // Clean up any stale Lens/PDF temp captures & compact native allocator after cold start.
+        bgExecutor.execute {
             LensUploader.cleanupStaleTempFiles(cacheDir)
         }
         mainHandler.postDelayed(
             {
-                translateExecutor.execute {
+                bgExecutor.execute {
                     LittleChromeNative.reclaimNativeHeap()
                 }
             },
@@ -140,313 +132,103 @@ class LittleChromeApp : Application() {
         )
     }
 
-    fun getOrCreateGeckoRuntime(): GeckoRuntime {
-        _geckoRuntime?.let { return it }
-        synchronized(runtimeLock) {
-            _geckoRuntime?.let { return it }
-            val currentSettings = settings.current
-            val geckoConfigFile = memoryMonitor.ensureGeckoConfigFile(currentSettings)
-
-            val cbSettings = ContentBlocking.Settings.Builder()
-                // Rust filter.rs already blocks trackers in TabManager with 0 MB overhead;
-                // disabling Gecko's duplicate Shavar/SafeBrowsing URL-classifier tables saves 35-55 MB RAM!
-                .antiTracking(ContentBlocking.AntiTracking.NONE)
-                .safeBrowsing(ContentBlocking.SafeBrowsing.NONE)
-                .cookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS)
-                // RAM-only partitioned cookies in Incognito (zero disk trace, keeps VK/video players working!)
-                .cookieBehaviorPrivateMode(ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS)
-                .enhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.NONE)
-                .strictSocialTrackingProtection(false)
-                .build()
-
-            val runtimeSettings = GeckoRuntimeSettings.Builder()
-                .configFilePath(geckoConfigFile.absolutePath)
-                .javaScriptEnabled(true)
-                .contentBlocking(cbSettings)
-                .allowInsecureConnections(
-                    if (currentSettings.httpsOnlyMode) GeckoRuntimeSettings.HTTPS_ONLY
-                    else GeckoRuntimeSettings.ALLOW_ALL
-                )
-                .preferredColorScheme(resolveGeckoColorScheme(currentSettings.themeMode))
-                .loginAutofillEnabled(true)
-                .aboutConfigEnabled(false)
-                .consoleOutput(false)
-                .extensionsProcessEnabled(false)
-                .build()
-
-            val runtime = GeckoRuntime.create(this, runtimeSettings)
-            runtime.setAutocompleteStorageDelegate(vaultManager)
-
-            val curTor = torEngine.status.value
-            val useTor = curTor.phase == TorPhase.CONNECTED && curTor.port > 0
-            memoryMonitor.applyTorProxy(
-                runtime = runtime,
-                enabled = useTor,
-                port = if (useTor) curTor.port else 9150,
-            )
-            memoryMonitor.applyNetworkAndPrivacyRuntime(currentSettings, runtime)
-
-            _geckoRuntime = runtime
-            return runtime
+    fun applyThemeRuntime() {
+        if (tabManagerInitialized.get()) {
+            tabManager.applyThemeSettingsToLiveWebViews()
         }
     }
 
-    fun scheduleLazyTranslatorOnPageLoad(tabUrl: String, tabTitle: String) {
-        if (!mainProcess || translatorInstallRequested || lazyTranslatorScheduled) return
-        if (!settings.current.autoTranslateEnabled) return
-        if (UrlHelper.isHomeUrl(tabUrl)) return
-        val runtime = _geckoRuntime ?: return
-
-        val host = UrlHelper.extractHost(tabUrl).lowercase()
-        if (isAutoTranslateExcludedHost(host)) return
-
-        val targetLang = settings.current.translateTargetLang.lowercase()
-        if ((targetLang == "ru" || targetLang == "uk" || targetLang == "be") &&
-            isPredominantlyCyrillic(tabTitle)
-        ) {
-            return
-        }
-
-        lazyTranslatorScheduled = true
-        mainHandler.postDelayed(
-            {
-                if (_geckoRuntime === runtime &&
-                    settings.current.autoTranslateEnabled &&
-                    !translatorInstallRequested
-                ) {
-                    installFastTranslatorExtension(runtime)
-                }
-            },
-            4_000L,
+    fun applyDnsRuntime(hasLiveOverride: Boolean? = null): Boolean {
+        if (!::memoryMonitor.isInitialized || !::settings.isInitialized) return false
+        val tor = if (torInitialized.get()) torEngine.status.value else null
+        val torEnabled = tor != null && tor.phase == TorPhase.CONNECTED && tor.httpProxyPort > 0
+        val hasLive = hasLiveOverride ?: (tabManagerInitialized.get() && tabManager.hasAnyLiveWebView)
+        return memoryMonitor.applyDnsRuntime(
+            settings = settings.current,
+            torEnabled = torEnabled,
+            torHttpPort = tor?.httpProxyPort ?: 0,
+            hasLiveWebView = hasLive,
         )
     }
 
-    private fun isAutoTranslateExcludedHost(host: String): Boolean {
-        if (host.isEmpty()) return false
-        return AUTO_TRANSLATE_EXCLUDED_HOSTS.any { excluded ->
-            host == excluded || host.endsWith(".$excluded")
-        }
-    }
-
-    private fun isPredominantlyCyrillic(text: String): Boolean {
-        var cyr = 0
-        var letters = 0
-        for (ch in text) {
-            when {
-                ch in '\u0400'..'\u04FF' -> {
-                    cyr++
-                    letters++
-                }
-                ch.isLetter() -> letters++
-            }
-        }
-        return letters >= 12 && cyr * 2 >= letters
-    }
-
-    private fun resolveGeckoColorScheme(themeMode: String): Int = when (themeMode) {
-        BrowserSettingsState.THEME_LIGHT -> GeckoRuntimeSettings.COLOR_SCHEME_LIGHT
-        BrowserSettingsState.THEME_SYSTEM -> GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM
-        else -> GeckoRuntimeSettings.COLOR_SCHEME_DARK
-    }
-
-    fun applyThemeRuntime(themeMode: String) {
-        val runtime = _geckoRuntime ?: return
-        if (!mainProcess) return
-        runCatching {
-            runtime.settings.setPreferredColorScheme(resolveGeckoColorScheme(themeMode))
-        }
-    }
-
-    fun applyNetworkAndPrivacyRuntime(state: BrowserSettingsState) {
-        if (!mainProcess || !::memoryMonitor.isInitialized) return
-        memoryMonitor.applyNetworkAndPrivacyRuntime(state, _geckoRuntime)
-    }
-
-    fun applyTorProxyRuntime(enabled: Boolean, port: Int = 9150) {
-        val runtime = _geckoRuntime ?: return
-        if (!mainProcess || !::memoryMonitor.isInitialized) return
-        memoryMonitor.applyTorProxy(
-            runtime = runtime,
-            enabled = enabled,
-            port = if (port > 0) port else 9150,
-        )
-    }
-
-    fun pushTranslatorConfig(autoTranslate: Boolean, targetLang: String) {
-        val port = translatePort
-        if (port == null) {
-            if (autoTranslate) {
-                _geckoRuntime?.let { installFastTranslatorExtension(it) }
-            }
+    private fun prepareProxyForNavigation(isTorTab: Boolean, onReady: () -> Unit) {
+        val tor = if (torInitialized.get()) torEngine.status.value else null
+        val torEnabled = tor != null && tor.phase == TorPhase.CONNECTED && tor.httpProxyPort > 0
+        if (torEnabled || isTorTab) {
+            onReady()
             return
         }
-        runCatching {
-            port.postMessage(
-                JSONObject().apply {
-                    put("type", "config")
-                    put("autoTranslate", autoTranslate)
-                    put("targetLang", targetLang)
-                }
-            )
+        val handled = memoryMonitor.applyProxyState(
+            torEnabled = false,
+            torHttpPort = 0,
+            settings = settings.current,
+            hasLiveWebView = true,
+            onComplete = onReady,
+        )
+        if (!handled) {
+            onReady()
         }
     }
 
     fun triggerTranslatePage(targetLang: String = settings.current.translateTargetLang) {
-        val port = translatePort
-        if (port == null) {
-            pendingTranslateLang = targetLang
-            _geckoRuntime?.let { installFastTranslatorExtension(it) }
-            return
-        }
-        runCatching {
-            port.postMessage(
-                JSONObject().apply {
-                    put("type", "translate_now")
-                    put("targetLang", targetLang)
-                }
-            )
-        }
+        val activeWv = tabManager.state.value.activeWebView ?: return
+        translator.triggerTranslate(activeWv, targetLang, force = true)
     }
 
     fun restoreOriginalPage() {
-        val port = translatePort ?: return
-        runCatching {
-            port.postMessage(JSONObject().apply { put("type", "restore_original") })
-        }
+        val activeWv = tabManager.state.value.activeWebView ?: return
+        translator.restoreOriginal(activeWv)
     }
 
     /**
-     * Deletes ALL browser data: cookies, caches, DOM storage, history, permissions,
-     * auth sessions, all open tabs (reset to clean Home), and optionally local Vault.
+     * Deletes ALL browser data: stops Tor, closes all WebViews & tabs (destroying private WebViews
+     * BEFORE deleting the incognito WebView profile), clears cookies, DOM storage, form data,
+     * caches, and optionally wipes local Vault.
+     *
+     * Never touches WebKit singletons if WebView has not yet been loaded in this process.
      */
     fun clearAllBrowserData(wipeLocalVault: Boolean) {
-        if (!mainProcess) return
         runCatching {
-            if (::torEngine.isInitialized) {
+            if (torInitialized.get()) {
                 torEngine.stop()
             }
         }
         runCatching {
-            if (::tabManager.isInitialized) {
+            if (tabManagerInitialized.get()) {
                 tabManager.clearAllTabs()
             }
         }
-        runCatching {
-            _geckoRuntime?.storageController?.clearData(StorageController.ClearFlags.ALL)
+        if (MemoryMonitor.hasLoadedWebView) {
+            runCatching {
+                val cm = CookieManager.getInstance()
+                cm.removeAllCookies(null)
+                cm.flush()
+            }
+            runCatching {
+                WebStorage.getInstance().deleteAllData()
+            }
+            runCatching {
+                WebViewDatabase.getInstance(this).clearFormData()
+            }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                runCatching {
+                    ProfileStore.getInstance().deleteProfile(TabManager.INCOGNITO_PROFILE_NAME)
+                }
+            }
         }
-        if (wipeLocalVault && ::vaultManager.isInitialized) {
+        bgExecutor.execute {
+            runCatching { LittleChromeNative.translateClearCache() }
+            runCatching {
+                cacheDir.listFiles()?.forEach { child ->
+                    if (child.name != "updates") {
+                        child.deleteRecursively()
+                    }
+                }
+            }
+        }
+        if (wipeLocalVault) {
             vaultManager.wipeLocalVault()
         }
-    }
-
-    private fun installFastTranslatorExtension(runtime: GeckoRuntime) {
-        if (translatorInstallRequested) return
-        translatorInstallRequested = true
-        runCatching {
-            runtime.webExtensionController
-                .ensureBuiltIn(
-                    "resource://android/assets/extensions/littlechrome_translate/",
-                    "translate@littlechrome.local",
-                )
-                .accept(
-                    { ext ->
-                        ext?.setMessageDelegate(
-                            object : WebExtension.MessageDelegate {
-                                override fun onConnect(port: WebExtension.Port) {
-                                    translatePort = port
-                                    port.setDelegate(object : WebExtension.PortDelegate {
-                                        override fun onPortMessage(message: Any, port: WebExtension.Port) {
-                                            val obj = message as? JSONObject ?: return
-                                            when (obj.optString("type", "")) {
-                                                "plan_batch" -> {
-                                                    val reqId = obj.opt("reqId")
-                                                    val textsArr = obj.optJSONArray("texts")
-                                                    val targetLang = obj.optString(
-                                                        "targetLang",
-                                                        settings.current.translateTargetLang,
-                                                    )
-                                                    val textsJson = textsArr?.toString()
-                                                    translateExecutor.execute {
-                                                        val planJson = if (textsJson != null) {
-                                                            LittleChromeNative.translatePlanBatch(
-                                                                textsJson,
-                                                                targetLang,
-                                                            )
-                                                        } else {
-                                                            null
-                                                        }
-                                                        val reply = JSONObject().apply {
-                                                            put("type", "plan_batch_result")
-                                                            put("reqId", reqId)
-                                                            put("planJson", planJson ?: JSONObject.NULL)
-                                                        }
-                                                        mainHandler.post {
-                                                            if (translatePort === port) {
-                                                                runCatching { port.postMessage(reply) }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                "commit_batch" -> {
-                                                    val targetLang = obj.optString(
-                                                        "targetLang",
-                                                        settings.current.translateTargetLang,
-                                                    )
-                                                    val pairsArr = obj.optJSONArray("pairs")
-                                                    if (pairsArr != null && pairsArr.length() > 0) {
-                                                        val pairsJson = pairsArr.toString()
-                                                        translateExecutor.execute {
-                                                            LittleChromeNative.translateCommitBatch(
-                                                                targetLang,
-                                                                pairsJson,
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        override fun onDisconnect(disconnectedPort: WebExtension.Port) {
-                                            if (translatePort === disconnectedPort) {
-                                                translatePort = null
-                                            }
-                                        }
-                                    })
-                                    pushTranslatorConfig(
-                                        settings.current.autoTranslateEnabled,
-                                        settings.current.translateTargetLang,
-                                    )
-                                    val queuedLang = pendingTranslateLang
-                                    if (queuedLang != null) {
-                                        pendingTranslateLang = null
-                                        triggerTranslatePage(queuedLang)
-                                    }
-                                }
-                            },
-                            "littlechrome_translate",
-                        )
-                    },
-                    { err ->
-                        translatorInstallRequested = false
-                        Log.w("LittleChrome", "Translator extension load skipped: $err")
-                    },
-                )
-        }
-    }
-
-    private fun checkIsMainProcess(): Boolean {
-        val current = currentProcessName()
-        if (current.isNullOrBlank()) return true
-        return current == packageName
-    }
-
-    private fun currentProcessName(): String? {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            return getProcessName()
-        }
-        return runCatching {
-            File("/proc/self/cmdline").readText().trim('\u0000', ' ', '\n', '\r')
-        }.getOrNull()
     }
 
     private fun installCrashRecorder() {
@@ -475,55 +257,35 @@ class LittleChromeApp : Application() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (!mainProcess) {
-            // Also purge Scudo/bionic native pages inside GeckoView child processes (:tab0)
-            // where the majority of browser RAM resides!
-            if (level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
-            ) {
-                runCatching { LittleChromeNative.reclaimNativeHeap() }
-            }
-            return
-        }
         if (level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-            if (::tabManager.isInitialized) {
+            if (tabManagerInitialized.get()) {
                 tabManager.onAppBackgrounded()
             }
             LittleChromeNative.governorNotifyLifecycle(LittleChromeNative.LIFECYCLE_BACKGROUND)
-            translateExecutor.execute {
+            bgExecutor.execute {
                 LittleChromeNative.reclaimNativeHeap()
             }
             return
         }
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && ::tabManager.isInitialized) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && tabManagerInitialized.get()) {
             tabManager.hibernateInactiveTabs()
         }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
             level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
         ) {
-            translateExecutor.execute {
+            bgExecutor.execute {
                 LittleChromeNative.reclaimNativeHeap()
             }
         }
     }
 
     override fun onTerminate() {
-        if (mainProcess && ::torEngine.isInitialized) {
+        if (torInitialized.get()) {
             torEngine.stop()
         }
+        if (::memoryMonitor.isInitialized) {
+            memoryMonitor.stopDohBridge()
+        }
         super.onTerminate()
-    }
-
-    companion object {
-        private val AUTO_TRANSLATE_EXCLUDED_HOSTS = listOf(
-            "spotify.com",
-            "music.youtube.com",
-            "soundcloud.com",
-            "music.apple.com",
-            "deezer.com",
-            "tidal.com",
-            "music.yandex.ru",
-        )
     }
 }

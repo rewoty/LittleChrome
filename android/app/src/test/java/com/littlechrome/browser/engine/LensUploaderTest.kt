@@ -363,16 +363,40 @@ class LensUploaderTest {
                     ioDispatcher = Dispatchers.IO,
                     fetcher = LensUploader.LensFetcher { _, _, _, _, onComplete ->
                         attempts.incrementAndGet()
-                        onComplete(Result.failure(IllegalStateException("Пустой ответ от GeckoWebExecutor")))
+                        onComplete(Result.failure(IllegalStateException("Пустой ответ от HTTP-клиента Google Объектива")))
                     },
                 )
             }
             assertEquals(4, attempts.get())
             assertTrue(emptyResponseResult.isFailure)
-            assertEquals("Пустой ответ от GeckoWebExecutor", emptyResponseResult.exceptionOrNull()?.message)
+            assertEquals("Пустой ответ от HTTP-клиента Google Объектива", emptyResponseResult.exceptionOrNull()?.message)
         } finally {
             fetchDispatcher.close()
         }
+    }
+
+    @Test
+    fun uploadWithFetcherRunsDirectlyOnIoDispatcherWithoutMainHandler() {
+        val result = runBlocking {
+            LensUploader.uploadWithFetcher(
+                jpegBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01, 0xFF.toByte(), 0xD9.toByte()),
+                fetchDispatcher = Dispatchers.IO,
+                ioDispatcher = Dispatchers.IO,
+                fetcher = LensUploader.LensFetcher { endpointUrl, _, _, _, onComplete ->
+                    onComplete(
+                        Result.success(
+                            LensUploader.LensFetchResponse(
+                                statusCode = 302,
+                                uri = endpointUrl,
+                                headers = mapOf("Location" to "https://lens.google.com/search?p=io_ok"),
+                                body = TrackableInputStream(),
+                            )
+                        )
+                    )
+                },
+            )
+        }
+        assertEquals("https://lens.google.com/search?p=io_ok", result.getOrNull())
     }
 
     @Test

@@ -14,7 +14,20 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
-$env:PATH = "C:\Program Files\Rust stable GNU 1.100\bin;" + $env:PATH
+$rustBin = Get-ChildItem -Path (Join-Path $env:ProgramFiles "Rust stable GNU *\bin") -Directory -ErrorAction SilentlyContinue |
+    Sort-Object { $_.Parent.Name } -Descending |
+    Select-Object -First 1 -ExpandProperty FullName
+if ($rustBin -and (Test-Path (Join-Path $rustBin "cargo.exe"))) {
+    $env:PATH = "$rustBin;" + $env:PATH
+} else {
+    $whereCargo = where.exe cargo 2>$null | Select-Object -First 1
+    if ($whereCargo) {
+        $env:PATH = (Split-Path -Parent $whereCargo) + ";" + $env:PATH
+    }
+}
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    throw "Не найден cargo. Установите Rust (например, в $env:ProgramFiles\Rust stable GNU *\bin) или добавьте его в PATH."
+}
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $env:LOCALAPPDATA "geckochrome-target" }
 $env:CARGO_TARGET_DIR = $targetDir
 
@@ -52,7 +65,8 @@ if (-not $GeckoSourceDir) {
     $candidates = @(
         (Join-Path $root "runtime"),
         "C:\Program Files\Mozilla Firefox",
-        "C:\Program Files\Firefox Developer Edition"
+        "C:\Program Files\Firefox Developer Edition",
+        (Join-Path $root "dist-windows\LittleChrome\runtime")
     )
     # Предпочитаем полную сборку с updater.exe (чтобы работали инкрементальные обновления Gecko)
     foreach ($c in $candidates) {
@@ -70,6 +84,12 @@ if (-not $GeckoSourceDir) {
         }
     }
 }
+if ($GeckoSourceDir -and -not [System.IO.Path]::IsPathRooted($GeckoSourceDir)) {
+    $GeckoSourceDir = Join-Path $root $GeckoSourceDir
+}
+if ($TorDir -and -not [System.IO.Path]::IsPathRooted($TorDir)) {
+    $TorDir = Join-Path $root $TorDir
+}
 if (-not $GeckoSourceDir -or -not (Test-Path (Join-Path $GeckoSourceDir "firefox.exe"))) {
     throw "Не найден движок Gecko (firefox.exe). Укажите -GeckoSourceDir."
 }
@@ -82,6 +102,21 @@ Write-Host "[2/5] Движок Gecko подтверждён (Authenticode: Valid
 
 $distRoot = Join-Path $root "dist-windows"
 $stage = Join-Path $distRoot "LittleChrome"
+$preservedGeckoDir = ""
+$effectiveGeckoSourceDir = $GeckoSourceDir
+$fullDistRoot = ([System.IO.Path]::GetFullPath($distRoot)).TrimEnd('\', '/') + "\"
+$fullGeckoSource = ([System.IO.Path]::GetFullPath($GeckoSourceDir)).TrimEnd('\', '/')
+if ($fullGeckoSource -eq $fullDistRoot.TrimEnd('\') -or $fullGeckoSource.StartsWith($fullDistRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+    $preservedGeckoDir = Join-Path $env:TEMP ("lc_gecko_preserve_" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $preservedGeckoDir -Force | Out-Null
+    Write-Host "[2.5/5] Сохранение GeckoSourceDir во временный каталог перед очисткой dist-windows..." -ForegroundColor Cyan
+    Get-ChildItem $GeckoSourceDir -Force | ForEach-Object {
+        Copy-Item $_.FullName (Join-Path $preservedGeckoDir $_.Name) -Recurse -Force
+    }
+    $effectiveGeckoSourceDir = $preservedGeckoDir
+}
+
+try {
 if (Test-Path $distRoot) { Remove-Item $distRoot -Recurse -Force }
 New-Item -ItemType Directory -Path "$stage\bin", "$stage\assets", "$stage\runtime" -Force | Out-Null
 
@@ -98,13 +133,30 @@ Copy-Item "$root\README.md" "$stage\README.md" -Force
 # 3. Копируем оригинальный подписанный движок Gecko в runtime/ (сохраняем updater.exe, uninstall/helper.exe и др. для частичных .mar обновлений)
 Write-Host "[3/5] Копирование подписанного движка Gecko в runtime\..." -ForegroundColor Cyan
 $skipNames = @("install.log", "installation_telemetry.json", "default-browser-agent.exe")
-Get-ChildItem $GeckoSourceDir -Force | Where-Object { $skipNames -notcontains $_.Name.ToLowerInvariant() } | ForEach-Object {
+Get-ChildItem $effectiveGeckoSourceDir -Force | Where-Object { $skipNames -notcontains $_.Name.ToLowerInvariant() } | ForEach-Object {
     Copy-Item $_.FullName (Join-Path "$stage\runtime" $_.Name) -Recurse -Force
 }
-# Гарантированно удаляем телеметрический default-browser-agent.exe из runtime\, если попал в staging
+} finally {
+    if ($preservedGeckoDir -and (Test-Path $preservedGeckoDir)) {
+        Remove-Item $preservedGeckoDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+# Гарантированно удаляем телеметрический default-browser-agent.exe и устаревший policies.json из staging
 $dbaPath = Join-Path "$stage\runtime" "default-browser-agent.exe"
 if (Test-Path $dbaPath) {
     Remove-Item $dbaPath -Force -ErrorAction SilentlyContinue
+}
+$staleDistDir = Join-Path "$stage\runtime" "distribution"
+$stalePolicies = Join-Path $staleDistDir "policies.json"
+if (Test-Path $stalePolicies) {
+    Remove-Item $stalePolicies -Force -ErrorAction SilentlyContinue
+}
+if ((Test-Path $staleDistDir) -and -not (Get-ChildItem $staleDistDir -Force | Select-Object -First 1)) {
+    Remove-Item $staleDistDir -Force -ErrorAction SilentlyContinue
+}
+$staleProfilePolicies = Join-Path "$stage\firefox-profile" "policies.json"
+if (Test-Path $staleProfilePolicies) {
+    Remove-Item $staleProfilePolicies -Force -ErrorAction SilentlyContinue
 }
 # Актуализируем встроенный AutoConfig (строго LF) прямо в staged runtime\
 $acDir = "$stage\runtime\defaults\pref"
@@ -116,6 +168,7 @@ New-Item -ItemType Directory -Path $acDir -Force | Out-Null
 )
 $cfgLines = @(
     "// LittleChrome built-in default preferences (user choices in about:preferences persist)",
+    "defaultPref(`"browser.launcherProcess.enabled`", false);",
     "defaultPref(`"dom.security.https_only_mode`", true);",
     "defaultPref(`"dom.security.https_only_mode.upgrade_local`", false);",
     "defaultPref(`"dom.security.https_only_mode_pbm`", false);",
@@ -124,7 +177,28 @@ $cfgLines = @(
     "defaultPref(`"signon.rememberSignons`", false);",
     "defaultPref(`"signon.autofillForms`", false);",
     "defaultPref(`"signon.generation.enabled`", false);",
-    "defaultPref(`"signon.management.page.breach-alerts.enabled`", false);"
+    "defaultPref(`"signon.management.page.breach-alerts.enabled`", false);",
+    "defaultPref(`"datareporting.healthreport.uploadEnabled`", false);",
+    "defaultPref(`"datareporting.usage.uploadEnabled`", false);",
+    "defaultPref(`"datareporting.policy.dataSubmissionEnabled`", false);",
+    "defaultPref(`"datareporting.policy.dataSubmissionPolicyBypassNotification`", true);",
+    "lockPref(`"telemetry.fog.init_on_shutdown`", false);",
+    "defaultPref(`"toolkit.telemetry.enabled`", false);",
+    "defaultPref(`"toolkit.telemetry.unified`", false);",
+    "defaultPref(`"toolkit.telemetry.shutdownPingSender.enabled`", false);",
+    "defaultPref(`"app.normandy.enabled`", false);",
+    "defaultPref(`"app.shield.optoutstudies.enabled`", false);",
+    "defaultPref(`"nimbus.rollouts.enabled`", false);",
+    "lockPref(`"app.update.auto`", false);",
+    "lockPref(`"app.update.url`", `"`");",
+    "defaultPref(`"app.update.url.manual`", `"`");",
+    "defaultPref(`"app.update.url.details`", `"`");",
+    "defaultPref(`"app.update.background.enabled`", false);",
+    "defaultPref(`"app.update.background.scheduling.enabled`", false);",
+    "defaultPref(`"app.update.background.messaging.targeting.snapshot.intervalSec`", 2147483);",
+    "defaultPref(`"browser.newtabpage.ping.enabled`", false);",
+    "defaultPref(`"browser.newtabpage.activity-stream.newtabWallpapers.enabled`", false);",
+    "defaultPref(`"browser.newtabpage.activity-stream.newtabWallpapers.customWallpaper.enabled`", false);"
 ) -join "`n"
 [System.IO.File]::WriteAllText(
     "$stage\runtime\littlechrome.cfg",
